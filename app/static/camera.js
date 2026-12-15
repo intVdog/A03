@@ -1,4 +1,3 @@
-/* 浏览器摄像头实时审核页面 */
 (() => {
   'use strict';
 
@@ -18,19 +17,17 @@
     zoomBound: false,
   };
 
-  // ------------------------------------------------------------ 主题
   function initTheme() {
     let theme = 'light';
-    try { theme = localStorage.getItem('sigaudit.theme') || 'light'; } catch (e) { /* ignore */ }
+    try { theme = localStorage.getItem('sigaudit.theme') || 'light'; } catch {}
     document.documentElement.dataset.theme = theme;
   }
   $('#camThemeBtn').addEventListener('click', () => {
     const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
     document.documentElement.dataset.theme = next;
-    try { localStorage.setItem('sigaudit.theme', next); } catch (e) { /* ignore */ }
+    try { localStorage.setItem('sigaudit.theme', next); } catch {}
   });
 
-  // ------------------------------------------------------------ 小工具
   function setStatus(text) { $('#camStatus').textContent = text; }
   function setMeta(text) { $('#camMetaPill').textContent = text; }
   function setTip(text) {
@@ -58,7 +55,7 @@
       input.addEventListener('input', async () => {
         const tr = S.stream && S.stream.getVideoTracks()[0];
         if (!tr) return;
-        try { await tr.applyConstraints({ advanced: [{ zoom: Number(input.value) }] }); } catch (e) { /* 忽略 */ }
+        try { await tr.applyConstraints({ advanced: [{ zoom: Number(input.value) }] }); } catch {}
       });
       S.zoomBound = true;
     }
@@ -82,7 +79,6 @@
     $('#camReasons').appendChild(s);
   }
 
-  // ------------------------------------------------------------ 模板 / 设备
   async function loadTemplates() {
     const sel = $('#camTemplate');
     try {
@@ -120,10 +116,9 @@
       });
       if (S.activeDevice) sel.value = S.activeDevice;
       S.devicesLoaded = true;
-    } catch (e) { /* ignore */ }
+    } catch {}
   }
 
-  // ------------------------------------------------------------ 摄像头控制
   function hidePlaceholder() { placeholder.hidden = true; }
   function showPlaceholder(html) {
     if (html) placeholder.innerHTML = html;
@@ -190,7 +185,7 @@
       return;
     }
     video.srcObject = S.stream;
-    try { await video.play(); } catch (e) { /* 浏览器可能在用户手势外限制自动播放 */ }
+    try { await video.play(); } catch {}
     $('.cam-stage').classList.add('has-video');
     const track = S.stream.getVideoTracks()[0];
     S.activeDevice = track && track.getSettings ? (track.getSettings().deviceId || '') : '';
@@ -216,7 +211,6 @@
     schedule();
   }
 
-  // ------------------------------------------------------------ 捕获与审核
   function captureBlob() {
     const vw = video.videoWidth, vh = video.videoHeight;
     if (!vw || !vh) return Promise.resolve(null);
@@ -284,7 +278,6 @@
   });
   window.addEventListener('beforeunload', () => stopCamera(false));
 
-  // ------------------------------------------------------------ 结果渲染
   function renderOverlay(p) {
     ov.innerHTML = '';
     if (!p.image || !p.image.width || !p.image.height) return;
@@ -316,7 +309,6 @@
   }
 
   function render(p) {
-    S.payload = p;
     const verdict = p.verdict || 'manual';
     const vd = $('#camVerdict');
     vd.textContent = p.verdict_text || verdict;
@@ -336,7 +328,6 @@
       chip('位置 / 清晰度 / 完整性 / 防伪码 全部通过', 'ok');
     }
 
-    // 防伪
     const prov = p.provenance || { status: 'skipped' };
     const provBox = $('#camProv');
     provBox.innerHTML = '';
@@ -385,7 +376,6 @@
       }
     }
 
-    // 流水线
     const flow = $('#camFlow');
     flow.innerHTML = '';
     const dets = p.detections || [];
@@ -401,7 +391,6 @@
     row(flow, '完整性', `${q.completeness || '—'} (${q.completeness_conf != null ? Number(q.completeness_conf).toFixed(2) : '—'})`,
       q.completeness === 'pass' ? 'ok' : (q.completeness === 'fail' ? 'bad' : 'warn'));
 
-    // 指标
     const metrics = $('#camMetrics');
     metrics.innerHTML = '';
     row(metrics, '传统指标', `拉普拉斯 ${p.lap_var} · 填充率 ${p.fill_ratio} · 碎连通域 ${p.small_cc_count}`);
@@ -410,7 +399,6 @@
     renderOverlay(p);
   }
 
-  // ------------------------------------------------------------ 初始化
   initTheme();
   loadTemplates();
   if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {

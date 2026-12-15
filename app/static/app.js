@@ -1,6 +1,3 @@
-/* ============================================================
-   回单签名审核 · 前端逻辑（零依赖，原生 JS）
-   ============================================================ */
 (() => {
   'use strict';
 
@@ -8,7 +5,6 @@
   const S = {
     samples: [],
     payload: null,
-    imageUrl: null,
     batch: [],
     batchIndex: -1,
     showBoxes: true,
@@ -18,10 +14,28 @@
 
   const STATUS_TEXT = {
     pass: '通过', fail: '不通过', uncertain: '待人工', skipped: '跳过',
-    reject: '不合格', manual: '转人工',
+    reject: '不合格', manual: '转人工', idle: '等待',
   };
 
-  // ------------------------------------------------------------ 工具
+  const SHORT_REASON = {
+    no_signature: '未检测到签名',
+    position: '签名位置异常',
+    blur: '签名模糊',
+    broken: '签名不完整',
+    uncertain_quality: '质量待复核',
+    low_det_conf: '检测置信度偏低',
+    position_unchecked: '位置未校验',
+    no_provenance: '未检测到防伪码',
+    invalid_provenance: '防伪码校验失败',
+  };
+
+  function badgeClass(status) {
+    if (status === 'pass') return 'pass';
+    if (status === 'fail' || status === 'error') return 'fail';
+    if (status === 'manual' || status === 'uncertain') return 'manual';
+    return 'idle';
+  }
+
   function toast(msg) {
     const el = $('#toast');
     el.textContent = msg;
@@ -33,16 +47,15 @@
   function icon(kind) {
     const base = 'viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"';
     if (kind === 'pass') return `<svg ${base}><path d="M20 6.5 9.6 17 4.5 11.9"/></svg>`;
-    if (kind === 'fail') return `<svg ${base}><path d="M6 6l12 12M18 6 6 18"/></svg>`;
+    if (kind === 'fail' || kind === 'reject') return `<svg ${base}><path d="M6 6l12 12M18 6 6 18"/></svg>`;
     if (kind === 'manual') return `<svg ${base}><path d="M12 8.5v5"/><circle cx="12" cy="17" r=".6" fill="currentColor"/><path d="M10.3 3.9 2.7 17.2A1.6 1.6 0 0 0 4.1 19.6h15.8a1.6 1.6 0 0 0 1.4-2.4L13.7 3.9a2 2 0 0 0-3.4 0Z"/></svg>`;
-    return `<svg ${base}><circle cx="12" cy="12" r="8"/></svg>`;
+    return `<svg ${base}><rect x="5" y="5" width="14" height="14" rx="2"/></svg>`;
   }
 
-  // ------------------------------------------------------------ 主题
   function initTheme() {
     const qp = new URLSearchParams(location.search).get('theme');
     let stored = null;
-    try { stored = localStorage.getItem('sigaudit.theme'); } catch (e) { /* 忽略 */ }
+    try { stored = localStorage.getItem('sigaudit.theme'); } catch {}
     const sysDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
     applyTheme(qp === 'dark' || qp === 'light' ? qp : (stored || (sysDark ? 'dark' : 'light')));
   }
@@ -56,19 +69,7 @@
   function toggleTheme() {
     const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
     applyTheme(next);
-    try { localStorage.setItem('sigaudit.theme', next); } catch (e) { /* 忽略 */ }
-  }
-
-  // ------------------------------------------------------------ 模型信息
-  async function loadHealth() {
-    try {
-      const r = await fetch('/api/health');
-      const j = await r.json();
-      $('#modelPill').textContent = `检测 ${j.detector} · 质量 ${j.grader}`;
-      $('#modelPill').title = `SAHI: ${j.sahi}`;
-    } catch (e) {
-      $('#modelPill').textContent = '模型状态未知';
-    }
+    try { localStorage.setItem('sigaudit.theme', next); } catch {}
   }
 
   async function loadTemplates() {
@@ -88,10 +89,9 @@
       sel.value = 'auto';
       S.template = 'auto';
       sel.addEventListener('change', () => { S.template = sel.value; });
-    } catch (e) { /* 模板接口不可用时保持 auto */ }
+    } catch {}
   }
 
-  // ------------------------------------------------------------ 示例
   async function loadSamples() {
     try {
       const r = await fetch('/api/samples');
@@ -106,12 +106,15 @@
   function renderSamples() {
     const grid = $('#sampleGrid');
     grid.innerHTML = '';
-    $('#sampleCount').textContent = S.samples.length ? `${S.samples.length} 张 · 含真值` : '';
-    for (const s of S.samples) {
+    $('#sampleCount').textContent = S.samples.length ? `${S.samples.length} 张` : '';
+    S.samples.forEach((s, i) => {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'sample-chip';
       const cls = s.gt && s.gt.verdict === 'pass' ? 'pass' : 'fail';
+      const idx = document.createElement('span');
+      idx.className = 's-index';
+      idx.textContent = String(i + 1).padStart(2, '0');
       const name = document.createElement('span');
       name.className = 's-name';
       name.textContent = s.name;
@@ -119,52 +122,52 @@
       const tag = document.createElement('span');
       tag.className = 's-tag ' + cls;
       tag.textContent = (s.gt && s.gt.label) || '样本';
-      btn.append(name, tag);
+      btn.append(idx, name, tag);
       btn.addEventListener('click', () => auditSample(s));
       grid.appendChild(btn);
-    }
+    });
+    alignColumns();
   }
 
   async function auditSample(s) {
     setImage('/sample/' + encodeURIComponent(s.name), s.name);
     S.batch = [];
     $('#batchCard').hidden = true;
-    await runAudit({ sample: s.name }, s.gt);
+    await runAudit({ sample: s.name });
   }
 
-  // ------------------------------------------------------------ 推理请求
   function showLoading(on) {
     $('#loadingMask').hidden = !on;
   }
 
-  async function postJson(body) {
-    const res = await fetch('/api/audit', {
+  async function auditApi(options) {
+    const res = await fetch('/api/audit', options);
+    const p = await res.json();
+    if (!res.ok || p.error) throw new Error(p.error || `HTTP ${res.status}`);
+    return p;
+  }
+
+  function postJson(body) {
+    return auditApi({
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     });
-    const p = await res.json();
-    if (!res.ok || p.error) throw new Error(p.error || `HTTP ${res.status}`);
-    return p;
   }
 
-  async function postFile(file) {
+  function postFile(file) {
     const fd = new FormData();
     fd.append('file', file);
     fd.append('template', S.template);
-    const res = await fetch('/api/audit', { method: 'POST', body: fd });
-    const p = await res.json();
-    if (!res.ok || p.error) throw new Error(p.error || `HTTP ${res.status}`);
-    return p;
+    return auditApi({ method: 'POST', body: fd });
   }
 
-  async function runAudit(body, fallbackGt) {
+  async function runAudit(body) {
     showLoading(true);
     try {
       const p = body.sample
-        ? await postJson(Object.assign({ template: S.template }, body))
+        ? await postJson({ template: S.template, ...body })
         : await postFile(body.file);
-      if (fallbackGt && !p.gt) p.gt = fallbackGt;
       renderPayload(p);
     } catch (e) {
       toast('审核失败：' + e.message);
@@ -172,15 +175,14 @@
     }
   }
 
-  // ------------------------------------------------------------ 图像
   function setImage(url, name) {
     const img = $('#viewImg');
-    S.imageUrl = url;
     img.onload = () => {
       $('#canvasWrap').hidden = false;
       $('#emptyState').hidden = true;
       $('#fileDims').textContent = `${img.naturalWidth} × ${img.naturalHeight}`;
       renderOverlay();
+      alignColumns();
     };
     img.src = url;
     $('#fileName').textContent = name || '未命名';
@@ -188,7 +190,35 @@
     $('#canvasWrap').hidden = true;
   }
 
-  // ------------------------------------------------------------ 结果渲染
+  function alignSampleList() {
+    const grid = $('#sampleGrid');
+    const viewer = $('#viewer');
+    if (!grid || !viewer) return;
+    if (window.matchMedia('(max-width: 1100px)').matches) {
+      grid.style.height = '';
+      return;
+    }
+    const h = viewer.getBoundingClientRect().bottom - grid.getBoundingClientRect().top;
+    grid.style.height = h > 120 ? h.toFixed(2) + 'px' : '';
+  }
+
+  function alignRightColumn() {
+    const col = $('.col-right');
+    const center = $('.viewer-card');
+    if (!col || !center) return;
+    if (window.matchMedia('(max-width: 1100px)').matches) {
+      col.style.height = '';
+      return;
+    }
+    const h = center.getBoundingClientRect().bottom - col.getBoundingClientRect().top;
+    col.style.height = h > 200 ? h.toFixed(2) + 'px' : '';
+  }
+
+  function alignColumns() {
+    alignSampleList();
+    alignRightColumn();
+  }
+
   function pct(v) { return (Math.max(0, Math.min(1, Number(v) || 0)) * 100).toFixed(1); }
 
   function renderPayload(p) {
@@ -199,68 +229,75 @@
     $('#fileDims').textContent = `${p.image.width} × ${p.image.height}`;
     if (p.image.name) $('#fileName').textContent = p.image.name;
 
-    // ---- 结论
-    $('#resultEmpty').hidden = true;
-    $('#resultBody').hidden = false;
     $('#verdictIcon').innerHTML = icon(p.verdict);
     $('#verdictTitle').textContent = p.verdict_text || p.verdict;
-    $('#verdictSub').textContent = verdictSub(p);
     $('#verdictMs').textContent = `${Number(p.total_ms || 0).toFixed(0)} ms`;
 
     const chips = $('#reasonChips');
     chips.innerHTML = '';
-    const reasons = p.reasons_text && p.reasons_text.length ? p.reasons_text : [];
+    const reasons = Array.isArray(p.reasons) ? p.reasons : [];
+    const reasonsText = Array.isArray(p.reasons_text) ? p.reasons_text : [];
     if (!reasons.length) {
       const c = document.createElement('span');
       c.className = 'reason-chip ok';
       c.textContent = '全部检查通过';
       chips.appendChild(c);
     } else {
-      for (const t of reasons) {
+      reasons.forEach((code, i) => {
         const c = document.createElement('span');
         c.className = 'reason-chip' + (p.verdict === 'manual' ? ' manual' : '');
-        c.textContent = t;
+        c.textContent = reasonLabel(code, reasonsText[i]);
         chips.appendChild(c);
-      }
+      });
     }
 
-    renderGt(p);
     renderFlow(p);
-    renderQuality(p);
     renderMetrics(p);
-    renderJson(p);
     renderOverlay();
-    for (const id of ['#flowCard', '#qualityCard', '#metricsCard', '#jsonCard']) $(id).hidden = false;
     $('#zoomBtn').disabled = !p.annotated;
     $('#downloadBtn').disabled = !p.annotated;
   }
 
-  function verdictSub(p) {
-    const bits = [];
-    if (p.category) bits.push(`类别 ${p.category}${p.category_detail ? ' · ' + p.category_detail : ''}`);
-    if (p.best_score != null) bits.push(`检测置信度（校准） ${Number(p.best_score).toFixed(2)}`);
-    bits.push(`${(p.detections || []).length} 个签名框`);
-    bits.push(`总耗时 ${Number(p.total_ms || 0).toFixed(0)} ms`);
-    return bits.join(' · ');
+  function renderWaiting() {
+    document.body.dataset.verdict = 'idle';
+    $('#verdictIcon').innerHTML = icon('idle');
+    $('#verdictTitle').textContent = '等待审核';
+    $('#verdictMs').textContent = '';
+    $('#reasonChips').innerHTML = '';
+    const list = $('#flowList');
+    list.innerHTML = '';
+    ['防伪来源', '签名检测', '签名栏位置', '质量分级', '审核决策'].forEach((title, i) => {
+      list.appendChild(flowItem(i + 1, title, 'idle', '', null));
+    });
+    renderMetrics({});
   }
 
-  function renderGt(p) {
-    const row = $('#gtRow');
-    if (!p.gt) { row.hidden = true; return; }
-    row.hidden = false;
-    row.innerHTML = '';
-    const left = document.createElement('span');
-    left.textContent = `真值：${p.gt.label || p.gt.verdict}`;
-    const right = document.createElement('span');
-    const match = p.gt.verdict === p.verdict;
-    right.className = 'gt-badge ' + (match ? 'match' : 'mismatch');
-    right.textContent = match ? '✓ 与预测一致' : `✗ 预测为「${p.verdict_text || p.verdict}」`;
-    row.append(left, right);
+  function stripParens(text) {
+    return String(text || '').replace(/[（(][^）)]*[）)]/g, '').replace(/\s+/g, ' ').trim();
   }
 
-  function flowItem(idx, title, status, desc, ms) {
+  function reasonLabel(code, fallback) {
+    return SHORT_REASON[code] || stripParens(fallback || code);
+  }
+
+  function conciseReasons(codes) {
+    if (!Array.isArray(codes) || !codes.length) return '';
+    return [...new Set(codes)].map((r) => reasonLabel(r)).join('、');
+  }
+
+  function qualityStatus(q) {
+    if (q.clarity === 'fail' || q.completeness === 'fail') return 'fail';
+    if (q.clarity === 'uncertain' || q.completeness === 'uncertain') return 'uncertain';
+    return q.clarity === 'skipped' ? 'skipped' : 'pass';
+  }
+
+  function verdictStatus(verdict) {
+    return verdict === 'pass' ? 'pass' : verdict === 'reject' ? 'fail' : 'manual';
+  }
+
+  function flowItem(idx, title, status, tip, ms) {
     const li = document.createElement('li');
-    li.className = 'is-' + status;
+    li.className = 'is-' + (status === 'uncertain' ? 'manual' : status);
     const dot = document.createElement('span');
     dot.className = 'flow-dot';
     dot.textContent = String(idx);
@@ -270,13 +307,14 @@
     t.className = 'flow-title';
     t.textContent = title;
     const tag = document.createElement('span');
-    tag.className = 'badge ' + (status === 'pass' ? 'pass' : status === 'fail' ? 'fail' : status === 'uncertain' ? 'manual' : 'idle');
+    tag.className = 'badge ' + badgeClass(status);
     tag.textContent = STATUS_TEXT[status] || status;
+    if (tip && status !== 'pass' && status !== 'skipped') {
+      tag.dataset.tip = tip;
+      tag.setAttribute('aria-label', tip);
+    }
     t.appendChild(tag);
-    const d = document.createElement('div');
-    d.className = 'flow-desc';
-    d.textContent = desc;
-    main.append(t, d);
+    main.appendChild(t);
     const m = document.createElement('span');
     m.className = 'flow-ms';
     m.textContent = ms == null ? '' : `${Number(ms).toFixed(1)} ms`;
@@ -295,85 +333,43 @@
     let step = 0;
     const next = () => ++step;
 
-    // 阶段0：防伪来源（启用时才有）
     const prov = p.provenance || { status: 'skipped' };
     if (prov.status && prov.status !== 'skipped') {
       const pst = prov.status === 'valid' ? 'pass' : 'fail';
-      const pdesc = prov.status === 'valid'
-        ? `订单 ${prov.order_id || '—'} · 验签通过`
-        : (prov.reason || (prov.status === 'missing' ? '未检测到防伪码（疑似伪造/AI 生成）' : '防伪码无效'));
-      list.appendChild(flowItem(next(), '防伪来源', pst, pdesc, null));
+      const ptip = pst === 'fail'
+        ? (prov.status === 'missing' ? '未检测到防伪码' : '防伪码校验失败')
+        : '';
+      list.appendChild(flowItem(next(), '防伪来源', pst, ptip, null));
     }
 
-    // 阶段1
     const detStatus = dets.length ? 'pass' : 'fail';
     list.appendChild(flowItem(next(), '签名检测', detStatus,
-      dets.length
-        ? `${dets.length} 个框 · 最高（校准） ${Number(p.best_score || 0).toFixed(2)} · ${p.model && p.model.sliced ? 'SAHI 切片' : '整图推理'}`
-        : '未检测到签名',
-      t.detect));
+      detStatus === 'fail' ? '未检测到签名' : '', t.detect));
 
-    // 阶段2
     const posStatus = slot.status === 'pass' ? 'pass' : slot.status === 'skipped' ? 'skipped' : 'fail';
-    const methodText = slot.method === 'layout' ? '版面分析' : slot.method === 'template' ? '模板规则' : '未启用';
-    list.appendChild(flowItem(next(), '签名栏位置', posStatus,
-      `${methodText}${slot.template ? ' · 模板 ' + slot.template : ''} · 重叠 ${(Number(slot.overlap || 0) * 100).toFixed(0)}%${slot.reason ? ' · ' + slot.reason : ''}`,
-      t.position));
+    const posTip = posStatus === 'fail'
+      ? (dets.length ? '签名不在签名栏内' : '未检测到签名')
+      : '';
+    list.appendChild(flowItem(next(), '签名栏位置', posStatus, posTip, t.position));
 
-    // 阶段3
-    let qStatus = 'pass';
-    if (q.clarity === 'fail' || q.completeness === 'fail') qStatus = 'fail';
-    else if (q.clarity === 'uncertain' || q.completeness === 'uncertain') qStatus = 'uncertain';
-    else if (q.clarity === 'skipped') qStatus = 'skipped';
-    list.appendChild(flowItem(next(), '质量分级', qStatus,
-      `清晰度 ${STATUS_TEXT[q.clarity] || q.clarity || '—'} · 完整性 ${STATUS_TEXT[q.completeness] || q.completeness || '—'} · ${q.grader || ''}`,
-      t.quality));
+    const qStatus = qualityStatus(q);
+    const qTip = (qStatus === 'fail' || qStatus === 'uncertain')
+      ? `清晰度：${pct(q.clarity_conf)}% 完整度：${pct(q.completeness_conf)}%`
+      : '';
+    list.appendChild(flowItem(next(), '质量分级', qStatus, qTip, t.quality));
 
-    // 阶段4
-    list.appendChild(flowItem(next(), '审核决策', p.verdict === 'pass' ? 'pass' : p.verdict === 'reject' ? 'fail' : 'manual',
-      (p.reasons_text && p.reasons_text.length) ? p.reasons_text.join('；') : '位置 ∧ 清晰度 ∧ 完整性 全部通过',
+    const dStatus = verdictStatus(p.verdict);
+    const dTip = (dStatus === 'fail' || dStatus === 'manual')
+      ? (conciseReasons(p.reasons) || p.category_detail || '')
+      : '';
+    list.appendChild(flowItem(next(), '审核决策', dStatus, dTip,
       t.total != null ? t.total : p.total_ms));
 
-    // 可选：大模型复核建议
     if (p.llm && p.llm.status === 'ok' && p.llm.verdict) {
-      const lv = p.llm.verdict === 'pass' ? 'pass' : p.llm.verdict === 'reject' ? 'fail' : 'manual';
-      list.appendChild(flowItem(next(), '大模型复核', lv, p.llm.reason || '', p.llm.elapsed_ms || null));
+      const lv = verdictStatus(p.llm.verdict);
+      const lTip = (lv === 'fail' || lv === 'manual') ? (p.llm.reason || '') : '';
+      list.appendChild(flowItem(next(), '大模型复核', lv, lTip, p.llm.elapsed_ms || null));
     }
-  }
-
-  function qualityItem(name, status, conf, hint) {
-    const wrap = document.createElement('div');
-    wrap.className = 'q-item';
-    const head = document.createElement('div');
-    head.className = 'q-head';
-    const n = document.createElement('span');
-    n.className = 'q-name';
-    n.textContent = name;
-    const v = document.createElement('span');
-    v.className = 'q-val';
-    v.textContent = `${STATUS_TEXT[status] || status} · 置信度 ${pct(conf)}%`;
-    v.title = hint || '';
-    head.append(n, v);
-    const bar = document.createElement('div');
-    bar.className = 'bar ' + (status === 'pass' ? 'pass' : status === 'fail' ? 'fail' : 'uncertain');
-    const fill = document.createElement('i');
-    bar.appendChild(fill);
-    wrap.append(head, bar);
-    requestAnimationFrame(() => { fill.style.width = pct(conf) + '%'; });
-    return wrap;
-  }
-
-  function renderQuality(p) {
-    const q = p.quality || {};
-    $('#graderName').textContent = q.grader || '';
-    const box = $('#qualityList');
-    box.innerHTML = '';
-    const pc = q.probs && q.probs.clear != null ? q.probs.clear : null;
-    const pk = q.probs && q.probs.complete != null ? q.probs.complete : null;
-    box.appendChild(qualityItem('清晰度', q.clarity || 'skipped', q.clarity_conf,
-      pc != null ? `P(清晰) = ${pct(pc)}%` : ''));
-    box.appendChild(qualityItem('完整性', q.completeness || 'skipped', q.completeness_conf,
-      pk != null ? `P(完整) = ${pct(pk)}%` : ''));
   }
 
   function renderMetrics(p) {
@@ -402,15 +398,6 @@
     }
   }
 
-  function renderJson(p) {
-    const clone = Object.assign({}, p);
-    delete clone.annotated;
-    delete clone.gt;
-    if (clone.image) clone.image = Object.assign({}, clone.image, { url: undefined });
-    $('#jsonView').textContent = JSON.stringify(clone, null, 2);
-  }
-
-  // ------------------------------------------------------------ 叠加层
   function renderOverlay() {
     const ov = $('#overlay');
     ov.innerHTML = '';
@@ -458,7 +445,6 @@
     el.style.height = ((y2 - y1) / H * 100).toFixed(3) + '%';
   }
 
-  // ------------------------------------------------------------ 批量
   function batchBadge(status) {
     const map = { pass: '合格', reject: '不合格', manual: '转人工', error: '失败', running: '推理中', idle: '待处理' };
     return map[status] || status;
@@ -504,9 +490,7 @@
       name.textContent = item.name;
       name.title = item.name;
       const b = document.createElement('span');
-      const cls = item.status === 'pass' || item.status === 'reject' || item.status === 'manual'
-        ? item.status : (item.status === 'error' ? 'fail' : 'idle');
-      b.className = 'badge ' + cls;
+      b.className = 'badge ' + badgeClass(item.status);
       b.textContent = batchBadge(item.status);
       row.append(name, b);
       row.addEventListener('click', () => {
@@ -558,7 +542,6 @@
     }
   }
 
-  // ------------------------------------------------------------ 事件绑定
   function bind() {
     $('#themeBtn').addEventListener('click', toggleTheme);
 
@@ -622,13 +605,16 @@
     });
   }
 
-  // ------------------------------------------------------------ 启动
   async function boot() {
     // ?still=1 关闭所有动效（用于截图/录屏，避免抓到过渡中间态）
     if (new URLSearchParams(location.search).has('still')) document.documentElement.classList.add('still');
     initTheme();
     bind();
-    loadHealth();
+    renderWaiting();
+    window.addEventListener('resize', alignColumns);
+    window.addEventListener('load', alignColumns);
+    if ('ResizeObserver' in window) new ResizeObserver(alignColumns).observe($('.viewer-card'));
+    alignColumns();
     await loadTemplates();
     await loadSamples();
     if (window.__PRESET__) {

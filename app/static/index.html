@@ -20,12 +20,10 @@
     </div>
     <div class="brand-text">
       <h1>回单签名审核</h1>
-      <p>级联四层 · 检测 → 位置 → 质量 → 决策</p>
     </div>
   </div>
   <div class="topbar-right">
     <a class="pill pill-link" href="/camera" title="浏览器摄像头实时检测">实时摄像头</a>
-    <span class="pill" id="modelPill">加载模型…</span>
     <button class="icon-btn" id="themeBtn" type="button" aria-label="切换亮暗主题" title="切换主题（快捷键 T）">
       <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
         <circle cx="12" cy="12" r="4.2"/>
@@ -43,7 +41,6 @@
     <div class="card">
       <div class="card-head">
         <h2>上传回单</h2>
-        <span class="hint">jpg / png</span>
       </div>
       <label class="dropzone" id="dropzone" for="fileInput">
         <input type="file" id="fileInput" accept="image/*" multiple hidden>
@@ -111,53 +108,32 @@
   </section>
 
   <section class="col col-right">
-    <div class="card" id="resultCard">
-      <div class="empty-result" id="resultEmpty">
-        <span class="dot"></span>等待审核结果
-      </div>
-      <div id="resultBody" hidden>
-        <div class="verdict-hero" id="verdictHero">
-          <div class="verdict-icon" id="verdictIcon"></div>
+    <div class="card">
+      <div id="resultBody">
+        <div class="verdict-hero">
+          <div class="verdict-icon" id="verdictIcon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="5" y="5" width="14" height="14" rx="2"/>
+            </svg>
+          </div>
           <div class="verdict-text">
-            <div class="verdict-title" id="verdictTitle">—</div>
-            <div class="verdict-sub" id="verdictSub"></div>
+            <div class="verdict-title" id="verdictTitle">等待审核</div>
           </div>
           <div class="verdict-ms" id="verdictMs"></div>
         </div>
         <div class="reasons" id="reasonChips"></div>
-        <div class="gt-row" id="gtRow" hidden></div>
       </div>
     </div>
 
-    <div class="card" id="flowCard" hidden>
-      <div class="card-head">
-        <h2>四层流水线</h2>
-        <span class="hint">逐层状态与耗时</span>
-      </div>
+    <div class="card" id="flowCard">
       <ol class="flow" id="flowList"></ol>
     </div>
 
-    <div class="card" id="qualityCard" hidden>
+    <div class="card" id="metricsCard">
       <div class="card-head">
-        <h2>质量分级</h2>
-        <span class="hint" id="graderName"></span>
-      </div>
-      <div class="quality-row" id="qualityList"></div>
-    </div>
-
-    <div class="card" id="metricsCard" hidden>
-      <div class="card-head">
-        <h2>传统指标</h2>
-        <span class="hint">显式特征 · 分类器输入</span>
+        <h2>指标</h2>
       </div>
       <div class="metrics-grid" id="metricsGrid"></div>
-    </div>
-
-    <div class="card" id="jsonCard" hidden>
-      <details>
-        <summary><span>接口返回</span><span class="hint">/api/audit</span></summary>
-        <pre id="jsonView"></pre>
-      </details>
     </div>
   </section>
 </main>
