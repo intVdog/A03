@@ -256,12 +256,9 @@ html[data-theme="dark"] .icon-moon { display: none; }
 }
 
 .sample-chip {
-  display: grid;
-  grid-template-columns: 26px minmax(0, 1fr);
-  grid-template-rows: auto auto;
-  column-gap: 9px;
-  row-gap: 1px;
+  display: flex;
   align-items: center;
+  gap: 9px;
   padding: 8px 10px;
   border-radius: 11px;
   border: 1px solid var(--border);
@@ -276,10 +273,9 @@ html[data-theme="dark"] .icon-moon { display: none; }
 }
 .sample-chip:hover { border-color: var(--accent); transform: translateY(-1px); background: var(--accent-soft); }
 .sample-chip .s-index {
-  grid-column: 1;
-  grid-row: 1 / 3;
   width: 26px;
   height: 26px;
+  flex: none;
   display: grid;
   place-items: center;
   border-radius: 8px;
@@ -290,11 +286,9 @@ html[data-theme="dark"] .icon-moon { display: none; }
   font-size: 10px;
   font-variant-numeric: tabular-nums;
 }
-.sample-chip .s-name { grid-column: 2; grid-row: 1; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 10.5px; color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; max-width: 100%; white-space: nowrap; }
-.sample-chip .s-tag { grid-column: 2; grid-row: 2; font-size: 11px; font-weight: 600; }
-.s-tag.pass { color: var(--pass); }
-.s-tag.fail { color: var(--fail); }
-.s-tag.manual { color: var(--manual); }
+.sample-chip .s-index.pass { color: var(--pass); background: var(--pass-soft); border-color: transparent; }
+.sample-chip .s-index.fail { color: var(--fail); background: var(--fail-soft); border-color: transparent; }
+.sample-chip .s-name { flex: 1; min-width: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .batch-summary {
   display: flex; height: 6px; border-radius: 99px; overflow: hidden;

@@ -234,6 +234,7 @@
       fd.append('template', $('#camTemplate').value || 'auto');
       fd.append('position', modeIsCloseup() ? 'layout' : 'template');
       fd.append('annotated', '0');
+      fd.append('order_no', '0');
       const r = await fetch('/api/audit', { method: 'POST', body: fd });
       if (!r.ok) {
         const txt = await r.text().catch(() => '');

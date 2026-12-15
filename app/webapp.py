@@ -1,7 +1,7 @@
-"""回单签名审核 Web 服务（标准库 http.server，零新增依赖）。
+"""回单签名审核 Web 服务（标准库 http.server）。
 
-前端在 `app/static/`（index.html / style.css / app.js），后端只做三件事：
-静态资源、示例库、推理接口。权重启动时加载一次常驻内存，符合批量审核的部署形态。
+前端在 `app/static/`（index.html / style.css / app.js），后端负责静态资源、
+示例库、推理接口与单号识别。权重启动时加载一次常驻内存，符合批量审核的部署形态。
 
 用法:
     python app/webapp.py --config configs/default.yaml --port 7860
@@ -11,7 +11,7 @@
     GET  /                      前端页面
     GET  /static/<file>         静态资源
     GET  /api/health            模型与流水线状态
-    GET  /api/samples           示例回单列表（带真值标签）
+    GET  /api/samples           示例回单列表（带真值、单号）
     GET  /sample/<name>         示例回单图片
     POST /api/audit             审核一张图
          multipart: file=<图片>           （上传）
@@ -43,6 +43,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from sigaudit.config import PipelineConfig  # noqa: E402
 from sigaudit.decision import REASON_TEXT, VERDICT_TEXT, explain  # noqa: E402
+from sigaudit.order_no import OrderNoRecognizer  # noqa: E402
 from sigaudit.pipeline import SignatureAuditPipeline  # noqa: E402
 from sigaudit.utils import annotate  # noqa: E402
 
@@ -63,6 +64,10 @@ SAMPLES: list[dict] = []
 META: dict[str, dict] = {}
 SAMPLE_PATHS: dict[str, Path] = {}
 LOCK = threading.Lock()
+ORDER_CACHE_PATH = ROOT / "data" / "order_no_cache.json"
+ORDER_CACHE: dict[str, str] = {}
+ORDER_RECOGNIZER: OrderNoRecognizer | None = None
+ORDER_LOCK = threading.Lock()
 
 
 # ---------------------------------------------------------------- 元数据 / 真值
@@ -77,6 +82,67 @@ def load_meta() -> dict[str, dict]:
                 m = json.loads(line)
                 out[m["file"]] = m
     return out
+
+
+def _order_cache_key(path: Path) -> str:
+    return f"{path.name}:{path.stat().st_size}"
+
+
+def load_order_cache() -> None:
+    global ORDER_CACHE
+    try:
+        data = json.loads(ORDER_CACHE_PATH.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            ORDER_CACHE = {str(k): str(v) for k, v in data.items() if v}
+    except Exception:  # noqa: BLE001
+        ORDER_CACHE = {}
+
+
+def save_order_cache() -> None:
+    try:
+        ORDER_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        ORDER_CACHE_PATH.write_text(
+            json.dumps(ORDER_CACHE, ensure_ascii=False, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _order_recognizer() -> OrderNoRecognizer:
+    global ORDER_RECOGNIZER
+    if ORDER_RECOGNIZER is None:
+        ORDER_RECOGNIZER = OrderNoRecognizer()
+    return ORDER_RECOGNIZER
+
+
+def recognize_order_no(image: np.ndarray | None) -> str:
+    if image is None:
+        return ""
+    try:
+        with ORDER_LOCK:
+            return _order_recognizer().recognize(image)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[webapp] 单号识别失败: {exc}", flush=True)
+        return ""
+
+
+def sample_order_no(name: str) -> str:
+    path = SAMPLE_PATHS.get(name)
+    if path is None:
+        return ""
+    key = _order_cache_key(path)
+    if key in ORDER_CACHE:
+        return ORDER_CACHE[key]
+    try:
+        image = cv2.imdecode(np.frombuffer(path.read_bytes(), dtype=np.uint8), cv2.IMREAD_COLOR)
+    except Exception:  # noqa: BLE001
+        image = None
+    value = recognize_order_no(image)
+    if not value:
+        value = str(META.get(name, {}).get("order_no") or "")
+    ORDER_CACHE[key] = value
+    return value
 
 
 def gt_of(m: dict) -> dict:
@@ -178,7 +244,8 @@ def _r(v, nd: int = 4) -> float:
 
 
 def build_payload(res, img: np.ndarray, *, name: str, image_url: str | None = None,
-                  gt: dict | None = None, with_annotated: bool = True) -> dict:
+                  gt: dict | None = None, with_annotated: bool = True,
+                  order_no: str = "") -> dict:
     s1, s2, s3 = res.stage1, res.stage2, res.stage3
     h, w = img.shape[:2]
     m = s3.metrics
@@ -261,6 +328,7 @@ def build_payload(res, img: np.ndarray, *, name: str, image_url: str | None = No
             "calibrated": bool(s1.best and s1.best.raw_score is not None),
         },
         "image": {"name": name, "width": w, "height": h, "url": image_url},
+        "order_no": order_no,
         "provenance": {
             "status": res.provenance.status,
             "reason": res.provenance.reason,
@@ -369,6 +437,7 @@ class Handler(BaseHTTPRequestHandler):
             meta_template = None
             position_req = None
             with_annotated = True
+            with_order_no = True
 
             if ctype.startswith("application/json"):
                 length = int(self.headers.get("Content-Length", "0"))
@@ -379,6 +448,8 @@ class Handler(BaseHTTPRequestHandler):
                 position_req = body.get("position")
                 if "annotated" in body:
                     with_annotated = bool(body.get("annotated"))
+                if "order_no" in body:
+                    with_order_no = bool(body.get("order_no"))
                 if not sample_name:
                     self._err("请求缺少 file 或 sample 字段")
                     return
@@ -407,6 +478,8 @@ class Handler(BaseHTTPRequestHandler):
                     position_req = form.getvalue("position")
                 if "annotated" in form:
                     with_annotated = str(form.getvalue("annotated")).lower() not in ("0", "false", "no", "")
+                if "order_no" in form:
+                    with_order_no = str(form.getvalue("order_no")).lower() not in ("0", "false", "no", "")
                 item = form["file"]
                 data = item.file.read()
                 image = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
@@ -426,6 +499,7 @@ class Handler(BaseHTTPRequestHandler):
                 template_req = (form.get("template") or [None])[0]
                 position_req = (form.get("position") or [None])[0]
                 with_annotated = (form.get("annotated") or ["1"])[0].lower() not in ("0", "false", "no", "")
+                with_order_no = (form.get("order_no") or ["1"])[0].lower() not in ("0", "false", "no", "")
             else:
                 self._err("不支持的 Content-Type")
                 return
@@ -447,8 +521,11 @@ class Handler(BaseHTTPRequestHandler):
                 res = PIPE.run(image, template=template, image_name=image_name,
                                position_method=position_method)
 
+            order_no = ""
+            if with_order_no:
+                order_no = sample_order_no(sample_name) if sample_name else recognize_order_no(image)
             payload = build_payload(res, image, name=image_name, gt=gt,
-                                    with_annotated=with_annotated)
+                                    with_annotated=with_annotated, order_no=order_no)
             self._json(payload)
         except (BrokenPipeError, ConnectionResetError):
             return
@@ -482,12 +559,16 @@ def main() -> int:
     _ = PIPE.grader    # 预热：提前加载质量分类器
     _ = PIPE.position  # 预热：模板库
     META = load_meta()
+    load_order_cache()
     SAMPLE_PATHS.clear()
     for root, img_dir in SAMPLE_ROOTS:
         for name in META:
             if (img_dir / name).is_file():
                 SAMPLE_PATHS[name] = img_dir / name
     SAMPLES = curate_samples()
+    for sample in SAMPLES:
+        sample["order_no"] = sample_order_no(sample["name"])
+    save_order_cache()
     print(f"[webapp] 模型: {Path(CFG.detector.weights).name} / {PIPE.grader.backend}")
     n_cn = sum(1 for s in SAMPLES if "中文" in s["gt"]["label"])
     n_en = sum(1 for s in SAMPLES if "英文" in s["gt"]["label"])

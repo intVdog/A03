@@ -113,16 +113,13 @@
       btn.className = 'sample-chip';
       const cls = s.gt && s.gt.verdict === 'pass' ? 'pass' : 'fail';
       const idx = document.createElement('span');
-      idx.className = 's-index';
+      idx.className = 's-index ' + cls;
       idx.textContent = String(i + 1).padStart(2, '0');
       const name = document.createElement('span');
       name.className = 's-name';
-      name.textContent = s.name;
-      name.title = s.name;
-      const tag = document.createElement('span');
-      tag.className = 's-tag ' + cls;
-      tag.textContent = (s.gt && s.gt.label) || '样本';
-      btn.append(idx, name, tag);
+      name.textContent = s.order_no || '未识别单号';
+      name.title = name.textContent;
+      btn.append(idx, name);
       btn.addEventListener('click', () => auditSample(s));
       grid.appendChild(btn);
     });
@@ -130,7 +127,7 @@
   }
 
   async function auditSample(s) {
-    setImage('/sample/' + encodeURIComponent(s.name), s.name);
+    setImage('/sample/' + encodeURIComponent(s.name), s.order_no || '识别中…');
     S.batch = [];
     $('#batchCard').hidden = true;
     await runAudit({ sample: s.name });
@@ -185,7 +182,7 @@
       alignColumns();
     };
     img.src = url;
-    $('#fileName').textContent = name || '未命名';
+    $('#fileName').textContent = name || '识别中…';
     $('#emptyState').hidden = true;
     $('#canvasWrap').hidden = true;
   }
@@ -227,7 +224,7 @@
     document.body.dataset.verdict = p.verdict;
     if (!p.image) return;
     $('#fileDims').textContent = `${p.image.width} × ${p.image.height}`;
-    if (p.image.name) $('#fileName').textContent = p.image.name;
+    $('#fileName').textContent = p.order_no || '未识别单号';
 
     $('#verdictIcon').innerHTML = icon(p.verdict);
     $('#verdictTitle').textContent = p.verdict_text || p.verdict;
@@ -487,8 +484,10 @@
       row.className = 'batch-item' + (i === S.batchIndex ? ' is-active' : '');
       const name = document.createElement('span');
       name.className = 'b-name';
-      name.textContent = item.name;
-      name.title = item.name;
+      const fallback = item.status === 'error' ? '识别失败'
+        : (item.status === 'idle' ? '待识别' : (item.payload ? '未识别单号' : '识别中…'));
+      name.textContent = item.order_no || fallback;
+      name.title = name.textContent;
       const b = document.createElement('span');
       b.className = 'badge ' + badgeClass(item.status);
       b.textContent = batchBadge(item.status);
@@ -496,7 +495,7 @@
       row.addEventListener('click', () => {
         if (!item.payload) return;
         S.batchIndex = i;
-        setImage(item.url, item.name);
+        setImage(item.url, item.order_no || '识别中…');
         renderPayload(item.payload);
         renderBatch();
       });
@@ -514,12 +513,14 @@
       S.batch = [];
       S.batchIndex = -1;
       $('#batchCard').hidden = true;
-      setImage(URL.createObjectURL(f), f.name);
+      setImage(URL.createObjectURL(f), '识别中…');
       await runAudit({ file: f });
       return;
     }
 
-    S.batch = files.map((f) => ({ file: f, name: f.name, url: URL.createObjectURL(f), status: 'idle', payload: null }));
+    S.batch = files.map((f) => ({
+      file: f, url: URL.createObjectURL(f), status: 'idle', payload: null, order_no: '',
+    }));
     S.batchIndex = -1;
     $('#batchCard').hidden = false;
     renderBatch();
@@ -530,13 +531,14 @@
       try {
         const p = await postFile(item.file);
         item.payload = p;
+        item.order_no = p.order_no || '';
         item.status = p.verdict;
         S.batchIndex = i;
-        setImage(item.url, item.name);
+        setImage(item.url, item.order_no || '未识别单号');
         renderPayload(p);
       } catch (e) {
         item.status = 'error';
-        toast(`${item.name}：${e.message}`);
+        toast(`${item.order_no || '回单'}：${e.message}`);
       }
       renderBatch();
     }
@@ -591,7 +593,7 @@
       if (!p || !p.annotated) return;
       const a = document.createElement('a');
       a.href = p.annotated;
-      a.download = `annotated_${(p.image && p.image.name) || 'receipt'}.jpg`;
+      a.download = `annotated_${p.order_no || 'receipt'}.jpg`;
       a.click();
     });
 
@@ -619,7 +621,7 @@
     await loadSamples();
     if (window.__PRESET__) {
       const preset = window.__PRESET__;
-      if (preset.image_url) setImage(preset.image_url, preset.payload && preset.payload.image && preset.payload.image.name);
+      if (preset.image_url) setImage(preset.image_url, (preset.payload && preset.payload.order_no) || '识别中…');
       if (preset.payload) renderPayload(preset.payload);
       return;
     }
