@@ -1,0 +1,19 @@
+{
+  "weights": "weights/yolov11_signature_alifgala.pt",
+  "split": "test",
+  "precision": 0.5397068253409086,
+  "recall": 0.18181818181818182,
+  "mAP50": 0.14382352537536816,
+  "mAP50_95": 0.04236470644956587,
+  "f1": 0.27200308436907855,
+  "image_level": {
+    "n": 187,
+    "tp": 33,
+    "tn": 30,
+    "fp": 2,
+    "fn": 122,
+    "accuracy": 0.3369,
+    "recall": 0.2129,
+    "specificity": 0.9375
+  }
+}

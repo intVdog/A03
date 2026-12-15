@@ -1,0 +1,19 @@
+{
+  "weights": "weights/signature_yolo_best.onnx",
+  "split": "test",
+  "precision": 0.9162386634315393,
+  "recall": 0.9276651901925221,
+  "mAP50": 0.9250072987731748,
+  "mAP50_95": 0.6802540714671299,
+  "f1": 0.9219165221694398,
+  "image_level": {
+    "n": 307,
+    "tp": 260,
+    "tn": 45,
+    "fp": 0,
+    "fn": 2,
+    "accuracy": 0.9935,
+    "recall": 0.9924,
+    "specificity": 1.0
+  }
+}

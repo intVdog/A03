@@ -1,0 +1,15 @@
+{
+  "data": "data/detection/data.yaml",
+  "model_init": "weights/yolov8n.pt",
+  "epochs": 14,
+  "imgsz": 512,
+  "batch": 16,
+  "best": "/home/vdog/桌面/A03/outputs/detector/yolov8n_signature/weights/best.pt",
+  "results_dict": {
+    "metrics/precision(B)": 0.9323992672846655,
+    "metrics/recall(B)": 0.8781512605042017,
+    "metrics/mAP50(B)": 0.9470828805737999,
+    "metrics/mAP50-95(B)": 0.7005334545662432,
+    "fitness": 0.7005334545662432
+  }
+}

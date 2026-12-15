@@ -1,0 +1,356 @@
+"""阶段1：签名检测（SAHI 切片 + YOLO）。
+
+设计要点
+--------
+* 检测器可替换：任何 ultralytics 兼容权重（YOLOv8s / YOLOv8n / YOLO11 / 微调版）
+  或导出的 ONNX 都能直接通过 `weights` 切换，不需要改调用方代码。
+* 切片可关闭：`slice_wh=None` 退化为整图推理，便于做 A/B 对照（这正是
+  "SAHI 到底有没有用" 的实验入口）。
+* 合并策略：切片内检测框映射回原图坐标后做类无关 NMS。这是 SAHI 的核心逻辑，
+  自实现一份可避免对 sahi 版本细节的强依赖；若安装了 sahi，可选其后端做交叉验证。
+"""
+from __future__ import annotations
+
+import time
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+
+from .calibration import calibrate_score, load_calibrator
+from .schema import Detection, Stage1Result
+
+
+def _load_image(image: str | Path | np.ndarray) -> np.ndarray:
+    if isinstance(image, np.ndarray):
+        return image
+    data = np.fromfile(str(image), dtype=np.uint8)  # 兼容中文路径
+    img = cv2.imdecode(data, cv2.IMREAD_COLOR)
+    if img is None:
+        raise ValueError(f"无法读取图像: {image}")
+    return img
+
+
+def nms_boxes(boxes: np.ndarray, scores: np.ndarray, iou_thr: float = 0.5) -> list[int]:
+    """纯 numpy 实现的类无关 NMS。"""
+    if len(boxes) == 0:
+        return []
+    x1, y1, x2, y2 = boxes[:, 0], boxes[:, 1], boxes[:, 2], boxes[:, 3]
+    areas = np.maximum(0.0, x2 - x1) * np.maximum(0.0, y2 - y1)
+    order = scores.argsort()[::-1]
+    keep: list[int] = []
+    while order.size > 0:
+        i = int(order[0])
+        keep.append(i)
+        if order.size == 1:
+            break
+        rest = order[1:]
+        xx1 = np.maximum(x1[i], x1[rest])
+        yy1 = np.maximum(y1[i], y1[rest])
+        xx2 = np.minimum(x2[i], x2[rest])
+        yy2 = np.minimum(y2[i], y2[rest])
+        inter = np.maximum(0.0, xx2 - xx1) * np.maximum(0.0, yy2 - yy1)
+        union = areas[i] + areas[rest] - inter
+        iou = np.where(union > 0, inter / np.maximum(union, 1e-9), 0.0)
+        order = rest[iou <= iou_thr]
+    return keep
+
+
+def box_iou(a: tuple, b: tuple) -> float:
+    ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+    ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    ua = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / ua if ua > 0 else 0.0
+
+
+def union_box(a: tuple, b: tuple) -> tuple[float, float, float, float]:
+    return (min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3]))
+
+
+def make_tiles(h: int, w: int, slice_wh: tuple[int, int], overlap: float) -> list[tuple[int, int, int, int]]:
+    """生成带重叠的切片坐标 (x1, y1, x2, y2)。
+
+    最后一列/行贴着图像边缘对齐，避免产生过小的边界切片。
+    """
+    sw, sh = slice_wh
+    stride_x = max(1, int(sw * (1.0 - overlap)))
+    stride_y = max(1, int(sh * (1.0 - overlap)))
+    xs = list(range(0, max(w - sw, 0) + 1, stride_x))
+    ys = list(range(0, max(h - sh, 0) + 1, stride_y))
+    if not xs or xs[-1] + sw < w:
+        xs.append(max(0, w - sw))
+    if not ys or ys[-1] + sh < h:
+        ys.append(max(0, h - sh))
+    xs = sorted(set(xs))
+    ys = sorted(set(ys))
+    tiles = []
+    for y in ys:
+        for x in xs:
+            tiles.append((x, y, min(x + sw, w), min(y + sh, h)))
+    return tiles
+
+
+class SignatureDetector:
+    """YOLO 签名检测器（支持 SAHI 切片推理）。"""
+
+    def __init__(
+        self,
+        weights: str | Path,
+        conf: float = 0.25,
+        iou: float = 0.5,
+        imgsz: int = 640,
+        device: str = "cpu",
+        use_sahi: bool | str = "auto",
+        slice_wh: tuple[int, int] | None = (512, 512),
+        sahi_min_side: int = 6000,
+        fallback_below: float = 0.5,
+        enhance_below: float = 0.0,
+        calibration: str | Path | dict | None = None,
+        overlap: float = 0.35,
+        batch_slices: int = 8,
+        max_det: int = 30,
+        min_area: float = 0.0,
+        backend: str = "native",
+    ) -> None:
+        from ultralytics import YOLO  # 延迟导入，便于无依赖时读文档
+
+        self.weights = str(weights)
+        self.conf = conf
+        self.iou = iou
+        self.imgsz = imgsz
+        self.device = device
+        # use_sahi: True 强制切片 / False 强制整图 / "auto" 按图像尺寸自适应
+        # "auto" 的依据来自实测：合成回单（最长边 993~1654px）上整图推理的
+        # 图像级准确率 98.3%、误检 0；而强制切片反而在空白回单上产生 12 个误检
+        # （切片把表格线/印章局部放大，偏离训练尺度）。只有超大扫描件
+        # （最长边 >= sahi_min_side）才启用切片。
+        self.use_sahi_cfg = use_sahi
+        self.sahi_min_side = sahi_min_side
+        # 整图推理置信度低于该值时，再补一次切片推理（小目标兜底）。
+        # 只在"整图已有候选框"时触发，避免空白单据被切片误检。
+        self.fallback_below = fallback_below
+        # 低置信/真实拍照场景：再试灰度、BGR 最大通道，取更可信的框（只用于低分图片）
+        self.enhance_below = enhance_below
+        self._calib = load_calibrator(calibration)
+        self.use_sahi = (use_sahi is not False) and slice_wh is not None
+        self._adaptive = use_sahi == "auto"
+        self.slice_wh = tuple(slice_wh) if slice_wh else None
+        self.overlap = overlap
+        self.batch_slices = batch_slices
+        self.max_det = max_det
+        self.min_area = min_area
+        self.backend = backend
+
+        self.model = YOLO(self.weights)
+        self.names = getattr(self.model, "names", {0: "signature"})
+        self.task = getattr(self.model, "task", "detect")
+        # 切片推理时把 imgsz 对齐到切片尺寸，避免 512 切片被额外放大到 640 的浪费
+        self._slice_imgsz = int(max(self.slice_wh)) if self.slice_wh else self.imgsz
+        self._sahi_model: Any = None
+
+    @staticmethod
+    def _enhance_variants(img: np.ndarray) -> dict[str, np.ndarray]:
+        """暗光/彩色纸面的简化增强：灰度、取 BGR 最大通道，几何位置保持不变。"""
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        maxbgr = np.max(img, axis=2)
+        return {
+            "gray": cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR),
+            "maxbgr": cv2.cvtColor(maxbgr.astype(np.uint8), cv2.COLOR_GRAY2BGR),
+        }
+
+    # ------------------------------------------------------------------ 后端
+    def _sahi_active(self, shape: tuple[int, int]) -> bool:
+        if not self.use_sahi:
+            return False
+        if not self._adaptive:
+            return True
+        return max(shape) >= self.sahi_min_side
+
+    @property
+    def tag(self) -> str:
+        stem = Path(self.weights).stem
+        mode = "auto" if self._adaptive else ("sahi" if self.use_sahi else "full")
+        return f"{mode}:{stem}"
+
+    def _predict(self, img: np.ndarray):
+        return self.model.predict(
+            img,
+            conf=self.conf,
+            iou=self.iou,
+            imgsz=self.imgsz,
+            device=self.device,
+            verbose=False,
+            max_det=self.max_det,
+        )
+
+    @staticmethod
+    def _parse(res, offset: tuple[int, int] = (0, 0), source: str = "") -> list[Detection]:
+        out: list[Detection] = []
+        if res is None or res.boxes is None or len(res.boxes) == 0:
+            return out
+        xyxy = res.boxes.xyxy.cpu().numpy()
+        confs = res.boxes.conf.cpu().numpy()
+        ox, oy = offset
+        for (x1, y1, x2, y2), c in zip(xyxy, confs):
+            out.append(
+                Detection(
+                    box=(float(x1) + ox, float(y1) + oy, float(x2) + ox, float(y2) + oy),
+                    score=float(c),
+                    source=source,
+                )
+            )
+        return out
+
+    # ------------------------------------------------------------ 推理入口
+    def detect(self, image: str | Path | np.ndarray) -> Stage1Result:
+        t0 = time.perf_counter()
+        img = _load_image(image)
+        h, w = img.shape[:2]
+
+        use_sahi = self._sahi_active((h, w))
+        if not use_sahi:
+            dets = self._parse(self._predict(img)[0], source=f"full:{Path(self.weights).stem}")
+        elif self.backend == "sahi":
+            dets = self._detect_sahi(img)
+        else:
+            dets = self._detect_native(img)
+
+        # 低置信增强兜底：真实手写拍照时，灰度/最大通道往往比彩色图更稳。
+        # 只替换"同一目标"的检测（高置信且与原框有重叠），避免换到背景上的错误目标。
+        enhanced = False
+        if (not use_sahi) and dets and self.enhance_below > 0:
+            top0 = max(d.score for d in dets)
+            if top0 < self.enhance_below:
+                base_best = max(dets, key=lambda d: d.score)
+                best_dets: list[Detection] | None = None
+                best_top = top0
+                for name, view in self._enhance_variants(img).items():
+                    alt = self._parse(self._predict(view)[0], source=f"{name}:{Path(self.weights).stem}")
+                    alt = [d for d in alt if d.area >= self.min_area]
+                    if not alt:
+                        continue
+                    alt_best = max(alt, key=lambda d: d.score)
+                    if alt_best.score > best_top + 0.02 and box_iou(alt_best.box, base_best.box) > 0.1:
+                        best_dets, best_top = alt, alt_best.score
+                if best_dets is not None:
+                    dets = best_dets
+                    enhanced = True
+
+        # 小目标兜底：整图分数偏低时再用切片找一遍，取更好的那一组
+        fallback = False
+        if (not use_sahi) and dets and self.fallback_below > 0:
+            full_top = max(d.score for d in dets)
+            if full_top < self.fallback_below:
+                dets2 = self._detect_native(img)
+                top2 = max((d.score for d in dets2), default=0.0)
+                if top2 > full_top:
+                    # 切片能把置信度提上来，但切片框常常只框住签名的一条横画（几何偏小）。
+                    # 两个框指向同一个目标时取并集：分数用切片的，几何用整图候选兜底。
+                    full_best = max(dets, key=lambda d: d.score)
+                    fb_best = max(dets2, key=lambda d: d.score)
+                    if box_iou(full_best.box, fb_best.box) > 0.05:
+                        merged = Detection(
+                            box=union_box(full_best.box, fb_best.box),
+                            score=fb_best.score,
+                            source=fb_best.source + "+full",
+                        )
+                        rest = [d for d in dets2 if d is not fb_best and box_iou(d.box, merged.box) < 0.5]
+                        dets = [merged] + rest
+                    else:
+                        dets = dets2
+                    fallback, use_sahi = True, True
+
+        # 过滤过小框（噪声触发）并做一次全局合并
+        dets = [d for d in dets if d.area >= self.min_area]
+        dets.sort(key=lambda d: d.score, reverse=True)
+        dets = dets[: self.max_det]
+
+        # 置信度校准（仅改展示/决策用的分数，排序不变；原始分数保留在 raw_score）
+        if self._calib:
+            for d in dets:
+                d.raw_score = float(d.score)
+                d.score = calibrate_score(d.score, self._calib)
+            dets.sort(key=lambda d: d.score, reverse=True)
+
+        elapsed = (time.perf_counter() - t0) * 1000.0
+        best = dets[0] if dets else None
+        return Stage1Result(
+            detections=dets,
+            has_signature=best is not None,
+            best=best,
+            elapsed_ms=elapsed,
+            model=self.tag,
+            sliced=use_sahi,
+            fallback=fallback,
+            enhanced=enhanced,
+        )
+
+    # --------------------------------------------------------- 原生切片实现
+    def _detect_native(self, img: np.ndarray) -> list[Detection]:
+        h, w = img.shape[:2]
+        sw, sh = self.slice_wh  # type: ignore[misc]
+        # 图像本身小于切片时，等价于整图推理
+        if h <= sh and w <= sw:
+            return self._parse(self._predict(img)[0], source=f"full:{Path(self.weights).stem}")
+
+        tiles = make_tiles(h, w, (sw, sh), self.overlap)
+        all_dets: list[Detection] = []
+        for start in range(0, len(tiles), self.batch_slices):
+            chunk = tiles[start : start + self.batch_slices]
+            crops = [img[y1:y2, x1:x2] for (x1, y1, x2, y2) in chunk]
+            results = self.model.predict(
+                crops,
+                conf=self.conf,
+                iou=self.iou,
+                imgsz=self._slice_imgsz,
+                device=self.device,
+                verbose=False,
+                max_det=self.max_det,
+            )
+            for (x1, y1, _, _), res in zip(chunk, results):
+                all_dets.extend(self._parse(res, offset=(x1, y1), source=f"sahi:{Path(self.weights).stem}"))
+
+        if not all_dets:
+            return []
+        boxes = np.array([d.box for d in all_dets], dtype=np.float32)
+        scores = np.array([d.score for d in all_dets], dtype=np.float32)
+        keep = nms_boxes(boxes, scores, self.iou)
+        return [all_dets[i] for i in keep]
+
+    # -------------------------------------------------- 可选 sahi 库后端
+    def _detect_sahi(self, img: np.ndarray) -> list[Detection]:
+        if self._sahi_model is None:
+            from sahi import AutoDetectionModel
+            from sahi.utils.cv import read_image  # noqa: F401
+
+            self._sahi_model = AutoDetectionModel.from_pretrained(
+                model_type="ultralytics",
+                model_path=self.weights,
+                confidence_threshold=self.conf,
+                device=self.device,
+            )
+        from sahi.predict import get_sliced_prediction
+
+        sw, sh = self.slice_wh  # type: ignore[misc]
+        result = get_sliced_prediction(
+            img,
+            self._sahi_model,
+            slice_height=sh,
+            slice_width=sw,
+            overlap_height_ratio=self.overlap,
+            overlap_width_ratio=self.overlap,
+            verbose=False,
+        )
+        dets = []
+        for pred in result.object_prediction_list:
+            x1, y1, x2, y2 = pred.bbox.to_xyxy()
+            dets.append(
+                Detection(
+                    box=(float(x1), float(y1), float(x2), float(y2)),
+                    score=float(pred.score.value),
+                    source=f"sahi:{Path(self.weights).stem}",
+                )
+            )
+        return dets

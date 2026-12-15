@@ -1,0 +1,320 @@
+"""级联编排：把四个可替换的层串成一条审核流水线。
+
+    image ──> Detector(阶段1) ──> PositionValidator(阶段2) ──> QualityGrader(阶段3) ──> DecisionMaker
+                     │                     │                        │                    │
+                 可换权重              可换规则/版面分析          可换规则/MobileNet       可换策略
+
+每一层单独计时、单独产出 dataclass，因此任意一层都可以被单独替换或单独评测：
+    pipeline.detector   = SignatureDetector(weights="weights/yolov11n.pt")
+    pipeline.grader.mode = "rule"      # 关掉 MobileNet，只跑传统指标
+    pipeline.position.method = "none"  # 关掉位置校验
+"""
+from __future__ import annotations
+
+import time
+from dataclasses import replace
+from pathlib import Path
+from typing import Sequence
+
+import numpy as np
+
+from .calibration import calibrate_score, load_calibrator
+from .classifier import QualityGrader
+from .config import PipelineConfig
+from .decision import DecisionMaker, derive_category
+from .detector import SignatureDetector, _load_image
+from .position import PositionValidator
+from .llm import LLMReviewer
+from .provenance import ProvenanceChecker
+from .schema import AuditResult
+from .utils import annotate, imread_unicode, imwrite_unicode, summarize, write_csv
+
+
+class SignatureAuditPipeline:
+    """完整的签名审核级联。"""
+
+    def __init__(
+        self,
+        cfg: PipelineConfig | None = None,
+        detector: SignatureDetector | None = None,
+        position: PositionValidator | None = None,
+        grader: QualityGrader | None = None,
+        decision: DecisionMaker | None = None,
+    ) -> None:
+        self.cfg = cfg or PipelineConfig()
+        self._detector = detector
+        self._position = position
+        self._position_layout = None
+        self._position_none = None
+        self._grader = grader
+        self._provenance = None
+        self._llm = None
+        # 置信度校准：检测分数已校准，决策阈值仍以原始模型分数配置，
+        # 这里把阈值映射到校准空间，保证"低置信转人工"的判定点不变。
+        self._calibrator = load_calibrator(self.cfg.detector.calibration)
+        if decision is None:
+            policy = self.cfg.decision
+            if self._calibrator:
+                policy = replace(
+                    policy,
+                    min_det_score=calibrate_score(policy.min_det_score, self._calibrator),
+                    manual_below_score=calibrate_score(policy.manual_below_score, self._calibrator),
+                )
+            decision = DecisionMaker(policy)
+        self._decision = decision
+
+    # -------------------------------------------------- 延迟构建（便于替换）
+    @property
+    def detector(self) -> SignatureDetector:
+        if self._detector is None:
+            d = self.cfg.detector
+            self._detector = SignatureDetector(
+                weights=d.weights,
+                conf=d.conf,
+                iou=d.iou,
+                imgsz=d.imgsz,
+                device=d.device,
+                use_sahi=d.use_sahi,
+                sahi_min_side=d.sahi_min_side,
+                fallback_below=d.fallback_below,
+                enhance_below=d.enhance_below,
+                calibration=d.calibration,
+                slice_wh=tuple(d.slice_wh) if d.slice_wh else None,  # type: ignore[arg-type]
+                overlap=d.overlap,
+                batch_slices=d.batch_slices,
+                max_det=d.max_det,
+                min_area=d.min_area,
+                backend=d.backend,
+            )
+        return self._detector
+
+    @detector.setter
+    def detector(self, value: SignatureDetector) -> None:
+        self._detector = value
+
+    def _build_position(self, method: str) -> PositionValidator:
+        p = self.cfg.position
+        return PositionValidator(
+            method=method,
+            template_path=p.templates_path,
+            margin=p.margin,
+            min_overlap=p.min_overlap,
+            require_center=p.require_center,
+            auto_min_iou=p.auto_min_iou,
+            layout_kwargs=p.layout,
+        )
+
+    @property
+    def position(self) -> PositionValidator:
+        if self._position is None:
+            self._position = self._build_position(self.cfg.position.method)
+        return self._position
+
+    def _position_for(self, method: str | None) -> PositionValidator:
+        """按请求临时切换位置校验方式（摄像头特写模式用 layout）。"""
+        if not method or method == self.position.method:
+            return self.position
+        if method == "layout":
+            if self._position_layout is None:
+                self._position_layout = self._build_position("layout")
+            return self._position_layout
+        if method == "none":
+            if self._position_none is None:
+                self._position_none = self._build_position("none")
+            return self._position_none
+        return self.position
+
+    @position.setter
+    def position(self, value: PositionValidator) -> None:
+        self._position = value
+
+    @property
+    def grader(self) -> QualityGrader:
+        if self._grader is None:
+            q = self.cfg.quality
+            self._grader = QualityGrader(
+                mode=q.mode,
+                checkpoint=q.checkpoint,
+                rule_thresholds=q.rule,
+                device=q.device,
+                pad_ratio=q.pad_ratio,
+            )
+        return self._grader
+
+    @grader.setter
+    def grader(self, value: QualityGrader) -> None:
+        self._grader = value
+
+    @property
+    def provenance(self) -> ProvenanceChecker:
+        if self._provenance is None:
+            p = self.cfg.provenance
+            self._provenance = ProvenanceChecker(
+                key_path=p.key_path, registry_path=p.registry, max_age_days=p.max_age_days)
+        return self._provenance
+
+    @property
+    def llm(self) -> LLMReviewer:
+        if self._llm is None:
+            self._llm = LLMReviewer(self.cfg.llm)
+        return self._llm
+
+    @property
+    def decision(self) -> DecisionMaker:
+        return self._decision
+
+    # -------------------------------------------------------------- 单张审核
+    def run(
+        self,
+        image: str | Path | np.ndarray,
+        template: str | None = None,
+        image_name: str | None = None,
+        position_method: str | None = None,
+    ) -> AuditResult:
+        t0 = time.perf_counter()
+        result = AuditResult(image=image_name or (str(image) if not isinstance(image, np.ndarray) else "<ndarray>"))
+
+        try:
+            img = _load_image(image)
+        except Exception as exc:  # noqa: BLE001
+            result.error = f"读图失败: {exc}"
+            result.decision.reasons = ["read_error"]
+            result.category, result.category_detail = "待人工", "读图失败"
+            result.total_ms = (time.perf_counter() - t0) * 1000.0
+            return result
+
+        h, w = img.shape[:2]
+
+        # ---- 阶段0：防伪来源校验（可选）----
+        if self.cfg.provenance.enabled:
+            result.provenance = self.provenance.check(img)
+
+        # ---- 阶段1：签名检测 ----
+        result.stage1 = self.detector.detect(img)
+
+        # 防伪二维码区域内的检出多为"二维码纹理"误检：命中防伪码时过滤掉。
+        if result.provenance.bbox and result.stage1.detections:
+            qx1, qy1, qx2, qy2 = result.provenance.bbox
+            kept = []
+            for det in result.stage1.detections:
+                cx, cy = det.center
+                inside_center = qx1 <= cx <= qx2 and qy1 <= cy <= qy2
+                ix1, iy1 = max(det.box[0], qx1), max(det.box[1], qy1)
+                ix2, iy2 = min(det.box[2], qx2), min(det.box[3], qy2)
+                inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+                det_area = max(1e-6, (det.box[2] - det.box[0]) * (det.box[3] - det.box[1]))
+                if inside_center or inter / det_area > 0.5:
+                    continue
+                kept.append(det)
+            if len(kept) != len(result.stage1.detections):
+                result.stage1.detections = kept
+                result.stage1.best = max(kept, key=lambda d: d.score) if kept else None
+                result.stage1.has_signature = bool(kept)
+
+        # ---- 阶段2：位置校验 ----
+        position = self._position_for(position_method)
+        if result.stage1.best is None:
+            result.stage2.status = "fail"
+            result.stage2.reason = "未检测到签名，无法做位置校验"
+            result.stage2.method = position.method
+        else:
+            result.stage2 = position.check(
+                result.stage1.best,
+                template=template or self.cfg.position.template,
+                shape=(h, w),
+                img=img,
+            )
+
+        # ---- 阶段3：质量分级 ----
+        if result.stage1.best is None:
+            result.stage3.clarity = "skipped"
+            result.stage3.completeness = "skipped"
+            result.stage3.grader = self.grader.backend
+        else:
+            result.stage3 = self.grader.grade_box(img, result.stage1.best.box)
+
+        # ---- 决策层 ----
+        result.decision = self._decision.decide(result.stage1, result.stage2, result.stage3,
+                                                result.provenance)
+        result.verdict = result.decision.verdict
+        result.reasons = list(result.decision.reasons)
+        result.category, result.category_detail = derive_category(
+            result.stage1.has_signature, result.verdict, result.reasons)
+
+        # ---- 可选：大模型复核（默认关闭，只在转人工/按配置时调用）----
+        llm_cfg = self.cfg.llm
+        if llm_cfg.enabled and self.llm.ready:
+            if (not llm_cfg.only_manual) or result.verdict == "manual":
+                result.llm = self.llm.review(img, result)
+
+        result.total_ms = (time.perf_counter() - t0) * 1000.0
+        return result
+
+    # -------------------------------------------------------------- 批量审核
+    def run_batch(
+        self,
+        paths: Sequence[str | Path],
+        out_dir: str | Path | None = None,
+        template: str | None = None,
+        save_vis: bool = True,
+        save_csv: bool = True,
+        verbose: bool = True,
+    ) -> list[AuditResult]:
+        out = Path(out_dir or self.cfg.out_dir)
+        vis_dir = out / "annotated"
+        results: list[AuditResult] = []
+        for i, p in enumerate(paths, 1):
+            try:
+                img = imread_unicode(p)
+                res = self.run(img, template=template, image_name=str(p))
+                if save_vis:
+                    imwrite_unicode(vis_dir / f"{Path(p).stem}.jpg", annotate(img, res))
+            except Exception as exc:  # noqa: BLE001
+                res = AuditResult(image=str(p), error=str(exc), verdict="manual",
+                                  category="待人工", category_detail="处理失败")
+            results.append(res)
+            if verbose:
+                print(f"[{i}/{len(paths)}] {Path(p).name}: {res.verdict} "
+                      f"({','.join(res.reasons) or 'ok'}) {res.total_ms:.0f}ms")
+
+        if save_csv:
+            write_csv([r.summary_row() for r in results], out / "audit_results.csv")
+            import json
+
+            (out / "summary.json").write_text(
+                json.dumps(summarize(results), ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        return results
+
+    def describe(self) -> dict:
+        d = self.cfg.detector
+        return {
+            "stage1_detector": {
+                "weights": Path(d.weights).name,
+                "sahi": d.use_sahi,
+                "slice_wh": d.slice_wh,
+                "overlap": d.overlap,
+                "conf": d.conf,
+            },
+            "stage2_position": {
+                "method": self.cfg.position.method,
+                "template": self.cfg.position.template,
+                "margin": self.cfg.position.margin,
+            },
+            "stage3_quality": {
+                "grader": self.grader.backend,
+                "checkpoint": Path(self.cfg.quality.checkpoint).name
+                if Path(self.cfg.quality.checkpoint).exists()
+                else None,
+            },
+            "provenance": {
+                "enabled": self.cfg.provenance.enabled,
+                "method": self.cfg.provenance.method,
+                "require": self.cfg.decision.require_provenance,
+            },
+            "llm": {"enabled": self.cfg.llm.enabled, "model": self.cfg.llm.model},
+            "decision": {
+                "manual_below_score": self.cfg.decision.manual_below_score,
+                "position_fail_is_manual": self.cfg.decision.position_fail_is_manual,
+            },
+        }

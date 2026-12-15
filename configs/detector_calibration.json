@@ -1,0 +1,17 @@
+{
+  "method": "platt",
+  "a": 2.2534845196422313,
+  "b": 0.48646978004883207,
+  "weights": "/home/vdog/桌面/A03/weights/signature_yolo_best.pt",
+  "fitted_on": "/home/vdog/桌面/A03/data/detection/images/val",
+  "n_boxes": 355,
+  "brier_raw": 0.06532912659979258,
+  "brier_calibrated": 0.04594748226903958,
+  "enhance_below": 0.75,
+  "created": "2026-12-15T13:52:45",
+  "test": {
+    "n_boxes": 295,
+    "brier_raw": 0.067537,
+    "brier_calibrated": 0.052178
+  }
+}

@@ -1,0 +1,133 @@
+"""配置加载：YAML -> dataclass，每层参数独立，便于逐层替换与 A/B 对照。"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from .decision import DecisionPolicy
+from .llm import LLMConfig
+
+
+def _expand(value: Any) -> Any:
+    """把配置里的相对路径按项目根目录展开。"""
+    if isinstance(value, str) and value.split("/")[0] in ("weights", "configs", "data", "outputs", "docs"):
+        root = Path(__file__).resolve().parents[2]
+        return str(root / value)
+    return value
+
+
+@dataclass
+class DetectorConfig:
+    weights: str = "weights/best.pt"
+    conf: float = 0.25
+    iou: float = 0.5
+    imgsz: int = 640
+    device: str = "cpu"
+    use_sahi: bool | str = "auto"   # true | false | "auto"（按图像尺寸自适应）
+    sahi_min_side: int = 6000       # auto 模式下启用切片的最长边阈值
+    fallback_below: float = 0.5     # 整图置信度低于此值时补一次切片推理
+    enhance_below: float = 0.75     # 原始置信度低于此值时再试灰度/最大通道（手写拍照兜底）
+    calibration: str | None = "configs/detector_calibration.json"  # Platt 置信度校准
+    slice_wh: list[int] | None = field(default_factory=lambda: [512, 512])
+    overlap: float = 0.35
+    batch_slices: int = 8
+    max_det: int = 30
+    min_area: float = 0.0
+    backend: str = "native"  # native | sahi
+
+    def resolved(self) -> "DetectorConfig":
+        self.weights = _expand(self.weights)
+        if self.calibration:
+            self.calibration = _expand(self.calibration)
+        self.slice_wh = list(self.slice_wh) if self.slice_wh else None
+        return self
+
+
+@dataclass
+class PositionConfig:
+    method: str = "template"          # template | layout | none
+    template: str | None = None
+    templates_path: str = "configs/templates.yaml"
+    margin: float = 0.02
+    min_overlap: float = 0.5
+    require_center: bool = True
+    auto_min_iou: float = 0.9     # template=auto 时，版式候选与模板的最小 IoU
+    layout: dict[str, Any] = field(default_factory=dict)
+
+    def resolved(self) -> "PositionConfig":
+        self.templates_path = _expand(self.templates_path)
+        return self
+
+
+@dataclass
+class QualityConfig:
+    mode: str = "auto"                # auto | mobilenet | rule
+    checkpoint: str = "weights/quality_mobilenetv3s.pt"
+    device: str = "cpu"
+    pad_ratio: float = 0.10
+    rule: dict[str, Any] = field(
+        default_factory=lambda: {
+            "lap_var": 400.0,
+            "fill_ratio": 0.05,
+            "largest_cc_ratio": 0.45,
+            "small_cc_count": 12,
+            "uncertain_band": 0.15,
+        }
+    )
+
+    def resolved(self) -> "QualityConfig":
+        self.checkpoint = _expand(self.checkpoint)
+        return self
+
+
+@dataclass
+class ProvenanceConfig:
+    """防伪来源校验（带签名的二维码）。"""
+
+    enabled: bool = False
+    method: str = "qr"
+    key_path: str = "configs/anti_counterfeit.key"
+    registry: str | None = None      # 签发登记表（jsonl），用于查订单是否存在
+    max_age_days: float | None = None
+
+    def resolved(self) -> "ProvenanceConfig":
+        self.key_path = _expand(self.key_path)
+        if self.registry:
+            self.registry = _expand(self.registry)
+        return self
+
+
+@dataclass
+class PipelineConfig:
+    detector: DetectorConfig = field(default_factory=DetectorConfig)
+    position: PositionConfig = field(default_factory=PositionConfig)
+    quality: QualityConfig = field(default_factory=QualityConfig)
+    provenance: ProvenanceConfig = field(default_factory=ProvenanceConfig)
+    llm: LLMConfig = field(default_factory=LLMConfig)
+    decision: DecisionPolicy = field(default_factory=DecisionPolicy)
+    out_dir: str = "outputs"
+
+    @classmethod
+    def from_yaml(cls, path: str | Path) -> "PipelineConfig":
+        with open(path, "r", encoding="utf-8") as f:
+            raw = yaml.safe_load(f) or {}
+        return cls.from_dict(raw)
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "PipelineConfig":
+        def pick(dc, src):
+            known = set(dc.__dataclass_fields__)  # type: ignore[attr-defined]
+            return dc(**{k: v for k, v in (src or {}).items() if k in known})
+
+        return cls(
+            detector=pick(DetectorConfig, raw.get("detector")).resolved(),
+            position=pick(PositionConfig, raw.get("position")).resolved(),
+            quality=pick(QualityConfig, raw.get("quality")).resolved(),
+            provenance=pick(ProvenanceConfig, raw.get("provenance")).resolved(),
+            llm=pick(LLMConfig, raw.get("llm")),
+            decision=DecisionPolicy.from_dict(raw.get("decision")),
+            out_dir=raw.get("out_dir", "outputs"),
+        )

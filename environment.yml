@@ -1,0 +1,37 @@
+# conda 环境定义（micromamba / conda 均可使用）
+#
+#   micromamba env create -f environment.yml -n sigaudit
+#   # 或
+#   conda env create -f environment.yml
+#
+# 说明：本机原无 conda，且 $HOME 在沙箱内只读，项目把 conda 根前缀重定向到
+# env/mamba，并用 scripts/env.sh 封装全部路径。若在普通机器上重建环境，可直接
+# 用标准 conda/micromamba 命令，只要保证激活后能 import torch/cv2/ultralytics。
+name: sigaudit
+channels:
+  - conda-forge
+  - pytorch
+dependencies:
+  - python=3.10
+  - pip
+  # 图像 / 指标 / 训练依赖（conda-forge 下载比 pip 稳，且自带正确的 libstdc++）
+  - opencv>=4.8
+  - numpy>=1.24,<3
+  - scipy
+  - scikit-learn
+  - pandas
+  - pyarrow
+  - matplotlib
+  - pyyaml
+  - tqdm
+  - requests
+  - psutil
+  - py-cpuinfo
+  - polars                # ultralytics 读取 results.csv 需要
+  - pip:
+      - torch>=2.0            # CPU 版；有 GPU 请按官方命令装对应 CUDA 版本
+      - torchvision>=0.15
+      - ultralytics>=8.2
+      - zxing-cpp>=2.3
+      - onnx>=1.15
+      - onnxruntime>=1.16

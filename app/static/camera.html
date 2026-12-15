@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>实时摄像头检测 · 回单签名审核</title>
+<link rel="stylesheet" href="/static/style.css">
+<style>
+  .cam-layout {
+    position: relative; z-index: 1;
+    display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(320px, .65fr);
+    gap: 18px; max-width: 1500px; margin: 0 auto; padding: 20px 24px 64px;
+    align-items: start;
+  }
+  .cam-stage {
+    position: relative; background: #05070c; border: 1px solid var(--border);
+    border-radius: 14px; overflow: hidden;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .cam-stage:not(.has-video) { min-height: 260px; }
+  .cam-stage video { display: block; width: 100%; height: auto; background: #000; }
+  .cam-placeholder {
+    position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center;
+    justify-content: center; gap: 8px; color: #9aa5b8; font-size: 12px; text-align: center;
+    padding: 24px; line-height: 1.7;
+  }
+  .cam-placeholder strong { font-size: 15px; color: #e7ebf2; }
+  .cam-overlay { position: absolute; inset: 0; pointer-events: none; }
+  .cam-overlay .box, .cam-overlay .slot-box, .cam-overlay .qr-box {
+    position: absolute; border: 2px solid var(--pass); border-radius: 5px;
+    box-shadow: 0 0 0 1px rgba(0, 0, 0, .25);
+  }
+  .cam-overlay .box.secondary { border-color: var(--text-dim); border-width: 1.5px; }
+  .cam-overlay .slot-box { border: 2px dashed #f59e0b; }
+  .cam-overlay .qr-box { border: 2px solid var(--accent-2); }
+  .cam-overlay .box-label {
+    position: absolute; transform: translateY(-100%);
+    background: var(--label-bg); color: var(--label-ink); font-size: 11px;
+    padding: 2px 6px; border-radius: 4px; white-space: nowrap;
+  }
+  .cam-controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 12px; }
+  .cam-check { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--text-dim); cursor: pointer; }
+  .cam-note { margin: 12px 0 0; font-size: 11.5px; color: var(--text-dim); line-height: 1.75; }
+  .cam-note code { font-size: 11px; background: var(--surface-2); padding: 1px 5px; border-radius: 4px; }
+  .cam-tip {
+    margin-top: 10px; padding: 8px 10px; border-radius: 10px; font-size: 11.5px;
+    line-height: 1.65; color: var(--manual); background: var(--manual-soft);
+  }
+  .cam-check input[type="range"] { width: 92px; accent-color: var(--accent); }
+  .cam-verdict { font-size: 32px; font-weight: 800; letter-spacing: .5px; margin: 4px 0 2px; color: var(--text); }
+  .cam-verdict.pass { color: var(--pass); }
+  .cam-verdict.reject { color: var(--fail); }
+  .cam-verdict.manual { color: var(--manual); }
+  .cam-sub { font-size: 12.5px; color: var(--text-dim); line-height: 1.7; }
+  .cam-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; min-height: 22px; }
+  .cam-chip {
+    font-size: 11px; padding: 3px 8px; border-radius: 999px;
+    background: var(--fail-soft); color: var(--fail); border: 1px solid transparent;
+  }
+  .cam-chip.ok { background: var(--pass-soft); color: var(--pass); }
+  .cam-chip.warn { background: var(--manual-soft); color: var(--manual); }
+  .cam-block { margin-top: 12px; padding-top: 10px; border-top: 1px dashed var(--border); font-size: 12px; }
+  .cam-row { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; padding: 3px 0; }
+  .cam-row .k { color: var(--text-dim); flex: none; }
+  .cam-row .v { text-align: right; color: var(--text); word-break: break-all; }
+  .cam-row .v.ok { color: var(--pass); }
+  .cam-row .v.bad { color: var(--fail); }
+  .cam-row .v.warn { color: var(--manual); }
+  @media (max-width: 1000px) {
+    .cam-layout { grid-template-columns: 1fr; padding: 14px 14px 48px; }
+    .cam-verdict { font-size: 26px; }
+    .topbar { padding: 10px 14px; }
+  }
+</style>
+</head>
+<body>
+<div class="aurora" aria-hidden="true"></div>
+
+<header class="topbar">
+  <div class="brand">
+    <div class="logo" aria-hidden="true">
+      <svg viewBox="0 0 32 32" fill="none">
+        <rect x="3" y="8" width="19" height="16" rx="4" stroke="currentColor" stroke-width="1.6"/>
+        <path d="M22 13.5l7-3v11l-7-3z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+        <circle cx="11" cy="16" r="3" stroke="currentColor" stroke-width="1.6"/>
+      </svg>
+    </div>
+    <div class="brand-text">
+      <h1>实时摄像头检测</h1>
+      <p>浏览器摄像头 · 自动连续审核</p>
+    </div>
+  </div>
+  <div class="topbar-right">
+    <span class="pill" id="camMetaPill">未连接</span>
+    <a class="pill pill-link" href="/">返回审核</a>
+    <button class="pill pill-link" id="camThemeBtn" type="button">切换主题</button>
+  </div>
+</header>
+
+<main class="cam-layout">
+  <section class="card">
+    <div class="card-head">
+      <h2>浏览器摄像头</h2>
+      <span class="hint" id="camStatus">未开启</span>
+    </div>
+    <div class="cam-stage">
+      <video id="camVideo" autoplay muted playsinline></video>
+      <div class="cam-placeholder" id="camPlaceholder">
+        <strong>摄像头未开启</strong>
+        <span>点击下方「开启摄像头」，并在浏览器中允许摄像头权限。<br>
+        建议使用 http://127.0.0.1:7860/camera 打开；局域网 IP 的 HTTP 页面会被浏览器禁用摄像头。</span>
+      </div>
+      <div class="cam-overlay" id="camOverlay"></div>
+    </div>
+    <div class="cam-controls">
+      <button class="chip-btn is-active" id="camStart" type="button">开启摄像头</button>
+      <button class="chip-btn" id="camStop" type="button" disabled>停止</button>
+      <button class="chip-btn" id="camShot" type="button" disabled>单帧审核</button>
+      <label class="cam-check"><input type="checkbox" id="camAuto" checked> 自动实时</label>
+      <select class="chip-select" id="camDevice" title="选择摄像头"></select>
+      <select class="chip-select" id="camTemplate" title="签名栏模板"></select>
+      <select class="chip-select" id="camMode" title="取景模式">
+        <option value="full">整张回单</option>
+        <option value="closeup">签名栏特写</option>
+      </select>
+      <label class="cam-check" id="camZoomWrap" hidden>变焦 <input type="range" id="camZoom" min="1" max="1" step="0.1"></label>
+    </div>
+    <p class="cam-note">
+      实时模式会在上一帧审核完成后立即抓取下一帧（含防伪码校验时通常 0.3~0.6 秒一帧），
+      采集分辨率会尽量请求 3840×2160。若你的摄像头只有 1080p，整张 A4 拍进来时防伪码
+      只有约 2 像素/模块，软件无法稳定解出；请把摄像头切到「签名栏特写」（同时拍到签名栏和
+      防伪码，位置改用版面分析），或改用 2K/4K 摄像头。手机/局域网摄像头无法使用浏览器权限时，
+      改用本机脚本：<code>python scripts/camera_audit.py --source 0</code>（USB）或
+      <code>--source http://手机IP:8080/video</code>（IP Webcam），详见 README。
+    </p>
+  </section>
+
+  <aside class="card">
+    <div class="card-head">
+      <h2>实时结论</h2>
+      <span class="hint" id="camPerf"></span>
+    </div>
+    <div class="cam-verdict" id="camVerdict">—</div>
+    <div class="cam-sub" id="camSub">等待摄像头画面…</div>
+    <div class="cam-tip" id="camTip" hidden></div>
+    <div class="cam-chips" id="camReasons"></div>
+    <div class="cam-block" id="camProv"></div>
+    <div class="cam-block" id="camFlow"></div>
+    <div class="cam-block" id="camMetrics"></div>
+  </aside>
+</main>
+
+<script src="/static/camera.js"></script>
+</body>
+</html>

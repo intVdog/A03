@@ -1,0 +1,659 @@
+# 物流回单智能签名审核系统
+
+级联架构的签名审核系统：**检测 → 位置 → 质量 → 决策**，每一层可独立验证、独立替换。
+面向物流回单场景，解决"有没有签名 / 签名在哪 / 签得好不好"三个递进问题。
+
+```
+回单原图
+  → 阶段1  SAHI 切片 + YOLO 签名检测         → 签名框 + 置信度
+  → 阶段2  签名栏 ROI 位置校验（版面规则）    → 位置通过 / 位置异常
+  → 阶段3  ROI 质量分级（传统指标 + MobileNetV3-Small 融合） → 清晰度 + 完整性（含置信度）
+  → 决策层 位置 ∧ 清晰度 ∧ 完整性              → 合格 / 不合格原因 / 转人工
+```
+
+级联的意义：检测模型可以换（YOLOv8n ↔ YOLOv8s ↔ 微调版 ↔ ONNX），质量分类器可以换
+（规则 ↔ MobileNetV3），位置规则可以换（预定义区域 ↔ 版面分析 ↔ 关闭），三者互不阻塞。
+
+---
+
+## 1. 快速开始
+
+```bash
+# 1) 激活环境（首次会自动检查依赖）
+source scripts/env.sh
+
+# 2) 单张审核（默认开启防伪码校验，无有效码 -> 不合格）
+python scripts/run_audit.py --input 回单.jpg
+# 只测检测/位置/质量时临时关闭防伪码
+python scripts/run_audit.py --input data/synthetic/images/syn_00001.jpg --no-provenance
+
+# 3) 批量审核（输出 CSV + 标注图 + 汇总；QA 演示用 --no-provenance）
+python scripts/run_audit.py --input data/synthetic/images --limit 100 --out outputs/batch --no-provenance
+
+# 4) Web 演示（亮/暗主题、快捷键 T；默认验防伪码；顶部「实时摄像头」进入 /camera）
+python app/webapp.py --port 7860     # 打开 http://127.0.0.1:7860
+
+# 5) ONNX 部署（先导出，再用 ONNX 配置跑）
+python tools/export_onnx.py
+python scripts/run_audit.py --input 回单.jpg --config configs/deploy_onnx.yaml
+```
+
+环境说明：本机原本没有 conda，且 `$HOME` 在沙箱内只读，因此 conda 根前缀被重定向到
+`env/mamba`（micromamba 管理，环境名 `sigaudit`）。`scripts/env.sh` 已封装全部路径，
+`source` 一次即可，无需手工激活。
+
+> 仓库说明：`env/` 与 `data/raw/` 不提交到 Git（分别用 `scripts/setup_env.sh` 和
+> `tools/fetch_datasets.py` 重建/下载）；构建好的训练/评测数据在 `data/`，权重在
+> `weights/`。`outputs/` 只保留打印测试单（`outputs/print/`）、顶层指标 JSON 和训练元数据，
+> 其余大体积生成物请在本地重跑生成。
+
+---
+
+## 2. 目录结构
+
+```
+configs/
+  default.yaml          # 四层参数（检测/位置/质量/决策）
+  templates.yaml        # 签名栏模板库（归一化坐标）
+src/sigaudit/
+  detector.py           # 阶段1：YOLO + SAHI 切片（自实现 NMS 合并 / 可选 sahi 库后端）
+  position.py           # 阶段2：模板规则 + 版面分析（霍夫直线 + 形态学单元格）
+  quality.py            # 阶段3：传统指标（拉普拉斯方差/填充率/连通域/笔画宽度）
+  classifier.py         # 阶段3：MobileNetV3-Small + 手工特征融合，双分类头
+  decision.py           # 决策层：双阈值三分判决（合格/不合格/转人工）
+  provenance.py         # 防伪来源校验（带签名的二维码，HMAC）
+  calibration.py        # 检测置信度校准（Platt scaling），原始分保留
+  llm.py                # 可选：转人工样本交给大模型复核（OpenAI 兼容接口）
+  pipeline.py           # 级联编排，逐层计时、逐层可替换
+  config.py schema.py utils.py
+tools/
+  fetch_datasets.py     # 下载开源签名数据集（HF 镜像，带 429 退避）
+  fix_lfs.py            # 修复 git clone 得到的 LFS 指针文件
+  gen_synthetic_receipts.py  # 合成回单：表格/红章/签名栏 + 质量标签
+  gen_handwriting_receipts.py  # 中英文手写签名回单（训练/评测，带质量与位置标签）
+  gen_cn_signature_set.py    # 纯中文楷体签名评测集（80 张）
+  eval_handwriting.py        # 中英文手写评测：按文种拆分 检测/位置/质量/端到端
+  prepare_dataset.py    # 汇总为 YOLO 检测数据集
+  train_detector.py     # 阶段1 微调（yolov8n/s，CPU 可跑）
+  build_quality_dataset.py   # ROI 裁剪 + 传统指标预标注
+  train_quality.py      # 阶段3 训练（冻结骨干 → 全量微调）
+  calibrate_thresholds.py    # 双阈值标定 + 规则阈值分位标定
+  evaluate.py           # 检测层 mAP / 端到端审核准确率
+  eval_position.py      # 阶段2 独立验证（真值框隔离检测噪声）
+  issue_receipt.py      # 签发：贴带签名防伪二维码 + 写登记表
+  verify_provenance.py  # 批量验防伪码（解二维码 -> 验签 -> 查登记表）
+  provenance_demo.py    # 防伪演示：签发真回单 + 四类伪造 + 端到端判决
+  benchmark.py          # 逐层耗时 + SAHI 开关对照
+  analyze_detector_by_source.py  # 按来源（合成/公开/手写）拆分检测表现
+  eval_cn_signature.py   # 中文签名域外对照实验
+  fit_calibration.py     # 在检测验证集上拟合置信度校准（Platt）
+  export_onnx.py         # 导出部署用 ONNX（检测 + 质量）及校验
+  export_annotation.py   # 导出 Label Studio JSON / LabelImg VOC
+  import_labelstudio.py  # Label Studio 结果转回 YOLO 标签
+  acceptance_report.py   # 需求指标汇总（输出 outputs/acceptance.json）
+scripts/
+  setup_env.sh          # 从零重建环境（micromamba）
+  env.sh                # 环境激活（source 一次）
+  run_audit.py          # 批量审核 CLI
+  camera_audit.py       # 实时摄像头：USB / 手机 IP Webcam / RTSP / 视频文件
+app/webapp.py           # 标准库 HTTP 服务（静态资源 + JSON API）
+app/static/             # 前端：index.html / style.css / app.js / camera.html / camera.js
+environment.yml         # conda 环境定义
+weights/                # 权重（检测 + 质量分类器）
+data/                   # 数据集（raw / synthetic / detection / quality）
+outputs/                # 评测结果 JSON / 打印测试单；大体积训练/批量结果本地生成
+```
+
+---
+
+## 3. 数据
+
+| 来源 | 内容 | 用途 |
+| --- | --- | --- |
+| `Ultralytics/Signature` | 100 训练 / 35 验证，视频帧签名 | 检测 |
+| `LibreYOLO/signatures-xc8up` | 257 / 74 / 37，文档扫描签名 | 检测 |
+| 合成回单（本项目生成） | 1000 张，含表格线、红章、签名栏 | 检测 + 质量分级 + 位置 |
+| 合成中文签名回单（`data/cn_signature`） | 80 张，楷体中文姓名 | 纯中文评测集 |
+| 中英文手写签名回单（`data/handwriting`） | 800 张（中文 420 / 英文 289 / 无签名 91） | 检测 + 质量 + 位置 |
+| 中英文手写签名评测集（`data/handwriting_eval`） | 200 张（中文 99 / 英文 78 / 无签名 23） | 仅评测 |
+
+合成回单刻意复现真实痛点：**红章与签名重叠**、细笔画、模糊、笔画断裂、签名签错位置。
+它同时输出三类真值标签（`data/synthetic/meta.jsonl`）：
+
+- `clarity`: `clear` / `blur`
+- `completeness`: `complete` / `broken`
+- `position`: `in_slot` / `out_slot`
+- 以及 `has_signature`（含 164 张**无签名负样本**，避免模型学到"每张图都有签名"的偏置）
+
+质量数据集另外用传统指标对公开签名数据做**预标注**，只保留高置信样本（264 个 ROI），
+即方案中"传统指标用于预标注而非最终判决"的落地。
+
+---
+
+## 4. 各层实现要点
+
+### 阶段0 防伪码校验（默认开启，`provenance.py`）
+
+默认先解码防伪二维码、验 HMAC 签名、查签发登记表；**无有效码一律判不合格**（"来源不可信"）。
+识别到二维码后还会过滤二维码区域内的误检签名（二维码纹理容易被当成签名），避免二维码
+被误判为签名。调试或质量评测时可加 `--no-provenance` 关闭。详见第 9 节。
+
+### 阶段1 签名检测（`detector.py`）
+
+- **SAHI 切片**：512×512、重叠 35%，切片推理后把框映射回原图做类无关 NMS 合并。
+  **默认 `auto`**：只有最长边 ≥6000px 才启用（依据见 8.1 的 A/B 实测）。
+  自实现一份（`make_tiles` + `nms_boxes`），避免强依赖 sahi 版本细节；
+  安装 sahi 后可将 `detector.backend` 切到 `sahi` 做交叉验证。
+- **低置信度兜底**：整图已有候选框且分数 < 0.5 时补一次 512 切片推理，分数取切片、
+  框几何取两次并集（切片框常只框住一条横画）；避免空白单据被切片误检。
+- **低置信增强**：原始分数 < `enhance_below`（默认 0.75）时再试灰度图 / BGR 最大通道，
+  只有与原最佳框重叠且分数更高的候选才替换（真实手写拍照更稳；见 8.9）。
+- **置信度校准**：`detector.calibration` 指向 Platt 参数文件；报告/决策使用校准后概率，
+  原始 YOLO 分数保存在 `raw_score`。阈值仍按原始分数配置，流水线自动映射（见 8.9）。
+- **检测器可替换**：任何 ultralytics 权重或导出的 ONNX 都直接可用；换权重后重跑校准。
+- `use_sahi: true / false / auto` 三态，`false` 退化为整图推理，`true` 强制切片，用于 A/B 对照。
+
+### 阶段2 位置校验（`position.py`）
+
+三种可选方式：
+
+1. **模板规则**（首选，零训练、确定性最高）：`configs/templates.yaml` 定义签名栏归一化
+   坐标，检测框中心落入任一 slot 即通过；slot 会按 `margin` 外扩（宽松画框降低误判）。
+2. **版面分析**（模板不固定时）：自适应二值化 → 水平/垂直形态学开运算修补断线 →
+   霍夫直线 → 连通域得到候选单元格 → 按尺寸/长宽比/版面先验（偏下偏右）排序取前 K 个。
+   准确率不需要 100%，只提供空间约束信号。
+
+3. **模板自动选择**（`position.template: auto`）：把版面分析的候选单元格与模板库逐个比
+   IoU，≥0.9 才采用对应模板，否则回退 `default`。新版 A4 打印回单的客户签收栏模板是
+   `print_a4`（[0.379, 0.781, 0.710, 0.895]），旧合成版式仍用 `standard_bottom` /
+   `wide_table` / `compact`。Web 工具栏也有模板下拉，可手动指定。
+
+任一不可用（未配置模板 / 版面分析失败）时降级为 `skipped`，即"不做位置校验，只输出
+检测和质量结果"，不会阻塞后续流程。
+
+### 阶段3 质量分级（`quality.py` + `classifier.py`）
+
+- **传统指标**：拉普拉斯方差、笔画填充率、最大连通域占比、碎连通域数、平均笔画宽度。
+  所有 ROI 先缩放到固定高度 128 再计算 —— 拉普拉斯方差的绝对值受分辨率影响极大，
+  这一步保证跨样本可比。
+- **融合分类器**：MobileNetV3-Small 骨干（576 维）+ 5 维手工指标 → concat → FC →
+  **共享骨干的两个分类头**（清晰度 / 完整性）。一次前向同时给两路判断。
+- 拆成两个二分类而非"合格/不合格"四分类：类别边界模糊会导致标注一致性崩溃。
+- `RuleGrader` 与 `MobileNetGrader` 同接口，可随时互切（`quality.mode`）。
+
+### 决策层（`decision.py`）
+
+- 判决与原因分离：不通过时返回原因码（`no_signature` / `position` / `blur` / `broken` / ...）。
+- **多类别输出**：`category` = 无签名 / 合格 / 不合格 / 待人工，`category_detail` 给细分原因；
+  `has_signature` 单独表示"有签名 / 无签名"。
+- **双阈值三分判决**：`probs >= hi` 判通过，`<= lo` 判不通过，中间区间转人工。
+- 阈值由 `tools/calibrate_thresholds.py` 按目标召回反解，可按业务风险调整。
+
+---
+
+## 5. 训练与标定流程
+
+```bash
+source scripts/env.sh
+
+# 数据
+python tools/fetch_datasets.py                 # 下载公开数据
+python tools/fix_lfs.py --root data/raw/libreyolo_signatures \
+                       --repo datasets/LibreYOLO/signatures-xc8up
+python tools/gen_synthetic_receipts.py --n 1000
+python tools/prepare_dataset.py                # -> data/detection（data.yaml）
+
+# 阶段1
+python tools/train_detector.py --model weights/yolov8n.pt \
+       --epochs 14 --imgsz 512 --batch 16 --lr0 0.01
+
+# 阶段3
+python tools/build_quality_dataset.py          # -> data/quality（labels.csv + rois）
+python tools/train_quality.py --epochs 30
+python tools/calibrate_thresholds.py --write-ckpt --write-config
+
+# 评测
+python tools/evaluate.py detect --weights weights/signature_yolo_v2.pt
+python tools/evaluate.py audit  --config configs/default.yaml
+```
+
+训练完成后把最优权重放到 `weights/signature_yolo_best.pt`（`configs/default.yaml` 的默认路径）。
+
+---
+
+## 6. 可替换性速查
+
+| 想换的东西 | 怎么改 |
+| --- | --- |
+| 检测权重 | `configs/default.yaml: detector.weights` 或 `run_audit.py --weights ...` |
+| SAHI 模式 | `detector.use_sahi: auto / true / false`，或 `--no-sahi`；切片尺寸走 `slice_wh` |
+| 切片尺寸/重叠 | `detector.slice_wh` / `detector.overlap` |
+| 位置规则 | `position.method: template / layout / none`，或 `--position` |
+| 新增回单模板 | 往 `configs/templates.yaml` 里加一组归一化 slot |
+| 版式自动识别 | `position.template: auto`（默认）；已知版式时直接写模板名（如 `print_a4`） |
+| 质量评分器 | `quality.mode: auto / rule / mobilenet`，或 `--grader` |
+| 双阈值 | 跑 `calibrate_thresholds.py`，或改权重里的 `thresholds` |
+| 收紧/放宽审核 | `decision.*`（`position_fail_is_manual`、`manual_below_score`、`weights`） |
+| 防伪码校验 | 默认开启；`--no-provenance` 关闭；`provenance.enabled` / `decision.require_provenance` / `registry`；见第 9 节 |
+| 模型格式 | `--config configs/deploy_onnx.yaml`（检测 + 质量均走 ONNX；先跑 `tools/export_onnx.py`） |
+| 大模型复核 | `llm.enabled: true` + `llm.base_url` / `llm.model`（OpenAI 兼容接口，默认关闭） |
+| 多类别输出 | 结果里的 `category`（无签名/合格/不合格/待人工）与 `category_detail`；`has_signature` 表示有/无签名 |
+| 标注工具 | `tools/export_annotation.py`（Label Studio JSON + VOC）、`tools/import_labelstudio.py` |
+| 验收指标 | `python tools/acceptance_report.py` |
+
+---
+
+## 7. 前端界面
+
+浏览器打开 `http://127.0.0.1:7860`。单页应用，原生 HTML/CSS/JS，无构建步骤、无 CDN 依赖；
+后端只负责静态资源与 JSON 接口。
+
+![亮色主题](docs/ui-light.png)
+
+![暗色主题](docs/ui-dark.png)
+
+**功能**
+
+- **亮/暗双主题**：顶栏按钮或快捷键 `T` 切换，首次跟随系统 `prefers-color-scheme`，
+  选择写入 `localStorage`；`?theme=light|dark` 可强制指定。所有颜色走 CSS 变量，
+  切换有过渡。
+- **模板选择**：工具栏下拉可选"自动 / 各版式模板"，上传和示例审核都可指定。
+- **图像叠加层**：检测框与签名栏用 DOM 叠加在原图上（不是把框画死进图片），
+  可分别开关「检测框 / 签名栏」，随主题变色、随图片缩放对齐。
+- **流水线**：每层显示状态（通过 / 不通过 / 跳过 / 待人工）与耗时；
+  默认最前面有「防伪来源」行，关闭防伪码时少一行。
+- **质量分级**：清晰度、完整性的判定置信度进度条（tooltip 里是占位概率）。
+- **传统指标**：拉普拉斯方差、填充率、最大连通域占比、碎连通域数、笔画宽度、墨迹占比。
+- **真值对照**：示例库 18 张（含 2 张已签发）。默认开启防伪码校验后，未签发样本的
+  真值按当前策略显示为「·无防伪码（应拒）」，界面直接显示「真值 vs 预测」是否一致。
+- **批量审核**：多选或拖入多张 → 顺序推理，左侧队列带结论徽标，顶部有结论分布条。
+- **放大 / 下载标注图**：标注图由后端 `annotate()` 生成，含中文结论条。
+- **深链**：`/?sample=syn_00895.jpg` 打开即审核；`?still=1` 关闭动效（截图/录屏用）。
+- **实时摄像头**：`/camera`（首页右上角「实时摄像头」入口），浏览器摄像头连续审核，
+  实时叠加签名框、签名栏与防伪码框；详见第 10 节。
+
+**接口**
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/` | 前端页面 |
+| GET | `/static/<file>` | 静态资源 |
+| GET | `/api/health` | 模型与流水线状态 |
+| GET | `/api/samples` | 示例回单（测试集，带真值） |
+| GET | `/sample/<name>` | 示例图片 |
+| GET | `/camera` | 浏览器实时摄像头页面 |
+| GET | `/api/templates` | 模板列表（前端下拉用） |
+| POST | `/api/audit` | 审核：multipart `file=` 或 JSON `{"sample": "..."}`；`annotated=0` 跳过标注图，`position=layout` 切换签名栏特写位置校验 |
+
+返回同时包含扁平字段（兼容）与分层结构：`detections` / `slot` / `quality` / `timings` / `gt`。
+
+**UI 自动化测试**（开发用，需要 `puppeteer-core` 与 chrome-headless-shell）
+
+```bash
+npm install --prefix env/node puppeteer-core
+node tools/ui_smoke_test.js http://127.0.0.1:7860
+node tools/camera_smoke_test.js http://127.0.0.1:7860
+```
+
+覆盖：示例渲染、点击审核、叠加层开关、放大弹层、主题切换（按钮 + 快捷键 T）、
+单张上传、批量队列、`?sample=` 深链、控制台无报错；摄像头测试用一张已签发回单替换
+`getUserMedia` 流，验证打开 → 实时审核 → 三类叠加框 → 防伪状态 → 停止清屏。
+本机实测主界面 21 项、摄像头 11 项断言全部通过（`docs/ui-batch.png` 是批量截图，
+`docs/ui-camera.png` 是实时摄像头截图）。
+
+---
+
+## 8. 实测指标
+
+所有数字来自本机（12 核 CPU，无 GPU）实际运行，评测脚本可复现：
+`tools/evaluate.py`、`tools/eval_position.py`、`tools/benchmark.py`。
+
+### 8.1 阶段1 签名检测（测试集 307 张：合成回单 150 + 文档扫描 37 + 中英文手写 120）
+
+| 权重 | mAP@0.5 | mAP@0.5:0.95 | Precision | Recall | F1 | 图像级准确率 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Alifgala YOLOv11（开源预训练，未微调） | 0.091 | 0.027 | 0.530 | 0.113 | 0.186 | 25.4% |
+| YOLOv8n v1（抽象连笔 + 公开数据） | 0.875 | 0.621 | 0.890 | 0.876 | 0.883 | 97.7% |
+| **YOLOv8n v2（+ 中英文手写，部署）** | **0.925** | **0.683** | **0.924** | **0.922** | **0.923** | **99.35%** |
+| YOLOv8s（旧数据，备选） | 0.902 | 0.612 | 0.889 | 0.908 | 0.898 | 98.7% |
+
+验证集（379 张）：YOLOv8n v2 mAP@0.5 = 0.966 / mAP@0.5:0.95 = 0.725。
+加入中英文手写数据后（训练集 1057 → 1617 张），测试集 mAP@0.5 +5 个点、
+图像级准确率 97.7% → 99.35%。部署 v2；`signature_yolo_v1.pt`、
+`signature_yolo_s_best.pt` 保留作对比，换权重只需改 `detector.weights` 一行。
+
+> **SAHI 是开关，不是默认**：在合成回单上强制切片反而让图像级准确率从 98.3% 掉到
+> 80.0%、空白回单上产生 12 个误检 —— 切片把表格线/印章局部放大，偏离训练尺度。
+> 因此 `use_sahi: auto`、`sahi_min_side: 6000`，只有 ≥6000px 的超大扫描件才默认切片。
+>
+> 但**手机随手拍**是另一回事：签名相对整幅照片很小（806×1086 的纸面照片里签名仅占
+> 2.7% 面积），整图置信度常常 < 0.4。因此加了**低置信度二次切片兜底**：整图已有候选框
+> 且分数 < 0.5 时再跑一遍 512 切片，取更高分；框几何取两次结果的并集（切片框常只框住
+> 一条横画，直接拿去算质量会误判"断裂"）。兜底只在"已有候选框"时触发，避免空白单据
+> 被切片误检；合成的清晰回单不会触发，端到端耗时不变。那张真实照片：
+> 整图 0.292 → 切片兜底 0.598 → 补数据重训后 **0.685**。
+
+### 8.2 阶段2 位置校验（真值框输入，隔离检测噪声，测试集 122 张有签名样本）
+
+| 方法 | 准确率 | 说明 |
+| --- | --- | --- |
+| 模板规则 | **100%**（117/117 通过 + 5/5 拒绝） | 版式固定时的首选，零训练 |
+| 版面分析 | **90.2%** | 无模板时的备选，9 个漏拒 + 3 个漏放 |
+
+中英文手写评测集（200 张）上位置校验准确率 100%（中文 99 张、英文 78 张）。
+
+### 8.3 阶段3 质量分级（验证集 271 个 ROI，抽象连笔 + 中英文手写 + 公开数据预标注）
+
+| 分类头 | 验证准确率 | ROC-AUC | 双阈值 (hi / lo) | 自动判定准确率 |
+| --- | --- | --- | --- | --- |
+| 清晰度 | 96.7% | 0.989 | 0.982 / 0.022 | 98.4% |
+| 完整性 | 92.6% | 0.970 | 0.337 / 0.190 | 93.9% |
+
+训练 30 epoch（前 4 轮冻结骨干），训练集 1267 个 ROI（合成 836 + 手写 709 + 真实预标注 264），
+验证集双头平均 **94.65%**。与旧版对比：完整性 AUC 0.929 → 0.970、准确率 89.7% → 92.6%。
+
+阈值用 `calibrate_thresholds.py --target-pass-recall 0.96` 标定：真实照片的清晰度概率
+0.99 恰好落在旧高阈值 0.9945 的"不确定"区，略放宽后通过；验证集上 pass 召回
+95.1% → 96.0%，reject 召回不变（75%），自动判定准确率不变。
+
+### 8.4 端到端审核（合成测试集 150 张，与训练集不重叠）
+
+> 这里的判决准确率在**质量维度**（检测 / 位置 / 清晰度 / 完整性）测量：`evaluate.py audit`
+> 默认隔离防伪门控（`--with-provenance` 可打开）。默认运行时还会强制验防伪码，
+> 所测合成/手写集合没有防伪码，会全部判"不合格（未检测到防伪码）"；带码样本见第 9 节。
+
+| 指标 | 数值 |
+| --- | --- |
+| **判决准确率**（合格/不合格与真值一致） | **92.7%** |
+| 有无签名 | 100% |
+| 位置 | 100% |
+| 清晰度 | 100% |
+| 完整性 | 96.6% |
+| 判决分布 | 合格 70 / 不合格 72 / 转人工 8 |
+| 单张耗时 | 平均 81 ms，P95 79 ms（少数低置信样本触发切片兜底时约 2 s） |
+
+混淆明细：`pass->pass` 69、`reject->reject` 70、`pass->manual` 4、`reject->manual` 4、
+`pass->reject` 2、`reject->pass` 1。误放（不合格判合格）从 6 张降到 **1 张**。
+
+### 8.5 推理性能（25 张合成回单，空闲 12 核 CPU）
+
+| 推理模式 | 阶段1 检测 | 阶段3 质量 | 端到端均值 | P95 | 吞吐 |
+| --- | --- | --- | --- | --- | --- |
+| **默认配置（含防伪码校验）** | 50.8 ms | 7.3 ms | **512.6 ms** | 622.4 ms | **1.95 张/秒** |
+| 强制 SAHI 切片（含防伪码校验） | 793.7 ms | 9.7 ms | 1251.1 ms | 1732.9 ms | 0.8 张/秒 |
+| 关闭防伪码（`--no-provenance`） | 54.1 ms | 8.7 ms | **91.9 ms** | 110.8 ms | **10.9 张/秒** |
+
+切片比整图慢 **14 倍**且准确率更低 —— 这是把 `use_sahi` 默认设为 `auto` 的实测依据。
+兜底只在低置信样本上付这个代价，正常回单不受影响。`position.template: auto` 为了识别
+版式会把图缩到 1100px 做一次版面匹配（约 +20 ms）；已知版式时直接写模板名可省掉这部分。
+
+防伪码识别先从底部左右角裁剪扫描（zxing-cpp + OpenCV，能解 2K/竖屏画面里偏小的码），
+再用微信开源 QR 检测器（半分辨率，带超分）、zxing/OpenCV 整图兜底；有码样本约 40~120 ms，
+无码样本因要搜兜底路径约 0.2~0.6 s。批量 1000 张约 9~10 分钟；如果历史回单都已确认带码，
+把 `provenance.enabled` 关闭可回到 ~92 ms/张。
+
+ONNX 导出链路已验证（检测 + 质量，质量输出与 PyTorch 最大误差 1.6e-5）。本机 CPU 上
+PyTorch 端到端约 71 ms、ONNX 约 97 ms（检测 ONNX 较慢、质量 ONNX 较快）；ONNX 主要用于
+跨平台/边缘部署，速度取决于 ONNX Runtime 后端，配置见 `configs/deploy_onnx.yaml`。
+
+### 8.6 训练耗时（CPU）
+
+| 任务 | 配置 | 耗时 |
+| --- | --- | --- |
+| 阶段1 YOLOv8n v1 | 14 epoch，512px，batch 16 | 0.95 小时 |
+| 阶段1 YOLOv8n v2（+ 中英文手写） | 10 epoch，512px，batch 16 | 0.91 小时 |
+| 阶段1 YOLOv8s | 6 epoch，448px，batch 12 | 0.65 小时 |
+| 阶段3 质量分类器 v1 | 30 epoch，224px，batch 32 | 17.5 分钟 |
+| 阶段3 质量分类器 v2（+ 中英文手写） | 30 epoch，224px，batch 32 | 22 分钟 |
+| 合成回单生成 | 1000 张 | ~4 分钟 |
+| 中英文手写回单生成 | 800 张 | ~2 分钟 |
+
+### 8.7 复现实验
+
+```bash
+source scripts/env.sh
+python tools/evaluate.py detect --weights weights/signature_yolo_best.pt --split test --imgsz 512
+python tools/evaluate.py detect --weights weights/signature_yolo_v1.pt --split test --imgsz 512
+python tools/eval_position.py --n 150 --method both
+python tools/calibrate_thresholds.py           # 只读评估，不加 --write-* 不改权重
+python tools/evaluate.py audit --split test
+python tools/eval_handwriting.py --data data/handwriting_eval
+python tools/eval_cn_signature.py
+python tools/analyze_detector_by_source.py
+python tools/benchmark.py --n 30 --compare-sahi
+```
+
+### 8.8 中英文手写签名支持（本轮新增）
+
+**数据**：`tools/gen_handwriting_receipts.py` 生成 800 张训练 + 200 张评测回单。
+中文字体：AR PL UKai（楷体）/ 汉仪相思体 / NotoSerif；英文：Z003 花体。
+每张带清晰/模糊、完整/断裂、栏内/栏外、有/无签名标签，版式与合成回单一致
+（`data/handwriting` 训练、`data/handwriting_eval` 评测）。
+
+**评测集（200 张：中文 99 / 英文 78 / 无签名 23）前后对比：**
+
+| 指标 | 中文 前 → 后 | 英文 前 → 后 |
+| --- | --- | --- |
+| 检测框召回 | 0.879 → **1.000** | 0.987 → **1.000** |
+| TP 平均置信度（原始） | 0.656 → **0.822** | 0.761 → **0.815** |
+| TP 平均置信度（校准后） | — → **0.978** | — → **0.975** |
+| 误检框数 | 163 → **0** | 45 → **0** |
+| 位置准确率 | 0.869 → **1.000** | 1.000 → 1.000 |
+| 清晰度准确率 | 0.915 → **0.989** | 0.952 → **1.000** |
+| 完整性准确率 | 0.455 → **0.938** | 0.622 → **0.987** |
+| 端到端判决准确率 | 0.586 → **0.828** | 0.500 → **0.910** |
+| 无签名回单 | 23/23 判对 | — |
+
+中文判决准确率没到 90%，主要是 5 张清晰签名落在阈值带内被判"待人工"、8 张"应拒"
+被判待人工、4 张漏放 —— "转人工"是安全出口而非误判；只统计自动判定的部分，
+中文 95.3%、英文 98.5%。
+
+**其他验证**
+
+- 80 张楷体中文评测集（全部清晰完整）：合格 16 → **65**，不合格 52 → **2**，
+  转人工 12 → 13（`tools/gen_cn_signature_set.py`、`data/cn_signature`）。
+- 你发的真实照片（806×1086，桌面背景 + 横线纸）：整图原始 0.292 → 切片兜底 0.598 →
+  补数据后 0.685 → 低置信增强 **0.748**（校准后 **0.95**），判决合格。
+- 合成回单端到端：90.7% → **92.7%**，误放 6 → 1。
+
+**仍存在的限制**：训练用字是渲染出来的手写风格字体（楷体/相思体/花体），真实连笔、
+涂改、大角度倾斜、其他文字（日/韩/阿拉伯等）未覆盖；真实手机照片仍建议人工复核。
+最有价值的下一步是收 100~300 张真实中英文回单微调（现有流程可直接复用）。
+
+### 8.9 置信度校准与低置信增强（本轮）
+
+**问题**：YOLO 原始分类分数偏保守。验证集上原始分数 0.8 以上的框实际几乎全部命中
+（precision≈1.0），但界面上 0.8 容易被误认为"置信度低"；更麻烦的是真实手写/暗光照片
+往往原始分只有 0.5~0.7。
+
+**做法**：
+
+1. `tools/fit_calibration.py` 在检测验证集（379 张、355 个预测框）上拟合 Platt 映射
+   `sigmoid(a·logit(p)+b)`，写入 `configs/detector_calibration.json`；
+   Brier 分数验证集 0.065→0.046、测试集 0.068→0.052（越低越好，排序不变、mAP 不变）。
+2. 展示与决策使用校准后置信度；原始分数保留在 `Detection.raw_score`、API 的
+   `best_score_raw` / `det_score_raw`、CSV 同名字段。`decision.min_det_score` /
+   `manual_below_score` 仍按原始分数配置，流水线用同一校准函数映射阈值，判定门槛不变。
+3. 增加低置信增强兜底：原始 top < `enhance_below`（0.75）时，再对灰度图和 BGR 最大通道
+   做一次检测；只有与当前最佳框有重叠、且分数更高的候选才替换，避免换到背景错误目标。
+
+**结果**：中文手写检测置信度均值 0.822 → **0.978**，英文 0.815 → **0.975**；
+公开真实手写验证集 Brier 略降；真实手机照片原始 0.685 → 0.748、校准后 **0.95**。
+合成/手写测试集的框召回、位置/质量准确率与端到端判决准确率均保持不变。
+
+> 注意：`configs/detector_calibration.json` 是针对当前权重拟合的。更换检测权重后请重跑
+> `python tools/fit_calibration.py`；若找不到校准文件，系统会自动退回原始分数。
+
+## 9. 防伪码校验（默认开启：无有效码即不合格）
+
+> 默认配置 `provenance.enabled=true`、`decision.require_provenance=true`、
+> `registry=data/issued/ledger.jsonl`。无有效防伪码的图片一律判不合格；调试或质量评测时
+> 可用 `--no-provenance` 关闭（`evaluate.py` / `eval_handwriting.py` 默认已隔离该门控）。
+
+**先纠正一个前提**：可见水印是**可以**被 AI 模仿的（生成模型能画出同样图案，修图也能擦掉）。
+真正"仿不来"的是**密钥**。所以这里做成"签发端贴带签名的防伪二维码 → 审核端验签 + 查登记表"：
+
+```
+签发(持密钥):  订单号 --HMAC-SHA256--> token --> 二维码贴到回单 --> 登记表存 order_id
+审核(同密钥):  解二维码 --> 验签 --> 查登记表(订单是否存在) --> valid / invalid / missing
+决策:          require_provenance=true 时，只有 valid 才合格；missing/invalid 一律不合格
+```
+
+二维码识别依次尝试：底部左右角 2x 裁剪（zxing-cpp + OpenCV）、opencv-contrib 的微信开源
+QR 检测器（半分辨率 + 超分）、zxing-cpp 整图、OpenCV 整图。任一可用即可；缺少 zxing-cpp
+或微信 QR 模块时会自动跳过对应路径，功能不受影响。
+
+为什么这样设计：
+- 生成模型/修图工具能画或擦任何**看得见**的图案，但拿不到密钥就算不出合法签名；
+- 载体用二维码而不是 LSB/DCT 隐写：隐写一打印一拍照就丢，二维码能过拍摄；
+- 审核端只认"验签 + 登记表"，不靠"水印长得像不像"。
+
+**演示**（`tools/provenance_demo.py`，12 张中英文手写回单，同一版式）：
+
+| 集合 | 说明 | 验签结果 | 端到端判决 |
+| --- | --- | --- | --- |
+| `issued` | 正常签发 | valid 12/12 | 合格 12/12 |
+| `unmarked` | 未贴防伪码（AI 生成 / 翻拍图同样没有） | missing 12/12 | 不合格 12/12 |
+| `fake_qr` | 用错误密钥签的二维码 | invalid 9 / missing 3 | 不合格 12/12 |
+| `tampered` | 二维码被涂糊 | missing 12/12 | 不合格 12/12 |
+| `copied_qr` | 真防伪码复制到另一张回单 | valid 12/12 | 合格 12/12 ⚠ 已知局限 |
+
+```bash
+# 签发（写登记表）
+python tools/issue_receipt.py --input data/handwriting_eval/images --limit 20 \
+    --out data/issued --ledger data/issued/ledger.jsonl
+# 只验码
+python tools/verify_provenance.py --input data/issued/images --ledger data/issued/ledger.jsonl
+# 审核（默认即开启防伪校验；可指定登记表）
+python scripts/run_audit.py --input 你的回单.jpg --registry data/issued/ledger.jsonl
+# Web 演示（默认开启；示例库中未签发样本会显示"无防伪码（应拒）"）
+python app/webapp.py --port 7860
+```
+
+![防伪校验](docs/ui-provenance.png)
+
+### 打印测试对
+
+`tools/make_print_pair.py` 生成 A4 回单（300dpi），两份内容完全相同、只有二维码有无不同。
+版式为打印测试单独设计：**无红章、无姓名、不印签名**（签收栏留空，打印后可自己手写），
+单号/日期、备注、二维码各占独立区域，无文字重叠。
+
+| 文件 | 说明 |
+| --- | --- |
+| `outputs/print/receipt_with_qr.pdf` / `.png` | 带防伪码，订单 `YD900001`，已登记 |
+| `outputs/print/receipt_without_qr.pdf` / `.png` | 同款、无二维码，对照用 |
+| `outputs/print/ledger.jsonl` | 该订单的签发记录（也已并入 `data/issued/ledger.jsonl`） |
+
+```bash
+# 重新生成（可选 --signature scribble 放一个不带姓名的抽象签名）
+python tools/make_print_pair.py --signature none --out outputs/print --order-id YD900001
+```
+
+拍照后验证：
+
+```bash
+python scripts/run_audit.py --input 照片.jpg --registry outputs/print/ledger.jsonl
+# Web：python app/webapp.py（默认开启防伪校验）
+```
+
+预期：`with_qr` → 防伪来源 valid；`without_qr` → missing、判不合格。
+注意签收栏为空时系统会报"未检测到签名"（防伪来源仍显示 valid）；先在签收栏手写签名再拍照，
+或用 `--signature scribble` 生成一版可自动通过的。
+
+**局限（重要）**
+
+- 它回答的是"**来源是否可信**"，不是"这张图是不是 AI 生成的"。AI 生成图、翻拍旧回单、
+  扫描件都没有合法码，都会被判不合格 —— 缺码 ≠ 一定是 AI。
+- **复制攻击**：把真回单的二维码剪贴到伪造画面上，验签仍会通过（上表 `copied_qr`）。
+  下一步把 token 绑定订单内容（订单号/金额/签名区域哈希），登记表做一次性使用与重复检测。
+- 密钥管理：演示密钥 `configs/anti_counterfeit.key` 首次运行自动生成（chmod 600），
+  生产应放签发服务端；最好换非对称签名（审核端只留公钥），这样审核端泄露不致命。
+- 二维码要够大才稳定解码（本实现 `ratio 0.12`，约 2.5cm），太小会自动放大重试。
+- 前提是**回单由贵司系统签发**；如果回单不是自己打印的，这个方案落不了地，
+  只能退回"AI 生成图像检测"这类不可靠手段（不在本项目中）。
+
+---
+
+## 10. 摄像头实时检测
+
+提供两种接入方式，识别逻辑与单张审核完全一致（防伪码 → 检测 → 位置 → 质量 → 决策）。
+
+### 10.1 浏览器摄像头（推荐，零安装）
+
+1. 启动 `python app/webapp.py --port 7860`；
+2. 打开 `http://127.0.0.1:7860/camera`（也可从首页右上角「实时摄像头」进入）；
+3. 点击「开启摄像头」并允许权限。页面会连续抓帧审核，实时叠加签名框、签名栏、防伪码框，
+   右侧显示结论/类别/原因/防伪状态；支持「停止」「单帧审核」「自动实时」、切换摄像头和模板。
+   页面会尽量按 3840×2160 采集，工具栏可选「整张回单 / 签名栏特写」，部分手机/摄像头还会出现
+   变焦滑块。分辨率不足、防伪码未识别、签名模糊时，页面会直接给出提示。
+
+浏览器摄像头要求**安全上下文**：`http://127.0.0.1` / `localhost` 或 HTTPS。手机用局域网 IP
+访问 `http://192.168.x.x:7860` 时浏览器会禁用摄像头，这时请用 10.2 的手机 IP 摄像头方案。
+
+### 10.2 USB / 手机 / RTSP 摄像头（本地脚本）
+
+```bash
+# 电脑 USB 摄像头（第 0 个；没有显示环境时加 --no-display）
+python scripts/camera_audit.py --source 0
+
+# 手机当网络摄像头：Android 安装 "IP Webcam" 等，手机与本机同一局域网
+python scripts/camera_audit.py --source http://192.168.1.23:8080/video
+
+# 网络摄像头 RTSP
+python scripts/camera_audit.py --source "rtsp://user:pass@192.168.1.64:554/Streaming/Channels/101"
+
+# 1080p 摄像头整张拍时防伪码太小：靠近拍签名栏+防伪码，位置改用版面分析
+python scripts/camera_audit.py --source 0 --closeup
+
+# 服务器/录制：不弹窗，逐帧写 JSONL，每 30 个结果存一张标注截图
+python scripts/camera_audit.py --source 0 --no-display --jsonl outputs/camera.jsonl --snapshot-every 30
+
+# 临时关闭防伪码（仅调试；默认开启，和单张审核一致）
+python scripts/camera_audit.py --source 0 --no-provenance
+```
+
+- 实时窗口：按 `q` / `ESC` 退出，按 `s` 保存当前帧（标注 jpg + 结果 json）；
+  `--template print_a4` 等参数与 `run_audit.py` 一致；检测权重同样可换 ONNX。
+- 实时性能：视画面分辨率与内容约 2~5 帧/秒；1080p 特写模式通常更快。默认会请求高分辨率
+  （`--width 3840 --height 2160`，摄像头不支持则自动取最接近的）；脚本会打印实际采集尺寸。
+- 手机方案：把 `IP Webcam` 的 HTTP(MJPEG) 地址填到 `--source`；RTSP 摄像头直接填 URL。
+  脚本通过 OpenCV 直接取流，不需要浏览器摄像头权限。
+- **1080p 横屏整张 A4 的物理限制**：回单填满画面高度时二维码只有约 2 像素/模块，
+  任何解码器都无法稳定识别。浏览器/脚本会提示；解决办法是提高摄像头分辨率（≥2560×1440
+  或 4K）、使用摄像头/手机的原生变焦，或改用「签名栏特写」让签名和防伪码贴近镜头。
+  特写模式的位置校验改用版面分析（不像整单模板那样区分具体签收栏），属于速度与识别率的折中。
+
+---
+
+## 11. 做过的对照实验（含失败项）
+
+保留失败结论，避免后续有人重复踩坑：
+
+| 实验 | 结论 |
+| --- | --- |
+| 强制 SAHI 切片 vs 整图推理 | 全量：切片把图像级准确率从 98.3% 打到 80.0%、误检 0→12、慢 13 倍；2339px 最大回单 100% vs 80%。300dpi A4（2480×3508）上 auto 切片 25 框/0.790/3.5s，整图 1 框/0.826/0.17s。**阈值提到 6000px**。 |
+| 质量分类器加 ROI 边界抖动（模拟检测框误差） | 端到端 85.3% → 81.3%，**反而变差**，未采用。验证集均值也从 93.9% 降到 92.4%。 |
+| 放宽双阈值（`target-reject-recall` 0.75→0.50） | 自动判定准确率基本不变（88.9%→89.1%），但转人工 6→13，**未采用**。 |
+| 开源基线直接用于回单 | Alifgala YOLOv11 测试集 mAP@0.5 仅 0.144、召回 21%，**必须微调**。 |
+| YOLOv8s 用 lr0=0.01 微调 | 训练发散（2 轮后 mAP 仍 0.005），降到 0.002 才可用 —— LR 需按模型容量调整。 |
+| 中文手写签名（域外） | 发现：检测置信 0.83→0.48、完整性 47/80 误判断裂、端到端仅 20% 自动放行；根因是训练数据没有中文手写。已在 8.8 通过补数据修复。 |
+| 补中英文手写数据重训 | 检测测试集 mAP50 0.875→0.925；手写评测集中文完整性 45.5%→93.8%、端到端 58.6%→82.8%；合成回单端到端 90.7%→92.7%。 |
+| 低置信度二次切片兜底 | 真实手机照片检测置信 0.292→0.598（补数据后 0.685）；合成清晰回单不触发、耗时不变。 |
+
+## 12. 已知限制
+
+- 合成数据的签名笔迹是程序化生成的，风格多样性不及真实手写；接入真实回单后应优先
+  用真实 ROI 重训质量分类器（`build_quality_dataset.py` 的 `--no-real` 关掉合成侧即可）。
+- CPU 环境下检测器微调的 `imgsz`/`epochs` 做了裁剪；有 GPU 时按方案给的 20~30 epoch
+  和 640 分辨率重训即可，训练脚本无需改动。
+- 手写签名训练数据是字体渲染成的（楷体 / 汉仪相思体 / 花体），真实连笔、涂改、
+  大角度倾斜、日韩等其他文字未覆盖；真实手机照片（有背景、低对比）仍建议人工复核
+  （见 8.8）。
+- 位置模块的模板坐标需要针对实际回单版式重新标注（`templates.yaml` 当前含合成版式、
+  新版 A4 打印单模板 `print_a4` 与一个通用默认模板）。
+- 摄像头实时模式受 CPU 推理速度和采集分辨率限制；浏览器摄像头仅在 localhost/HTTPS 下可用，
+  局域网手机摄像头请用 `camera_audit.py` 或配置 HTTPS。1080p 横屏摄像头整张拍 A4 时，
+  防伪码物理像素不足，需要更高的摄像头分辨率、原生变焦，或使用 `--closeup` /「签名栏特写」。
+- 手写检测的**原始 YOLO 分数**仍低于合成字（中文约 0.82、公开真实手写约 0.60~0.84）；
+  当前界面显示的是校准后的概率。若要让原始模型分数本身更高，需要用真实手写签收单
+  微调检测器（现有 800 张渲染手写数据只能覆盖到一定程度）。

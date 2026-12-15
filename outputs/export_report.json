@@ -1,0 +1,15 @@
+{
+  "detector": {
+    "source": "weights/signature_yolo_best.pt",
+    "onnx": "weights/signature_yolo_best.onnx",
+    "size_mb": 12.71,
+    "imgsz": 512
+  },
+  "quality": {
+    "source": "weights/quality_mobilenetv3s.pt",
+    "onnx": "weights/quality_mobilenetv3s.onnx",
+    "meta": "weights/quality_mobilenetv3s.json",
+    "size_mb": 4.45,
+    "max_abs_diff_vs_pt": 1e-06
+  }
+}

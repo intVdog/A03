@@ -1,0 +1,40 @@
+{
+  "n": 150,
+  "verdict_accuracy": 0.9067,
+  "verdict_confusion": {
+    "pass->manual": 5,
+    "pass->pass": 67,
+    "reject->reject": 69,
+    "reject->pass": 6,
+    "pass->reject": 3
+  },
+  "stage_accuracy": {
+    "clarity": {
+      "correct": 115,
+      "evaluated": 117,
+      "acc": 0.9829
+    },
+    "completeness": {
+      "correct": 111,
+      "evaluated": 119,
+      "acc": 0.9328
+    },
+    "position": {
+      "correct": 121,
+      "evaluated": 122,
+      "acc": 0.9918
+    },
+    "presence": {
+      "correct": 149,
+      "evaluated": 150,
+      "acc": 0.9933
+    }
+  },
+  "verdict_counts": {
+    "manual": 5,
+    "pass": 73,
+    "reject": 72
+  },
+  "avg_ms": 80.2,
+  "p95_ms": 78.9
+}

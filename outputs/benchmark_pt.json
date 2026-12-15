@@ -1,0 +1,40 @@
+{
+  "input": "data/handwriting_eval/images",
+  "n_images": 20,
+  "configured": {
+    "n": 20,
+    "stage1_detect": {
+      "mean_ms": 41.7,
+      "p50_ms": 42.5,
+      "p95_ms": 46.9,
+      "max_ms": 46.9
+    },
+    "stage2_position": {
+      "mean_ms": 0.0,
+      "p50_ms": 0.0,
+      "p95_ms": 0.0,
+      "max_ms": 0.0
+    },
+    "stage3_quality": {
+      "mean_ms": 6.8,
+      "p50_ms": 7.4,
+      "p95_ms": 9.0,
+      "max_ms": 9.0
+    },
+    "end_to_end": {
+      "mean_ms": 530.7,
+      "p50_ms": 557.1,
+      "p95_ms": 618.0,
+      "max_ms": 618.0
+    },
+    "throughput_img_per_s": 1.88,
+    "detector": "signature_yolo_best.pt",
+    "use_sahi": null,
+    "slice_wh": [
+      512,
+      512
+    ],
+    "overlap": 0.35,
+    "grader": "mobilenet_v3_small"
+  }
+}

@@ -1,0 +1,26 @@
+# 本地运行环境（用 scripts/setup_env.sh + environment.yml 重建）
+env/
+
+# 公开源数据集（用 tools/fetch_datasets.py 下载；构建好的数据集在 data/ 下）
+data/raw/
+
+# 训练/推理生成物；只保留打印测试单与顶层指标 JSON
+outputs/*
+!outputs/print/
+!outputs/print/**
+!outputs/*.json
+
+# Python / 工具缓存
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+
+# 训练运行目录（Ultralytics 默认输出）
+runs/
+
+# 其他
+.DS_Store
+.vscode/
+.idea/

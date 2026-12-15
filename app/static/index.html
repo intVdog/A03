@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>回单签名审核 · 级联四层</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body data-verdict="idle">
+<div class="aurora" aria-hidden="true"></div>
+
+<header class="topbar">
+  <div class="brand">
+    <div class="logo" aria-hidden="true">
+      <svg viewBox="0 0 32 32" fill="none">
+        <rect x="3" y="5" width="26" height="22" rx="6" stroke="currentColor" stroke-width="1.6" opacity=".55"/>
+        <path d="M9 13c2.2-2 3.6 2.4 5.4.4 1.8-2 3 2.2 5 0" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+        <circle cx="23.4" cy="9.4" r="2.4" fill="currentColor" opacity=".8"/>
+      </svg>
+    </div>
+    <div class="brand-text">
+      <h1>回单签名审核</h1>
+      <p>级联四层 · 检测 → 位置 → 质量 → 决策</p>
+    </div>
+  </div>
+  <div class="topbar-right">
+    <a class="pill pill-link" href="/camera" title="浏览器摄像头实时检测">实时摄像头</a>
+    <span class="pill" id="modelPill">加载模型…</span>
+    <button class="icon-btn" id="themeBtn" type="button" aria-label="切换亮暗主题" title="切换主题（快捷键 T）">
+      <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+        <circle cx="12" cy="12" r="4.2"/>
+        <path d="M12 2.6v2.4M12 19v2.4M2.6 12H5M19 12h2.4M5.4 5.4l1.7 1.7M16.9 16.9l1.7 1.7M18.6 5.4l-1.7 1.7M7.1 16.9l-1.7 1.7"/>
+      </svg>
+      <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M20.5 14.2A8.4 8.4 0 1 1 9.8 3.5a6.8 6.8 0 0 0 10.7 10.7Z"/>
+      </svg>
+    </button>
+  </div>
+</header>
+
+<main class="layout">
+  <section class="col col-left">
+    <div class="card">
+      <div class="card-head">
+        <h2>上传回单</h2>
+        <span class="hint">jpg / png</span>
+      </div>
+      <label class="dropzone" id="dropzone" for="fileInput">
+        <input type="file" id="fileInput" accept="image/*" multiple hidden>
+        <svg class="dz-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 16V4.5M12 4.5 7.8 8.7M12 4.5l4.2 4.2"/>
+          <path d="M4.5 15.5v2.3A2.7 2.7 0 0 0 7.2 20.5h9.6a2.7 2.7 0 0 0 2.7-2.7v-2.3"/>
+        </svg>
+        <strong>拖拽回单到这里</strong>
+        <span>或点击选择文件 · 支持多张批量</span>
+      </label>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2>示例回单</h2>
+        <span class="hint" id="sampleCount"></span>
+      </div>
+      <div class="sample-grid" id="sampleGrid"></div>
+    </div>
+
+    <div class="card" id="batchCard" hidden>
+      <div class="card-head">
+        <h2>批量队列</h2>
+        <span class="hint" id="batchHint"></span>
+      </div>
+      <div class="batch-summary" id="batchSummary" hidden></div>
+      <div class="batch-legend" id="batchLegend"></div>
+      <div class="batch-list" id="batchList"></div>
+    </div>
+  </section>
+
+  <section class="col col-center">
+    <div class="card viewer-card">
+      <div class="viewer-head">
+        <div class="file-meta">
+          <span id="fileName">未选择图片</span>
+          <span class="dim" id="fileDims"></span>
+        </div>
+        <div class="toolbar">
+          <select class="chip-select" id="templateSel" title="签名栏模板（自动或指定）"></select>
+          <button class="chip-btn is-active" id="toggleBoxes" type="button">检测框</button>
+          <button class="chip-btn is-active" id="toggleSlot" type="button">签名栏</button>
+          <button class="chip-btn" id="zoomBtn" type="button" disabled>放大</button>
+          <button class="chip-btn" id="downloadBtn" type="button" disabled>下载标注图</button>
+        </div>
+      </div>
+      <div class="viewer" id="viewer">
+        <div class="empty" id="emptyState">
+          <svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="1.4">
+            <rect x="7" y="9" width="34" height="30" rx="6" stroke-dasharray="3 3"/>
+            <path d="M16 24c3-3 5 3 7.5.5S29 27.5 32 24" stroke-linecap="round"/>
+          </svg>
+          <p>选择或上传一张回单，开始审核</p>
+        </div>
+        <div class="canvas-wrap" id="canvasWrap" hidden>
+          <img id="viewImg" alt="回单预览">
+          <div class="overlay" id="overlay"></div>
+        </div>
+        <div class="loading-mask" id="loadingMask" hidden>
+          <span class="spinner"></span>
+          <span>推理中…</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="col col-right">
+    <div class="card" id="resultCard">
+      <div class="empty-result" id="resultEmpty">
+        <span class="dot"></span>等待审核结果
+      </div>
+      <div id="resultBody" hidden>
+        <div class="verdict-hero" id="verdictHero">
+          <div class="verdict-icon" id="verdictIcon"></div>
+          <div class="verdict-text">
+            <div class="verdict-title" id="verdictTitle">—</div>
+            <div class="verdict-sub" id="verdictSub"></div>
+          </div>
+          <div class="verdict-ms" id="verdictMs"></div>
+        </div>
+        <div class="reasons" id="reasonChips"></div>
+        <div class="gt-row" id="gtRow" hidden></div>
+      </div>
+    </div>
+
+    <div class="card" id="flowCard" hidden>
+      <div class="card-head">
+        <h2>四层流水线</h2>
+        <span class="hint">逐层状态与耗时</span>
+      </div>
+      <ol class="flow" id="flowList"></ol>
+    </div>
+
+    <div class="card" id="qualityCard" hidden>
+      <div class="card-head">
+        <h2>质量分级</h2>
+        <span class="hint" id="graderName"></span>
+      </div>
+      <div class="quality-row" id="qualityList"></div>
+    </div>
+
+    <div class="card" id="metricsCard" hidden>
+      <div class="card-head">
+        <h2>传统指标</h2>
+        <span class="hint">显式特征 · 分类器输入</span>
+      </div>
+      <div class="metrics-grid" id="metricsGrid"></div>
+    </div>
+
+    <div class="card" id="jsonCard" hidden>
+      <details>
+        <summary><span>接口返回</span><span class="hint">/api/audit</span></summary>
+        <pre id="jsonView"></pre>
+      </details>
+    </div>
+  </section>
+</main>
+
+<div class="modal" id="zoomModal" hidden>
+  <button class="modal-close" id="zoomClose" type="button" aria-label="关闭">✕</button>
+  <img id="zoomImg" alt="标注图放大预览">
+</div>
+
+<div class="toast" id="toast" hidden></div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

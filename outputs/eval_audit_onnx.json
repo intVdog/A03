@@ -1,0 +1,47 @@
+{
+  "n": 150,
+  "verdict_accuracy": 0.92,
+  "verdict_confusion": {
+    "pass->manual": 3,
+    "pass->pass": 70,
+    "reject->reject": 68,
+    "reject->pass": 4,
+    "pass->reject": 2,
+    "reject->manual": 3
+  },
+  "stage_accuracy": {
+    "clarity": {
+      "correct": 116,
+      "evaluated": 116,
+      "acc": 1.0
+    },
+    "completeness": {
+      "correct": 114,
+      "evaluated": 121,
+      "acc": 0.9421
+    },
+    "position": {
+      "correct": 122,
+      "evaluated": 122,
+      "acc": 1.0
+    },
+    "presence": {
+      "correct": 150,
+      "evaluated": 150,
+      "acc": 1.0
+    }
+  },
+  "verdict_counts": {
+    "manual": 6,
+    "pass": 74,
+    "reject": 70
+  },
+  "category_counts": {
+    "待人工": 6,
+    "合格": 74,
+    "无签名": 28,
+    "不合格": 42
+  },
+  "avg_ms": 178.4,
+  "p95_ms": 234.0
+}

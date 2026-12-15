@@ -1,0 +1,19 @@
+{
+  "weights": "weights/signature_yolo_best.pt",
+  "split": "test",
+  "precision": 0.8719674938174707,
+  "recall": 0.8181818181818182,
+  "mAP50": 0.855313226138119,
+  "mAP50_95": 0.6198267518232254,
+  "f1": 0.8442188443612747,
+  "image_level": {
+    "n": 187,
+    "tp": 153,
+    "tn": 32,
+    "fp": 0,
+    "fn": 2,
+    "accuracy": 0.9893,
+    "recall": 0.9871,
+    "specificity": 1.0
+  }
+}
