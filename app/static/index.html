@@ -108,7 +108,7 @@
   </section>
 
   <section class="col col-right">
-    <div class="card">
+    <div class="card result-card" id="resultCard">
       <div id="resultBody">
         <div class="verdict-hero">
           <div class="verdict-icon" id="verdictIcon">
@@ -123,17 +123,53 @@
         </div>
         <div class="reasons" id="reasonChips"></div>
       </div>
+      <div class="metrics-hover" id="metricsHover">
+        <div class="mh-head">指标</div>
+        <div class="mh-body">
+          <section class="mh-section">
+            <div class="mh-title">客户签名指标</div>
+            <div class="mh-list" id="customerMetrics"></div>
+          </section>
+          <section class="mh-section">
+            <div class="mh-title">司机签名指标</div>
+            <div class="mh-list" id="driverMetrics"></div>
+          </section>
+        </div>
+      </div>
     </div>
 
     <div class="card" id="flowCard">
       <ol class="flow" id="flowList"></ol>
     </div>
 
-    <div class="card" id="metricsCard">
+    <div class="card" id="infoCard">
       <div class="card-head">
-        <h2>指标</h2>
+        <h2>识别信息</h2>
       </div>
-      <div class="metrics-grid" id="metricsGrid"></div>
+      <div class="info-list">
+        <div class="info-row">
+          <span class="info-label">时间</span>
+          <span class="info-value" id="infoTime">—</span>
+        </div>
+        <div class="info-row">
+          <span class="info-label">公司</span>
+          <span class="info-value" id="infoCompany">—</span>
+        </div>
+        <div class="info-row">
+          <span class="info-label">单号</span>
+          <span class="info-value" id="infoOrderNo">—</span>
+        </div>
+        <div class="info-row">
+          <span class="info-label">司机</span>
+          <span class="info-value" id="infoDriver">—</span>
+          <span class="sign-state" id="infoDriverState">—</span>
+        </div>
+        <div class="info-row">
+          <span class="info-label">客户</span>
+          <span class="info-value" id="infoCustomer">—</span>
+          <span class="sign-state" id="infoCustomerState">—</span>
+        </div>
+      </div>
     </div>
   </section>
 </main>

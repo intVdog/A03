@@ -43,8 +43,10 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from sigaudit.config import PipelineConfig  # noqa: E402
 from sigaudit.decision import REASON_TEXT, VERDICT_TEXT, explain  # noqa: E402
+from sigaudit.info_match import apply_info_match, match_info  # noqa: E402
 from sigaudit.order_no import OrderNoRecognizer  # noqa: E402
 from sigaudit.pipeline import SignatureAuditPipeline  # noqa: E402
+from sigaudit.sign_text import SignatureTextRecognizer  # noqa: E402
 from sigaudit.utils import annotate  # noqa: E402
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -55,6 +57,7 @@ SAMPLE_ROOTS = [
     (ROOT / "data" / "synthetic", ROOT / "data" / "synthetic" / "images"),
     (ROOT / "data" / "handwriting_eval", ROOT / "data" / "handwriting_eval" / "images"),
     (ROOT / "data" / "issued", ROOT / "data" / "issued" / "images"),
+    (ROOT / "data" / "pass", ROOT / "data" / "pass" / "images"),
 ]
 MAX_UPLOAD = 25 * 1024 * 1024
 
@@ -68,6 +71,8 @@ ORDER_CACHE_PATH = ROOT / "data" / "order_no_cache.json"
 ORDER_CACHE: dict[str, str] = {}
 ORDER_RECOGNIZER: OrderNoRecognizer | None = None
 ORDER_LOCK = threading.Lock()
+SIGN_TEXT_RECOGNIZER: SignatureTextRecognizer | None = None
+RECEIPT_FIELD_CACHE: dict[str, dict] = {}
 
 
 # ---------------------------------------------------------------- 元数据 / 真值
@@ -127,6 +132,53 @@ def recognize_order_no(image: np.ndarray | None) -> str:
         return ""
 
 
+def recognize_receipt_fields(image: np.ndarray | None) -> dict[str, str]:
+    if image is None:
+        return {"order_no": "", "company": "", "order_time": ""}
+    try:
+        with ORDER_LOCK:
+            return _order_recognizer().recognize_fields(image)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[webapp] 回单抬头识别失败: {exc}", flush=True)
+        return {"order_no": "", "company": "", "order_time": ""}
+
+
+def sample_receipt_fields(name: str, image: np.ndarray | None) -> dict[str, str]:
+    cached = RECEIPT_FIELD_CACHE.get(name)
+    if cached is not None:
+        return dict(cached)
+    fields = recognize_receipt_fields(image)
+    if not fields.get("order_no"):
+        fields["order_no"] = sample_order_no(name)
+    RECEIPT_FIELD_CACHE[name] = dict(fields)
+    return fields
+
+
+def _sign_text_recognizer() -> SignatureTextRecognizer:
+    global SIGN_TEXT_RECOGNIZER
+    if SIGN_TEXT_RECOGNIZER is None:
+        SIGN_TEXT_RECOGNIZER = SignatureTextRecognizer()
+    return SIGN_TEXT_RECOGNIZER
+
+
+def recognize_sign_names(image: np.ndarray, result) -> dict[str, str]:
+    names = {"customer": "", "driver": ""}
+    try:
+        recognizer = _sign_text_recognizer()
+        if result.multisign.enabled:
+            for slot in result.multisign.slots:
+                if slot.signed and slot.box:
+                    text = recognizer.recognize(image, slot.box)
+                    slot.text = text
+                    if slot.role in names:
+                        names[slot.role] = text
+        elif result.stage1.best is not None:
+            names["customer"] = recognizer.recognize(image, result.stage1.best.box)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[webapp] 签名文字识别失败: {exc}", flush=True)
+    return names
+
+
 def sample_order_no(name: str) -> str:
     path = SAMPLE_PATHS.get(name)
     if path is None:
@@ -151,6 +203,27 @@ def gt_of(m: dict) -> dict:
     prefix = {"cn": "中文", "en": "英文"}.get(script, "")
     if m.get("issued"):
         prefix = "已签发·" + prefix
+    slots = m.get("slots") or []
+    if slots:
+        signed = [s for s in slots if s.get("signed")]
+        extras = m.get("extra_signatures") or []
+        if not signed and not extras:
+            return {"verdict": "reject", "label": prefix + "未签名", "reasons": ["no_signature"]}
+        reasons: list[str] = []
+        for slot in slots:
+            role = str(slot.get("role") or "signature")
+            if slot.get("required") and not slot.get("signed"):
+                reasons.append(f"missing_signature_{role}")
+            if slot.get("signed"):
+                if slot.get("clarity") == "blur":
+                    reasons.append(f"blur_{role}")
+                if slot.get("completeness") == "broken":
+                    reasons.append(f"broken_{role}")
+        if extras:
+            reasons.append("extra_signature")
+        if reasons:
+            return {"verdict": "reject", "label": prefix + "不合格", "reasons": reasons}
+        return {"verdict": "pass", "label": prefix + "合格", "reasons": []}
     if not m.get("has_signature"):
         return {"verdict": "reject", "label": prefix + "未签名", "reasons": ["no_signature"]}
     if m.get("position") == "out_slot":
@@ -186,8 +259,8 @@ def test_split_files() -> list[str]:
     return files[: int(len(files) * 0.15)]
 
 
-def curate_samples(limit: int = 8) -> list[dict]:
-    """按类别配额挑选示例，保证页面上能覆盖合格 / 模糊 / 断裂 / 位置异常 / 未签名。"""
+def _curate_other_samples(limit: int = 20) -> list[dict]:
+    """按类别配额挑选其他数据集示例（非 pass）。"""
     quota = OrderedDict([("合格", 3), ("模糊", 2), ("断裂", 2), ("位置异常", 2), ("未签名", 2)])
     pool = [f for f in test_split_files() if f in META] or sorted(META)
     picked: list[dict] = []
@@ -235,6 +308,35 @@ def curate_samples(limit: int = 8) -> list[dict]:
     return picked
 
 
+def curate_samples(limit: int = 40) -> list[dict]:
+    """50% 来自 pass（带防伪码双签集），50% 来自其他数据集。"""
+    half = limit // 2
+    pass_pool = [
+        f for f in sorted(META)
+        if f.startswith("ms_") and f in SAMPLE_PATHS
+    ]
+    rng = random.Random(2026)
+    rng.shuffle(pass_pool)
+    pass_names = sorted(
+        pass_pool[:half],
+        key=lambda f: (int(META[f].get("id", 0)), f),
+    )
+    pass_items = [
+        {"name": f, "url": f"/sample/{f}", "gt": expected_gt(META[f])}
+        for f in pass_names
+    ]
+    other_target = limit - half
+    other_items = _curate_other_samples(limit=max(0, other_target - 10))[: max(0, other_target)]
+
+    picked: list[dict] = []
+    for i in range(max(len(pass_items), len(other_items))):
+        if i < len(pass_items):
+            picked.append(pass_items[i])
+        if i < len(other_items):
+            picked.append(other_items[i])
+    return picked[:limit]
+
+
 # ---------------------------------------------------------------- 载荷组装
 def _r(v, nd: int = 4) -> float:
     try:
@@ -245,7 +347,7 @@ def _r(v, nd: int = 4) -> float:
 
 def build_payload(res, img: np.ndarray, *, name: str, image_url: str | None = None,
                   gt: dict | None = None, with_annotated: bool = True,
-                  order_no: str = "") -> dict:
+                  order_no: str = "", company: str = "", order_time: str = "") -> dict:
     s1, s2, s3 = res.stage1, res.stage2, res.stage3
     h, w = img.shape[:2]
     m = s3.metrics
@@ -314,6 +416,59 @@ def build_payload(res, img: np.ndarray, *, name: str, image_url: str | None = No
                 "noise": _r(m.noise, 2),
             },
         },
+        "multisign": {
+            "enabled": res.multisign.enabled,
+            "template": res.multisign.template,
+            "n_required": res.multisign.n_required,
+            "n_signed_required": res.multisign.n_signed_required,
+            "missing_roles": list(res.multisign.missing_roles),
+            "slot_mismatch_roles": list(res.multisign.slot_mismatch_roles),
+            "quality_fail_roles": list(res.multisign.quality_fail_roles),
+            "quality_uncertain_roles": list(res.multisign.quality_uncertain_roles),
+            "slots": [
+                {
+                    "index": s.index,
+                    "role": s.role,
+                    "role_label": s.role_label,
+                    "required": s.required,
+                    "signed": s.signed,
+                    "rect": [_r(v, 1) for v in s.rect] if s.rect else None,
+                    "box": [_r(v, 1) for v in s.box] if s.box else None,
+                    "det_score": _r(s.det_score),
+                    "position_ok": s.position_ok,
+                    "overlap": _r(s.overlap),
+                    "clarity": s.quality.clarity,
+                    "completeness": s.quality.completeness,
+                    "clarity_conf": _r(s.quality.clarity_conf),
+                    "completeness_conf": _r(s.quality.completeness_conf),
+                    "grader": s.quality.grader,
+                    "reason": s.reason,
+                    "text": s.text,
+                    "metrics": {
+                        "lap_var": _r(s.quality.metrics.lap_var, 2),
+                        "fill_ratio": _r(s.quality.metrics.fill_ratio, 5),
+                        "largest_cc_ratio": _r(s.quality.metrics.largest_cc_ratio, 4),
+                        "small_cc_count": int(s.quality.metrics.small_cc_count),
+                        "stroke_width": _r(s.quality.metrics.stroke_width, 3),
+                        "ink_ratio": _r(s.quality.metrics.ink_ratio, 5),
+                    },
+                }
+                for s in res.multisign.slots
+            ],
+            "extras": [
+                {
+                    "box": [_r(v, 1) for v in e.box] if e.box else None,
+                    "score": _r(e.score),
+                    "kind": e.kind,
+                    "slot_index": e.slot_index,
+                    "reason": e.reason,
+                }
+                for e in res.multisign.extras
+            ],
+            "elapsed_ms": _r(res.multisign.elapsed_ms, 1),
+        },
+        "sign_text": dict(res.sign_text),
+        "info_match": res.info_match,
         "timings": {
             "detect": _r(s1.elapsed_ms, 1),
             "position": _r(s2.elapsed_ms, 1),
@@ -329,6 +484,8 @@ def build_payload(res, img: np.ndarray, *, name: str, image_url: str | None = No
         },
         "image": {"name": name, "width": w, "height": h, "url": image_url},
         "order_no": order_no,
+        "company": company,
+        "order_time": order_time,
         "provenance": {
             "status": res.provenance.status,
             "reason": res.provenance.reason,
@@ -438,6 +595,7 @@ class Handler(BaseHTTPRequestHandler):
             position_req = None
             with_annotated = True
             with_order_no = True
+            with_names = True
 
             if ctype.startswith("application/json"):
                 length = int(self.headers.get("Content-Length", "0"))
@@ -450,6 +608,8 @@ class Handler(BaseHTTPRequestHandler):
                     with_annotated = bool(body.get("annotated"))
                 if "order_no" in body:
                     with_order_no = bool(body.get("order_no"))
+                if "names" in body:
+                    with_names = bool(body.get("names"))
                 if not sample_name:
                     self._err("请求缺少 file 或 sample 字段")
                     return
@@ -480,6 +640,8 @@ class Handler(BaseHTTPRequestHandler):
                     with_annotated = str(form.getvalue("annotated")).lower() not in ("0", "false", "no", "")
                 if "order_no" in form:
                     with_order_no = str(form.getvalue("order_no")).lower() not in ("0", "false", "no", "")
+                if "names" in form:
+                    with_names = str(form.getvalue("names")).lower() not in ("0", "false", "no", "")
                 item = form["file"]
                 data = item.file.read()
                 image = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
@@ -500,6 +662,7 @@ class Handler(BaseHTTPRequestHandler):
                 position_req = (form.get("position") or [None])[0]
                 with_annotated = (form.get("annotated") or ["1"])[0].lower() not in ("0", "false", "no", "")
                 with_order_no = (form.get("order_no") or ["1"])[0].lower() not in ("0", "false", "no", "")
+                with_names = (form.get("names") or ["1"])[0].lower() not in ("0", "false", "no", "")
             else:
                 self._err("不支持的 Content-Type")
                 return
@@ -521,11 +684,45 @@ class Handler(BaseHTTPRequestHandler):
                 res = PIPE.run(image, template=template, image_name=image_name,
                                position_method=position_method)
 
-            order_no = ""
+            header_fields = {"order_no": "", "company": "", "order_time": ""}
             if with_order_no:
-                order_no = sample_order_no(sample_name) if sample_name else recognize_order_no(image)
-            payload = build_payload(res, image, name=image_name, gt=gt,
-                                    with_annotated=with_annotated, order_no=order_no)
+                header_fields = (
+                    sample_receipt_fields(sample_name, image)
+                    if sample_name else recognize_receipt_fields(image)
+                )
+            elif sample_name:
+                header_fields["order_no"] = sample_order_no(sample_name)
+
+            sign_text = {"customer": "", "driver": ""}
+            if with_names:
+                sign_text = recognize_sign_names(image, res)
+            res.sign_text = sign_text
+
+            if with_order_no and CFG.database.enabled:
+                info = match_info({
+                    "company": header_fields.get("company", ""),
+                    "order_no": header_fields.get("order_no", ""),
+                    "order_time": header_fields.get("order_time", ""),
+                    "customer_name": sign_text.get("customer", ""),
+                    "driver_name": sign_text.get("driver", ""),
+                }, CFG.database)
+                apply_info_match(res, info)
+            else:
+                info = {
+                    "enabled": False,
+                    "status": "disabled",
+                    "summary": "信息比对未启用",
+                    "fields": [],
+                }
+            res.info_match = info
+
+            payload = build_payload(
+                res, image, name=image_name, gt=gt,
+                with_annotated=with_annotated,
+                order_no=header_fields.get("order_no", ""),
+                company=header_fields.get("company", ""),
+                order_time=header_fields.get("order_time", ""),
+            )
             self._json(payload)
         except (BrokenPipeError, ConnectionResetError):
             return

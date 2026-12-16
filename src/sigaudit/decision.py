@@ -12,7 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from .schema import DecisionResult, Stage1Result, Stage2Result, Stage3Result
+from .schema import DecisionResult, MultiSignResult, Stage1Result, Stage2Result, Stage3Result
 
 
 @dataclass
@@ -29,6 +29,10 @@ class DecisionPolicy:
     weights: dict[str, float] = field(
         default_factory=lambda: {
             "no_signature": 1.0,
+            "missing_signature": 1.0,
+            "duplicate_signature": 0.7,
+            "extra_signature": 0.8,
+            "slot_mismatch": 0.8,
             "position": 0.8,
             "blur": 0.7,
             "broken": 0.7,
@@ -58,6 +62,7 @@ class DecisionMaker:
         s2: Stage2Result,
         s3: Stage3Result,
         prov=None,
+        multisign: MultiSignResult | None = None,
     ) -> DecisionResult:
         p = self.policy
 
@@ -80,6 +85,9 @@ class DecisionMaker:
 
         if not s1.has_signature or s1.best is None:
             return finish("reject", ["no_signature"], 1.0)
+
+        if multisign is not None and multisign.enabled:
+            return self._decide_multi(s1, s3, multisign, finish)
 
         reasons: list[str] = []
         if p.require_position and s2.status == "fail":
@@ -111,6 +119,76 @@ class DecisionMaker:
         risk = max(0.0, 1.0 - min(s1.top_score, min(s3.clarity_conf, s3.completeness_conf)))
         return finish("pass", [], round(risk, 4))
 
+    @staticmethod
+    def _role_reason(base: str, role: str) -> str:
+        if role in ("customer", "driver"):
+            return f"{base}_{role}"
+        return base
+
+    def _weight_for(self, reason: str) -> float:
+        p = self.policy
+        if reason in p.weights:
+            return float(p.weights[reason])
+        for base in ("missing_signature", "duplicate_signature", "slot_mismatch", "blur", "broken"):
+            if reason.startswith(base + "_"):
+                return float(p.weights.get(base, 0.7))
+        return float(p.weights.get("uncertain", 0.35))
+
+    def _decide_multi(
+        self,
+        s1: Stage1Result,
+        s3: Stage3Result,
+        multisign: MultiSignResult,
+        finish,
+    ) -> DecisionResult:
+        p = self.policy
+        reasons: list[str] = []
+
+        for role in multisign.missing_roles:
+            reasons.append(self._role_reason("missing_signature", role))
+        for role in multisign.slot_mismatch_roles:
+            reasons.append(self._role_reason("slot_mismatch", role))
+        if multisign.has_duplicate:
+            reasons.append("duplicate_signature")
+        if multisign.has_out_of_slot:
+            reasons.append("extra_signature")
+
+        if p.require_clarity:
+            for slot in multisign.slots:
+                if slot.signed and slot.quality.clarity == "fail":
+                    reasons.append(self._role_reason("blur", slot.role))
+        if p.require_completeness:
+            for slot in multisign.slots:
+                if slot.signed and slot.quality.completeness == "fail":
+                    reasons.append(self._role_reason("broken", slot.role))
+
+        if reasons:
+            risk = min(1.0, sum(self._weight_for(r) for r in reasons))
+            if p.position_fail_is_manual and set(reasons) <= {"position", "extra_signature"}:
+                return finish("manual", reasons, risk)
+            return finish("reject", reasons, risk)
+
+        if multisign.quality_uncertain_roles:
+            return finish(
+                "manual",
+                ["uncertain_quality"],
+                min(1.0, self._weight_for("uncertain_quality")),
+            )
+        for slot in multisign.slots:
+            if slot.signed and slot.det_score < p.manual_below_score:
+                return finish(
+                    "manual",
+                    ["low_det_conf"],
+                    min(1.0, self._weight_for("low_det_conf")),
+                )
+
+        risk = max(0.0, 1.0 - min(
+            [s1.top_score]
+            + [min(s.quality.clarity_conf, s.quality.completeness_conf)
+               for s in multisign.slots if s.signed]
+        ))
+        return finish("pass", [], round(risk, 4))
+
 
 VERDICT_TEXT = {
     "pass": "合格",
@@ -120,6 +198,23 @@ VERDICT_TEXT = {
 
 REASON_TEXT = {
     "no_signature": "未检测到签名",
+    "missing_signature": "缺少必填签名栏",
+    "missing_signature_customer": "缺少客户签收",
+    "missing_signature_driver": "缺少司机签字",
+    "slot_mismatch": "签名偏离签名栏超过 50%",
+    "slot_mismatch_customer": "客户签名偏离签名栏超过 50%",
+    "slot_mismatch_driver": "司机签字偏离签名栏超过 50%",
+    "duplicate_signature": "同一签名栏出现重复签名",
+    "extra_signature": "检测到签名栏外的额外签名",
+    "blur_customer": "客户签收模糊、不清晰",
+    "blur_driver": "司机签字模糊、不清晰",
+    "broken_customer": "客户签收不完整、笔画断裂或缺失",
+    "broken_driver": "司机签字不完整、笔画断裂或缺失",
+    "info_mismatch": "回单信息与数据库不匹配",
+    "info_not_found": "数据库未找到该单号",
+    "no_order_no": "未识别到单号",
+    "db_error": "数据库比对失败",
+    "info_partial": "部分信息无法比对",
     "position": "签名位置异常（不在签名栏内）",
     "blur": "签名模糊、不清晰",
     "broken": "签名不完整、笔画断裂或缺失",

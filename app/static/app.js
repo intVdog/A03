@@ -27,6 +27,23 @@
     position_unchecked: '位置未校验',
     no_provenance: '未检测到防伪码',
     invalid_provenance: '防伪码校验失败',
+    missing_signature: '缺少必填签名栏',
+    missing_signature_customer: '缺少客户签收',
+    missing_signature_driver: '缺少司机签字',
+    slot_mismatch: '签名偏离签名栏',
+    slot_mismatch_customer: '客户签名偏离签名栏',
+    slot_mismatch_driver: '司机签字偏离签名栏',
+    duplicate_signature: '重复签名',
+    extra_signature: '签名栏外签名',
+    blur_customer: '客户签收模糊',
+    blur_driver: '司机签字模糊',
+    broken_customer: '客户签收不完整',
+    broken_driver: '司机签字不完整',
+    info_mismatch: '回单信息与数据库不匹配',
+    info_not_found: '数据库未找到该单号',
+    no_order_no: '未识别到单号',
+    db_error: '数据库比对失败',
+    info_partial: '部分信息无法比对',
   };
 
   function badgeClass(status) {
@@ -249,7 +266,8 @@
     }
 
     renderFlow(p);
-    renderMetrics(p);
+    renderInfoCard(p);
+    renderMetricsHover(p);
     renderOverlay();
     $('#zoomBtn').disabled = !p.annotated;
     $('#downloadBtn').disabled = !p.annotated;
@@ -263,10 +281,11 @@
     $('#reasonChips').innerHTML = '';
     const list = $('#flowList');
     list.innerHTML = '';
-    ['防伪来源', '签名检测', '签名栏位置', '质量分级', '审核决策'].forEach((title, i) => {
+    ['防伪来源', '签名检测', '签名栏位置', '质量分级', '信息比对'].forEach((title, i) => {
       list.appendChild(flowItem(i + 1, title, 'idle', '', null));
     });
-    renderMetrics({});
+    renderInfoCard(null);
+    renderMetricsHover(null);
   }
 
   function stripParens(text) {
@@ -277,11 +296,6 @@
     return SHORT_REASON[code] || stripParens(fallback || code);
   }
 
-  function conciseReasons(codes) {
-    if (!Array.isArray(codes) || !codes.length) return '';
-    return [...new Set(codes)].map((r) => reasonLabel(r)).join('、');
-  }
-
   function qualityStatus(q) {
     if (q.clarity === 'fail' || q.completeness === 'fail') return 'fail';
     if (q.clarity === 'uncertain' || q.completeness === 'uncertain') return 'uncertain';
@@ -290,6 +304,174 @@
 
   function verdictStatus(verdict) {
     return verdict === 'pass' ? 'pass' : verdict === 'reject' ? 'fail' : 'manual';
+  }
+
+  function outcomeLabel(clarity, completeness) {
+    if (clarity === 'fail' || completeness === 'fail') return '不合格';
+    if (clarity === 'uncertain' || completeness === 'uncertain') return '待人工';
+    if (clarity === 'skipped' || completeness === 'skipped') return '未签';
+    return '合格';
+  }
+
+  function outcomeClass(label) {
+    if (label === '合格') return 'pass';
+    if (label === '不合格') return 'fail';
+    if (label === '待人工') return 'manual';
+    return 'idle';
+  }
+
+  function roleLabel(role) {
+    return ({ customer: '客户签收', driver: '司机签字', signature: '签名' })[role] || role;
+  }
+
+  function slotOutcome(slot) {
+    return slot.signed ? outcomeLabel(slot.clarity, slot.completeness) : '未签';
+  }
+
+  function infoStatus(info) {
+    if (!info || !info.status || info.status === 'disabled') return 'skipped';
+    if (info.status === 'match') return 'pass';
+    if (info.status === 'mismatch' || info.status === 'not_found') return 'fail';
+    return 'manual';
+  }
+
+  function infoTip(info) {
+    if (!info || !info.status) return '';
+    if (info.status === 'disabled') return '信息比对未启用';
+    if (info.status === 'not_found') return '数据库未找到该单号';
+    if (info.status === 'no_order_no') return '未识别到单号';
+    if (info.status === 'db_error') return '数据库连接失败';
+    if (info.status === 'partial') {
+      const names = info.unverified || [];
+      return names.length ? '无法比对：' + names.join('、') : (info.summary || '部分信息无法比对');
+    }
+    if (info.status === 'match') {
+      const labels = (info.fields || []).filter((f) => f.status === 'match').map((f) => f.label);
+      return labels.length ? labels.join('、') + '一致' : (info.summary || '信息一致');
+    }
+    if (info.status === 'mismatch') {
+      const bad = (info.fields || []).filter((f) => f.status === 'mismatch');
+      if (bad.length === 1) {
+        const f = bad[0];
+        return `${f.label}不一致：识别 ${f.recognized || '—'} / 库 ${f.database || '—'}`;
+      }
+      return bad.length ? bad.map((f) => f.label).join('、') + '不一致' : (info.summary || '信息不一致');
+    }
+    return info.summary || '';
+  }
+
+  function renderInfoCard(p) {
+    const time = $('#infoTime');
+    const company = $('#infoCompany');
+    const orderNo = $('#infoOrderNo');
+    const driver = $('#infoDriver');
+    const customer = $('#infoCustomer');
+    const driverState = $('#infoDriverState');
+    const customerState = $('#infoCustomerState');
+    if (!time || !company || !orderNo || !driver || !customer) return;
+
+    const setState = (el, text) => {
+      el.textContent = text;
+      el.className = 'sign-state ' + outcomeClass(text);
+    };
+    if (!p) {
+      time.textContent = '—';
+      company.textContent = '—';
+      orderNo.textContent = '—';
+      driver.textContent = '—';
+      customer.textContent = '—';
+      setState(driverState, '—');
+      setState(customerState, '—');
+      return;
+    }
+
+    time.textContent = p.order_time || '—';
+    company.textContent = p.company || '—';
+    orderNo.textContent = p.order_no || '—';
+    company.title = company.textContent;
+    orderNo.title = orderNo.textContent;
+
+    const ms = p.multisign || {};
+    let customerName = (p.sign_text && p.sign_text.customer) || '未识别';
+    let driverName = (p.sign_text && p.sign_text.driver) || '未识别';
+    let customerLabel = '—';
+    let driverLabel = '—';
+    if (ms.enabled) {
+      const c = (ms.slots || []).find((s) => s.role === 'customer');
+      const d = (ms.slots || []).find((s) => s.role === 'driver');
+      customerLabel = c ? slotOutcome(c) : '—';
+      driverLabel = d ? slotOutcome(d) : '—';
+      if (!d || !d.signed) driverName = '—';
+    } else {
+      const q = p.quality || {};
+      customerLabel = outcomeLabel(q.clarity, q.completeness);
+      driverName = '—';
+    }
+    driver.textContent = driverName;
+    customer.textContent = customerName;
+    driver.title = driverName;
+    customer.title = customerName;
+    setState(driverState, driverLabel);
+    setState(customerState, customerLabel);
+  }
+
+  function metricRows(metrics) {
+    const m = metrics || {};
+    return [
+      ['拉普拉斯方差', m.lap_var, 1],
+      ['笔画填充率', m.fill_ratio, 4],
+      ['最大连通域占比', m.largest_cc_ratio, 3],
+      ['碎连通域数量', m.small_cc_count, 0],
+      ['平均笔画宽度', m.stroke_width, 2],
+      ['墨迹占比', m.ink_ratio, 4],
+    ];
+  }
+
+  function paintMetricList(el, metrics, emptyText) {
+    if (!el) return;
+    el.innerHTML = '';
+    if (!metrics || typeof metrics !== 'object') {
+      const d = document.createElement('div');
+      d.className = 'mh-empty';
+      d.textContent = emptyText;
+      el.appendChild(d);
+      return;
+    }
+    for (const [label, value, dec] of metricRows(metrics)) {
+      const row = document.createElement('div');
+      row.className = 'mh-row';
+      const k = document.createElement('span');
+      k.className = 'mh-k';
+      k.textContent = label;
+      const v = document.createElement('span');
+      v.className = 'mh-v';
+      v.textContent = value == null ? '—' : (dec ? Number(value).toFixed(dec) : String(value));
+      row.append(k, v);
+      el.appendChild(row);
+    }
+  }
+
+  function renderMetricsHover(p) {
+    const customerEl = $('#customerMetrics');
+    const driverEl = $('#driverMetrics');
+    if (!customerEl || !driverEl) return;
+    if (!p) {
+      paintMetricList(customerEl, null, '—');
+      paintMetricList(driverEl, null, '—');
+      return;
+    }
+    const ms = p.multisign || {};
+    if (ms.enabled) {
+      const c = (ms.slots || []).find((s) => s.role === 'customer');
+      const d = (ms.slots || []).find((s) => s.role === 'driver');
+      paintMetricList(customerEl, c && c.signed ? c.metrics : null, c && !c.signed ? '未签' : '—');
+      paintMetricList(driverEl, d && d.signed ? d.metrics : null, d && !d.signed ? '未签' : '—');
+      return;
+    }
+    const q = p.quality || {};
+    const signed = q.clarity !== 'skipped';
+    paintMetricList(customerEl, signed ? q.metrics : null, signed ? '—' : '未签');
+    paintMetricList(driverEl, null, '未签');
   }
 
   function flowItem(idx, title, status, tip, ms) {
@@ -306,7 +488,7 @@
     const tag = document.createElement('span');
     tag.className = 'badge ' + badgeClass(status);
     tag.textContent = STATUS_TEXT[status] || status;
-    if (tip && status !== 'pass' && status !== 'skipped') {
+    if (tip) {
       tag.dataset.tip = tip;
       tag.setAttribute('aria-label', tip);
     }
@@ -343,11 +525,25 @@
     list.appendChild(flowItem(next(), '签名检测', detStatus,
       detStatus === 'fail' ? '未检测到签名' : '', t.detect));
 
-    const posStatus = slot.status === 'pass' ? 'pass' : slot.status === 'skipped' ? 'skipped' : 'fail';
-    const posTip = posStatus === 'fail'
-      ? (dets.length ? '签名不在签名栏内' : '未检测到签名')
-      : '';
-    list.appendChild(flowItem(next(), '签名栏位置', posStatus, posTip, t.position));
+    const ms = p.multisign || {};
+    if (!ms.enabled) {
+      const posStatus = slot.status === 'pass' ? 'pass' : slot.status === 'skipped' ? 'skipped' : 'fail';
+      const posTip = posStatus === 'fail'
+        ? (dets.length ? '签名不在签名栏内' : '未检测到签名')
+        : '';
+      list.appendChild(flowItem(next(), '签名栏位置', posStatus, posTip, t.position));
+    } else {
+      let mStatus = 'pass';
+      if ((ms.missing_roles || []).length || (ms.slot_mismatch_roles || []).length
+          || (ms.quality_fail_roles || []).length || (ms.extras || []).length) {
+        mStatus = 'fail';
+      } else if ((ms.quality_uncertain_roles || []).length) {
+        mStatus = 'manual';
+      }
+      const parts = (ms.slots || []).map((s) => `${s.role_label || roleLabel(s.role)} ${slotOutcome(s)}`);
+      if ((ms.extras || []).length) parts.push(`额外签名 ${ms.extras.length}`);
+      list.appendChild(flowItem(next(), '多方会签', mStatus, parts.join(' · '), ms.elapsed_ms));
+    }
 
     const qStatus = qualityStatus(q);
     const qTip = (qStatus === 'fail' || qStatus === 'uncertain')
@@ -355,43 +551,13 @@
       : '';
     list.appendChild(flowItem(next(), '质量分级', qStatus, qTip, t.quality));
 
-    const dStatus = verdictStatus(p.verdict);
-    const dTip = (dStatus === 'fail' || dStatus === 'manual')
-      ? (conciseReasons(p.reasons) || p.category_detail || '')
-      : '';
-    list.appendChild(flowItem(next(), '审核决策', dStatus, dTip,
-      t.total != null ? t.total : p.total_ms));
+    const info = p.info_match || {};
+    list.appendChild(flowItem(next(), '信息比对', infoStatus(info), infoTip(info), info.elapsed_ms));
 
     if (p.llm && p.llm.status === 'ok' && p.llm.verdict) {
       const lv = verdictStatus(p.llm.verdict);
       const lTip = (lv === 'fail' || lv === 'manual') ? (p.llm.reason || '') : '';
       list.appendChild(flowItem(next(), '大模型复核', lv, lTip, p.llm.elapsed_ms || null));
-    }
-  }
-
-  function renderMetrics(p) {
-    const m = (p.quality && p.quality.metrics) || {};
-    const rows = [
-      ['拉普拉斯方差', m.lap_var, 1],
-      ['笔画填充率', m.fill_ratio, 4],
-      ['最大连通域占比', m.largest_cc_ratio, 3],
-      ['碎连通域数量', m.small_cc_count, 0],
-      ['平均笔画宽度', m.stroke_width, 2],
-      ['墨迹占比', m.ink_ratio, 4],
-    ];
-    const grid = $('#metricsGrid');
-    grid.innerHTML = '';
-    for (const [k, v, dec] of rows) {
-      const d = document.createElement('div');
-      d.className = 'metric';
-      const kk = document.createElement('div');
-      kk.className = 'm-k';
-      kk.textContent = k;
-      const vv = document.createElement('div');
-      vv.className = 'm-v';
-      vv.textContent = v == null ? '—' : (dec ? Number(v).toFixed(dec) : String(v));
-      d.append(kk, vv);
-      grid.appendChild(d);
     }
   }
 
