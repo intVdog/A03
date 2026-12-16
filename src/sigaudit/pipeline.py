@@ -20,8 +20,9 @@ import cv2
 import numpy as np
 
 from .calibration import calibrate_score, load_calibrator
+from .camera_align import ReferenceTracker
 from .capture import (find_document_quad, image_checks,
-                      map_result_to_source, warp_document)
+                      map_box_to_source, map_result_to_source, warp_document)
 from .classifier import QualityGrader
 from .config import PipelineConfig
 from .decision import DecisionMaker, derive_category
@@ -72,9 +73,12 @@ class SignatureAuditPipeline:
         self._position = position
         self._position_layout = None
         self._position_none = None
+        self._position_template = None
         self._grader = grader
         self._provenance = None
         self._llm = None
+        self._ref_tracker = None
+        self._ref_key: tuple | None = None
         # 置信度校准：检测分数已校准，决策阈值仍以原始模型分数配置，
         # 这里把阈值映射到校准空间，保证"低置信转人工"的判定点不变。
         self._calibrator = load_calibrator(self.cfg.detector.calibration)
@@ -143,6 +147,12 @@ class SignatureAuditPipeline:
         """按请求临时切换位置校验方式（摄像头特写模式用 layout）。"""
         if not method or method == self.position.method:
             return self.position
+        if method == "template":
+            if self.position.method == "template":
+                return self.position
+            if self._position_template is None:
+                self._position_template = self._build_position("template")
+            return self._position_template
         if method == "layout":
             if self._position_layout is None:
                 self._position_layout = self._build_position("layout")
@@ -192,6 +202,178 @@ class SignatureAuditPipeline:
     def decision(self) -> DecisionMaker:
         return self._decision
 
+    def invalidate_reference(self) -> None:
+        """参考画面更新后丢弃缓存的特征，下一次相机帧重新加载。"""
+        self._ref_tracker = None
+        self._ref_key = None
+
+    def _reference_tracker(self) -> ReferenceTracker | None:
+        path = Path(self.cfg.camera.reference_image)
+        meta = path.with_suffix(".json")
+        if not path.is_file() or not meta.is_file():
+            self._ref_tracker = None
+            self._ref_key = None
+            return None
+        try:
+            key = (str(path), path.stat().st_mtime_ns, path.stat().st_size,
+                   meta.stat().st_mtime_ns, meta.stat().st_size)
+        except OSError:
+            return None
+        if key != self._ref_key:
+            try:
+                self._ref_tracker = ReferenceTracker(path, meta)
+            except Exception:  # noqa: BLE001
+                self._ref_tracker = None
+            self._ref_key = key
+        return self._ref_tracker
+
+    def _map_camera_template(
+        self,
+        template: str,
+        image: np.ndarray,
+        position: PositionValidator,
+    ) -> tuple[str, dict | None]:
+        """把下半部分模板映射到当前帧的源坐标，供实时检测直接使用。
+
+        实时取景只拍回单下半部分，且纸张在画面中的位置/透视会变化。
+        camera_* 模板坐标按“校正后的下半部分”定义；这里用纸张四角求出
+        源图→下半部分的单应矩阵，把模板栏位反向映射回源图坐标，这样
+        检测、防伪码和叠加层仍然全部使用原始摄像头帧，不改变它们的行为。
+        """
+        if position.method != "template" or template.endswith("__live"):
+            return template, None
+        store = position.template_checker.store
+        if template not in store.templates:
+            return template, None
+
+        # 优先用参考画面做特征匹配：回单被挪动/缩放/旋转时参考框一起跟随。
+        tracker = self._reference_tracker()
+        if tracker is not None:
+            matched = tracker.map_to_frame(image)
+            if matched is not None and matched.get("slots"):
+                live_name = template + "__live"
+                slots = matched["slots"]
+                store.set_template(
+                    live_name,
+                    [s["rect"] for s in slots],
+                    roles=[s["role"] for s in slots],
+                    required=[s["required"] for s in slots],
+                )
+                info = {
+                    "method": matched.get("method", "reference"),
+                    "inliers": matched.get("inliers"),
+                    "matches": matched.get("matches"),
+                }
+                return live_name, info
+
+        doc = find_document_quad(image)
+        if doc is None:
+            return template, None
+        _, _homography, winfo = warp_document(
+            image, doc.quad, aspect=self.cfg.camera.lower_half_aspect)
+        inv = winfo.get("_inv")
+        if inv is None:
+            return template, None
+
+        h, w = image.shape[:2]
+        warp_w, warp_h = int(winfo["width"]), int(winfo["height"])
+        mapped: list[tuple[float, float, float, float]] = []
+        for rect in store.templates[template]:
+            x1, y1, x2, y2 = rect
+            box = (x1 * warp_w, y1 * warp_h, x2 * warp_w, y2 * warp_h)
+            src = map_box_to_source(box, inv, (h, w))
+            mapped.append((src[0] / w, src[1] / h, src[2] / w, src[3] / h))
+
+        live_name = template + "__live"
+        store.set_template(
+            live_name, mapped,
+            roles=store.roles.get(template),
+            required=store.required.get(template),
+        )
+        info = {
+            "quad": winfo.get("quad"),
+            "area_ratio": round(float(doc.area_ratio), 4),
+            "source": {"width": w, "height": h},
+            "rectified": {"width": warp_w, "height": warp_h},
+        }
+        return live_name, info
+
+    def _auto_slot_template_for_detections(
+        self,
+        template: str | None,
+        position: PositionValidator,
+        detections: Sequence,
+        image: np.ndarray,
+    ) -> str | None:
+        """双签时直接用检测到的两个签名框作为参考栏位（自动贴框）。
+
+        左框归司机、右框归客户，按检测框外扩一点后写入一个临时多栏模板。
+        仅当恰好检出两个签名、左右分离明显、且 base 模板角色是
+        customer/driver 时启用；其余情况回退到原有的模板/参考跟踪逻辑。
+        """
+        if position.method != "template" or len(detections) != 2:
+            return None
+        h, w = image.shape[:2]
+        if h <= 0 or w <= 0:
+            return None
+        left, right = sorted(detections, key=lambda det: det.center[0])
+        if right.center[0] - left.center[0] < w * 0.08:
+            return None
+
+        store = position.template_checker.store
+        base = (template if template and template in store.templates
+                and not template.endswith("__live") else None)
+        if base is None:
+            base = self.cfg.camera.dual_template
+        if base not in store.templates:
+            return None
+        roles = list(store.roles.get(base) or [])
+        required = list(store.required.get(base) or [])
+        if sorted(roles) != ["customer", "driver"]:
+            return None
+        if len(required) != len(roles):
+            required = [True] * len(roles)
+
+        role_boxes = {"driver": left.box, "customer": right.box}
+
+        def _padded(box):
+            x1, y1, x2, y2 = box
+            bw = max(1.0, float(x2 - x1))
+            bh = max(1.0, float(y2 - y1))
+            px, py = bw * 0.15, bh * 0.15
+            return (
+                max(0.0, x1 - px), max(0.0, y1 - py),
+                min(float(w), x2 + px), min(float(h), y2 + py),
+            )
+
+        slots = []
+        for role in roles:
+            x1, y1, x2, y2 = _padded(role_boxes[role])
+            slots.append((x1 / w, y1 / h, x2 / w, y2 / h))
+        name = f"{base}__live"
+        store.set_template(name, slots, roles=roles, required=required)
+        return name
+
+    def camera_reference_slots(self, image: np.ndarray) -> list[dict]:
+        """计算“锁定当前画面”时应保存的两个签收栏坐标（归一化到当前帧）。"""
+        template = self.cfg.camera.dual_template
+        position = self._position_for("template")
+        name, _ = self._map_camera_template(template, image, position)
+        store = position.template_checker.store
+        rects = store.templates.get(name) or store.templates.get(template)
+        if not rects:
+            raise RuntimeError(f"找不到摄像头模板: {template}")
+        roles = store.roles.get(name) or store.roles.get(template) or []
+        required = store.required.get(name) or store.required.get(template) or []
+        return [
+            {
+                "role": roles[i] if i < len(roles) else "signature",
+                "required": bool(required[i]) if i < len(required) else True,
+                "rect": [float(v) for v in rect],
+            }
+            for i, rect in enumerate(rects)
+        ]
+
     # -------------------------------------------------------------- 单张审核
     def run(
         self,
@@ -202,10 +384,13 @@ class SignatureAuditPipeline:
         rectify: bool = False,
         closeup: bool = False,
         hint_box: tuple[float, float, float, float] | None = None,
+        camera_view: bool = False,
     ) -> AuditResult:
         t0 = time.perf_counter()
-        if closeup:
-            position_method = "none"  # 签名栏特写没有整页版面，不做整页位置校验
+        # 纯签名栏特写没有整页版面，跳过位置校验；但如果显式指定了
+        # （实时下半部分专用的）多签模板，则保留位置/栏位归属判定。
+        if closeup and not template:
+            position_method = "none"
         result = AuditResult(image=image_name or (str(image) if not isinstance(image, np.ndarray) else "<ndarray>"))
 
         try:
@@ -261,6 +446,28 @@ class SignatureAuditPipeline:
 
         # ---- 阶段2：位置校验 ----
         position = self._position_for(position_method)
+        original_template = template
+        auto_slots_applied = False
+        # 双签自动贴框：直接使用检测器给出的两个签名框，参考位置框随签名
+        # 一起移动。只用于实时模式；静态上传仍按印刷栏位模板做位置校验。
+        if (position.method == "template"
+                and self.cfg.position.auto_slots_from_detections
+                and camera_view):
+            auto_template = self._auto_slot_template_for_detections(
+                template, position, result.stage1.detections, work)
+            if auto_template:
+                template = auto_template
+                auto_slots_applied = True
+                result.preprocess["auto_slots"] = {
+                    "method": "detections",
+                    "count": len(result.stage1.detections),
+                }
+        if camera_view and template and not auto_slots_applied:
+            mapped_template, camera_info = self._map_camera_template(template, img, position)
+            if mapped_template != template:
+                template = mapped_template
+                if camera_info is not None:
+                    result.preprocess["camera_view"] = camera_info
         requested_template = template or self.cfg.position.template
         resolved_template = requested_template
         store = position.template_checker.store if position.method == "template" else None
@@ -327,6 +534,7 @@ class SignatureAuditPipeline:
                 margin=self.cfg.position.margin,
                 min_overlap=self.cfg.position.min_overlap,
                 require_center=self.cfg.position.require_center,
+                position_on_base=not camera_view,
             )
             result.multisign = validator.run(
                 work, result.stage1.detections, resolved_template,
@@ -340,6 +548,12 @@ class SignatureAuditPipeline:
         result.reasons = list(result.decision.reasons)
         result.category, result.category_detail = derive_category(
             result.stage1.has_signature, result.verdict, result.reasons)
+        if result.multisign.enabled and template != original_template:
+            # 前端/日志显示配置里的模板名（如 camera_lower_dual），
+            # 而不是运行时映射出来的临时模板名。
+            result.multisign.template = original_template or "auto"
+            if result.stage2.template:
+                result.stage2.template = result.multisign.template
 
         # 校正图坐标映射回原图，供页面叠加/标注和审计追溯
         if inv_h is not None:
@@ -378,11 +592,14 @@ class SignatureAuditPipeline:
         return s1
 
     # -------------------------------------------------------------- 拍照预检
-    def precheck(self, image: str | Path | np.ndarray) -> dict:
+    def precheck(self, image: str | Path | np.ndarray,
+                 require_signature: bool = True) -> dict:
         """签名栏特写的低分辨率快速预检。
 
         只做实时特写需要的事：取景质量检查、二维码/签名是否存在、是否可开始采样。
         位置校验和整页透视校正与特写无关，不在这里执行。
+        require_signature=False 时允许“尚未看到签名”也进入滚动采样，
+        让多签模式能自行判定缺签/未签，而不是在预检阶段就卡住。
         """
         try:
             src = _load_image(image)
@@ -462,9 +679,10 @@ class SignatureAuditPipeline:
 
         quality_ok = s3 is None or (s3.clarity != "fail" and s3.completeness != "fail")
         ready = bool(
-            not skip_reason and s1 is not None and s1.best is not None
+            not skip_reason
             and quality_ok
             and (prov.status == "valid" if qr_required else True)
+            and (not require_signature or (s1 is not None and s1.best is not None))
         )
         if ready:
             rec("ready", "画面就绪，开始自动滚动采样。")

@@ -44,6 +44,7 @@ class MultiSignValidator:
         min_overlap: float = 0.5,
         require_center: bool = True,
         relaxed_position: bool = True,
+        position_on_base: bool = False,
     ) -> None:
         self.store = store
         self.margin = margin
@@ -52,6 +53,9 @@ class MultiSignValidator:
         # 多签模式默认不做严格位置门控：栏位只用于区分客户/司机角色，
         # 签名稍微偏移仍可归到最近的空栏；空白位置/重复签名另有判据。
         self.relaxed_position = relaxed_position
+        # 位置重叠默认按外扩后的栏位计算（实时取景用）。静态上传需要按
+        # 表单里实际印刷的签收框计算 50% 重叠，避免 margin 把偏移放宽。
+        self.position_on_base = position_on_base
 
     def is_multi(self, template: str | None) -> bool:
         return self.store.is_multi(template)
@@ -161,7 +165,10 @@ class MultiSignValidator:
             if di is not None:
                 det = detections[di]
                 slot.signed = True
-                slot.overlap = float(slot_overlaps.get(si, 0.0))
+                if self.position_on_base:
+                    slot.overlap = float(box_overlap_ratio(det.box, meta["rect"]))
+                else:
+                    slot.overlap = float(slot_overlaps.get(si, 0.0))
                 # 多签模式不再走独立的 stage2 位置阶段，但栏位匹配仍要求
                 # "签名框至少 50% 落在该栏位内"；不足 50% 视为不匹配。
                 slot.position_ok = slot.overlap >= self.min_overlap
@@ -239,7 +246,8 @@ def select_multi_template(
         if not store.is_multi(name):
             continue
         # dual_sign 是旧的宽松通用模板，自动模式不使用；只在显式指定时生效。
-        if name == "dual_sign":
+        # camera_* 是下半部分实时取景专用模板，坐标不是整页坐标，也不参与整页自动选择。
+        if name == "dual_sign" or name.startswith("camera_"):
             continue
         tname, metas = store.get_slot_meta(name, w, h)
         if not tname or not metas:

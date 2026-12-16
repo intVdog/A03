@@ -119,6 +119,19 @@ class TemplateStore:
             return False
         return len(self.templates[name]) > 1
 
+    def set_template(self, name: str, slots: list[SlotRect],
+                     roles: list[str] | None = None,
+                     required: list[bool] | None = None) -> None:
+        """注册/覆盖一个运行时模板（例如实时画面映射到源图坐标后的模板）。"""
+        slot_list = [tuple(float(v) for v in s) for s in slots]
+        spec: dict = {}
+        if roles is not None:
+            spec["roles"] = list(roles)
+        if required is not None:
+            spec["required"] = list(required)
+        self.templates[name] = slot_list
+        self._set_meta(name, slot_list, spec)
+
     def get_slot_meta(self, name: str | None, w: int, h: int):
         """返回 (模板名, 每个栏位的像素矩形/角色/是否必填)。"""
         tname, slots = self.get(name)
@@ -417,7 +430,7 @@ class PositionValidator:
         best_name: str | None = None
         best = 0.0
         for name, slots in store.templates.items():
-            if not store.is_multi(name) or name in exclude:
+            if not store.is_multi(name) or name in exclude or name.startswith("camera_"):
                 continue
             for s in slots:
                 for c in cands:

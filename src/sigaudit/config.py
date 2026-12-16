@@ -61,6 +61,9 @@ class PositionConfig:
     min_overlap: float = 0.5
     require_center: bool = True
     auto_min_iou: float = 0.9     # template=auto 时，版式候选与模板的最小 IoU
+    # 实时摄像头双签场景：直接用检测到的两个手写签名框作为参考位置（自动贴框）。
+    # 静态上传不使用；关闭后实时也回退到模板/参考跟踪。
+    auto_slots_from_detections: bool = True
     layout: dict[str, Any] = field(default_factory=dict)
 
     def resolved(self) -> "PositionConfig":
@@ -108,6 +111,30 @@ class ProvenanceConfig:
 
 
 @dataclass
+class CameraConfig:
+    """实时摄像头取景参数。
+
+    实时画面只覆盖回单下半部分，不能用整页模板坐标；这里指定专用的
+    下半部分双签模板名（见 configs/templates.yaml 的 camera_* 模板）。
+    """
+
+    dual_template: str = "camera_lower_dual"
+    # 预检是否必须先看到签名才允许开始滚动采样。两签场景下设为 false，
+    # 让“两栏都未签/缺签”也能进入多签判定并给出不合格原因。
+    precheck_require_signature: bool = False
+    # 实时画面只拍回单下半部分：用纸张四角做透视校正，再按下半部分模板
+    # （宽度 / 高度，A4 下半约为 1.414）定位签收栏。
+    use_document_quad: bool = True
+    lower_half_aspect: float = 1.4142
+    # 实时参考画面：在浏览器里锁定一帧后保存；之后用特征匹配跟踪该回单。
+    reference_image: str = "configs/camera_reference.jpg"
+
+    def resolved(self) -> "CameraConfig":
+        self.reference_image = _expand(self.reference_image)
+        return self
+
+
+@dataclass
 class PipelineConfig:
     detector: DetectorConfig = field(default_factory=DetectorConfig)
     position: PositionConfig = field(default_factory=PositionConfig)
@@ -115,6 +142,7 @@ class PipelineConfig:
     provenance: ProvenanceConfig = field(default_factory=ProvenanceConfig)
     llm: LLMConfig = field(default_factory=LLMConfig)
     decision: DecisionPolicy = field(default_factory=DecisionPolicy)
+    camera: CameraConfig = field(default_factory=CameraConfig)
     out_dir: str = "outputs"
 
     @classmethod
@@ -136,5 +164,6 @@ class PipelineConfig:
             provenance=pick(ProvenanceConfig, raw.get("provenance")).resolved(),
             llm=pick(LLMConfig, raw.get("llm")),
             decision=DecisionPolicy.from_dict(raw.get("decision")),
+            camera=pick(CameraConfig, raw.get("camera")).resolved(),
             out_dir=raw.get("out_dir", "outputs"),
         )

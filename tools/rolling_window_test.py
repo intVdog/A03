@@ -13,7 +13,7 @@ import requests
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
-GOOD = ROOT / "data/samples/closeup_signature.jpg"
+GOOD = ROOT / "data/samples/lowerhalf_dual.jpg"
 
 
 def post(base: str, sid: str, data: bytes, name: str) -> dict:

@@ -178,9 +178,15 @@ def find_document_quad(img: np.ndarray, max_side: int = 1200,
     return best
 
 
-def warp_document(img: np.ndarray, quad: np.ndarray, max_side: int = 4096
+def warp_document(img: np.ndarray, quad: np.ndarray, max_side: int = 4096,
+                  aspect: float | None = None
                   ) -> tuple[np.ndarray, np.ndarray, dict]:
-    """四点透视校正。返回 (校正图, 源→校正单应矩阵, 尺寸信息)。"""
+    """四点透视校正。返回 (校正图, 源→校正单应矩阵, 尺寸信息)。
+
+    aspect 指定校正后宽高比（默认保持四边形实测比例）。实时双签取景只拍
+    回单下半部分时，用它把可见区域映射到“回单下半部分”的固定比例，
+    使 camera_* 模板坐标与纸张位置/透视无关。
+    """
     q = order_quad(quad)
     tl, tr, br, bl = q
     width_top = np.linalg.norm(tr - tl)
@@ -188,7 +194,10 @@ def warp_document(img: np.ndarray, quad: np.ndarray, max_side: int = 4096
     height_left = np.linalg.norm(bl - tl)
     height_right = np.linalg.norm(br - tr)
     out_w = int(round(max(width_top, width_bottom)))
-    out_h = int(round(max(height_left, height_right)))
+    if aspect and aspect > 0:
+        out_h = int(round(out_w / float(aspect)))
+    else:
+        out_h = int(round(max(height_left, height_right)))
     out_w = max(32, out_w)
     out_h = max(32, out_h)
     scale = min(1.0, max_side / float(max(out_w, out_h)))
@@ -231,6 +240,15 @@ def map_result_to_source(result: AuditResult, inv_h: np.ndarray, shape: tuple[in
         result.stage2.slot = map_box_to_source(result.stage2.slot, inv_h, shape)
     if result.provenance.bbox:
         result.provenance.bbox = map_box_to_source(result.provenance.bbox, inv_h, shape)
+    # 多方会签栏位与额外签名框也位于校正图坐标中，叠加层/前端需要映射回原图。
+    for slot in result.multisign.slots:
+        if slot.rect:
+            slot.rect = map_box_to_source(slot.rect, inv_h, shape)
+        if slot.box:
+            slot.box = map_box_to_source(slot.box, inv_h, shape)
+    for extra in result.multisign.extras:
+        if extra.box:
+            extra.box = map_box_to_source(extra.box, inv_h, shape)
 
 
 def image_checks(img: np.ndarray) -> dict:

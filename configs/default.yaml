@@ -38,6 +38,10 @@ position:
   min_overlap: 0.5
   require_center: true
   auto_min_iou: 0.9
+  # 实时摄像头双签场景：检测到两个签名框时，直接把参考位置框自动套在
+  # 两个签名框外（左司机、右客户），不再依赖固定模板坐标。
+  # 静态上传不启用此项，仍按表单的印刷签收栏做位置校验（偏移超过 50% 不合格）。
+  auto_slots_from_detections: true
 
 quality:
   mode: auto                # auto（有权重用 MobileNet）| mobilenet | rule
@@ -87,5 +91,19 @@ decision:
     low_det_conf: 0.5
     no_provenance: 1.0
     invalid_provenance: 1.0
+
+# 实时摄像头：取景只有回单下半部分，使用以下专用双签模板。
+camera:
+  dual_template: camera_lower_dual
+  # 实时预检不再强制“必须先看到签名”，否则两栏都未签时无法进入多签判定。
+  # 预检仍保留防伪码、空白、反光/阴影等门控。
+  precheck_require_signature: false
+  # 实时只拍回单下半部分：先用纸张四角做透视校正，映射到固定宽高比，
+  # 再按 camera_* 模板判定。若回单不是 A4 比例可调整 lower_half_aspect。
+  use_document_quad: true
+  lower_half_aspect: 1.4142
+  # 在实时页面点击“锁定签收框”后保存的参考画面（以及同名 .json 坐标）。
+  # 后续帧用特征匹配跟踪这张回单，不再依赖纸张四角是否在画面内。
+  reference_image: configs/camera_reference.jpg
 
 out_dir: outputs
