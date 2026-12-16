@@ -282,10 +282,67 @@ class QualityGrader:
     def backend(self) -> str:
         return self.model.name if self.model else self.rule.name
 
-    def grade_box(self, img: np.ndarray, box) -> Stage3Result:
-        roi = crop_roi(img, box, self.pad_ratio)
+    def grade_box(self, img: np.ndarray, box, pad_ratio: float | None = None,
+                  pad_ratios=None) -> Stage3Result:
+        """质量分级。
+
+        pad_ratios 非空且 MobileNet 可用时启用多 ROI 裁切 TTA：
+        同一检测框按若干外扩比例分别裁切，对清晰度/完整性概率取平均后再进双阈值。
+        特写画面里签名框通常刚好卡住笔画，单次裁切稍微宽/窄就可能翻转边界；
+        多比例平均能降低这种波动，同时不会像单纯放宽阈值那样放过模糊签名。
+        """
+        use_model = bool(self.model and self.mode in ("auto", "mobilenet"))
+        if use_model and pad_ratios:
+            pads = [float(p) for p in pad_ratios if p >= 0]
+            if pads:
+                # 先跑默认 pad；两个头都已明确通过就不必再跑多裁切 TTA，
+                # 只有在边界/失败时才融合多比例，兼顾精度和实时帧率。
+                roi0 = crop_roi(img, box, self.pad_ratio)
+                if roi0.size:
+                    metrics0 = compute_metrics(roi0)
+                    first = self.model.grade(roi0, metrics0)  # type: ignore[union-attr]
+                    if first.clarity == "pass" and first.completeness == "pass":
+                        return first
+                return self._grade_box_tta(img, box, pads)
+        roi = crop_roi(img, box, self.pad_ratio if pad_ratio is None else pad_ratio)
         if roi.size == 0:
             return Stage3Result(clarity="skipped", completeness="skipped", grader=self.backend)
         metrics = compute_metrics(roi)
-        grader = self.model if (self.model and self.mode in ("auto", "mobilenet")) else self.rule
+        grader = self.model if use_model else self.rule
         return grader.grade(roi, metrics)
+
+    def _grade_box_tta(self, img: np.ndarray, box, pads: list[float]) -> Stage3Result:
+        import time
+        t0 = time.perf_counter()
+        samples: list[tuple[np.ndarray, object]] = []
+        for pad in pads:
+            roi = crop_roi(img, box, pad)
+            if roi.size == 0:
+                continue
+            samples.append((roi, compute_metrics(roi)))
+        if not samples:
+            return Stage3Result(clarity="skipped", completeness="skipped", grader=self.backend)
+        p_clear = []
+        p_complete = []
+        for roi, metrics in samples:
+            c, k = self.model._probs(roi, metrics)  # type: ignore[union-attr]
+            p_clear.append(float(c))
+            p_complete.append(float(k))
+        c_avg = float(np.mean(p_clear))
+        k_avg = float(np.mean(p_complete))
+        thresholds = self.model.thresholds  # type: ignore[union-attr]
+        clarity, c_conf = self.model._map(c_avg, thresholds["clarity_hi"], thresholds["clarity_lo"])  # type: ignore[union-attr]
+        completeness, k_conf = self.model._map(k_avg, thresholds["completeness_hi"], thresholds["completeness_lo"])  # type: ignore[union-attr]
+        # 显示用的传统指标取默认 pad（中间值）对应的 ROI，避免多组指标来回跳变
+        mid_idx = min(range(len(samples)), key=lambda i: abs(pads[i] - self.pad_ratio)) if len(samples) == len(pads) else len(samples) // 2
+        metrics = samples[mid_idx][1]
+        return Stage3Result(
+            clarity=clarity,
+            clarity_conf=c_conf,
+            completeness=completeness,
+            completeness_conf=k_conf,
+            metrics=metrics,
+            probs={"clear": c_avg, "complete": k_avg},
+            grader=self.model.name,  # type: ignore[union-attr]
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+        )

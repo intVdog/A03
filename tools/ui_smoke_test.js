@@ -39,6 +39,22 @@ function assert(cond, msg) {
   assert(await page.$eval('#resultEmpty', (el) => !el.hidden), '初始显示空态');
 
   assert(await page.$('a[href="/camera"]') !== null, '首页有实时摄像头入口');
+  assert(await page.$eval('#cameraView', (el) => el.hidden), '统一前端初始显示上传审核');
+  await page.click('#viewSwitchLink');
+  await page.waitForFunction(() => {
+    const c = document.querySelector('#cameraView');
+    const a = document.querySelector('#auditView');
+    return c && !c.hidden && a && a.hidden;
+  });
+  assert((await page.title()).includes('实时摄像头'), '切换到同一前端的摄像头视图');
+  assert(await page.$('#camStart') !== null, '摄像头控件与上传审核共用页面');
+  await page.click('#viewSwitchLink');
+  await page.waitForFunction(() => {
+    const c = document.querySelector('#cameraView');
+    const a = document.querySelector('#auditView');
+    return c && c.hidden && a && !a.hidden;
+  });
+  assert(await page.$('a[href="/camera"]') !== null, '切换回上传审核');
 
   // ---------------------------------------------------------- 2. 点击样本
   await page.click('.sample-chip');
@@ -55,6 +71,7 @@ function assert(cond, msg) {
   assert(await page.$('.gt-row:not([hidden])') !== null, '真值对照行可见');
   assert(await page.$eval('#viewImg', (img) => img.naturalWidth > 0), '回单图片已加载');
   assert((await page.$$('.box')).length >= 1, '图像叠加层画出了检测框');
+  await page.screenshot({ path: `${OUT}/_ui_test_light.png` });
 
   // ------------------------------------------------------ 2b. 叠加层/放大
   const beforeBoxes = (await page.$$('.box')).length;

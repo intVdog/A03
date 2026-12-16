@@ -30,8 +30,13 @@ python scripts/run_audit.py --input data/synthetic/images/syn_00001.jpg --no-pro
 # 3) 批量审核（输出 CSV + 标注图 + 汇总；QA 演示用 --no-provenance）
 python scripts/run_audit.py --input data/synthetic/images --limit 100 --out outputs/batch --no-provenance
 
-# 4) Web 演示（亮/暗主题、快捷键 T；默认验防伪码；顶部「实时摄像头」进入 /camera）
-python app/webapp.py --port 7860     # 打开 http://127.0.0.1:7860
+# 3b) 多页 PDF / 多进程（扫描仪、高拍仪导出的 PDF 按页拆分）
+python scripts/run_audit.py --input 回单扫描.pdf --workers 4 --out outputs/batch
+
+# 4) 一键启动统一前端（上传审核 + 实时摄像头在同一个页面；默认验防伪码）
+./start.sh                           # 打开 http://127.0.0.1:7860
+# 也可以手工启动（等价；可通过 --port 改端口）
+python app/webapp.py --port 7860
 
 # 5) ONNX 部署（先导出，再用 ONNX 配置跑）
 python tools/export_onnx.py
@@ -40,7 +45,8 @@ python scripts/run_audit.py --input 回单.jpg --config configs/deploy_onnx.yaml
 
 环境说明：本机原本没有 conda，且 `$HOME` 在沙箱内只读，因此 conda 根前缀被重定向到
 `env/mamba`（micromamba 管理，环境名 `sigaudit`）。`scripts/env.sh` 已封装全部路径，
-`source` 一次即可，无需手工激活。
+`source` 一次即可，无需手工激活。多页 PDF 支持依赖系统 poppler-utils 的 `pdftoppm`
+（当前环境已安装；缺失时 PDF 入口会给出明确提示）。
 
 > 仓库说明：`env/` 与 `data/raw/` 不提交到 Git（分别用 `scripts/setup_env.sh` 和
 > `tools/fetch_datasets.py` 重建/下载）；构建好的训练/评测数据在 `data/`，权重在
@@ -52,6 +58,7 @@ python scripts/run_audit.py --input 回单.jpg --config configs/deploy_onnx.yaml
 ## 2. 目录结构
 
 ```
+start.sh                # 一键启动统一前端（激活环境 + 启动 Web 服务）
 configs/
   default.yaml          # 四层参数（检测/位置/质量/决策）
   templates.yaml        # 签名栏模板库（归一化坐标）
@@ -63,6 +70,9 @@ src/sigaudit/
   decision.py           # 决策层：双阈值三分判决（合格/不合格/转人工）
   provenance.py         # 防伪来源校验（带签名的二维码，HMAC）
   calibration.py        # 检测置信度校准（Platt scaling），原始分保留
+  capture.py            # 采集预处理：纸张边缘/透视/反光/阴影/模糊、坐标映射
+  consensus.py          # 同一回单 2~4 帧的一致性投票
+  pdf.py                # 多页 PDF 按页栅格化（pdftoppm）
   llm.py                # 可选：转人工样本交给大模型复核（OpenAI 兼容接口）
   pipeline.py           # 级联编排，逐层计时、逐层可替换
   config.py schema.py utils.py
@@ -87,6 +97,7 @@ tools/
   analyze_detector_by_source.py  # 按来源（合成/公开/手写）拆分检测表现
   eval_cn_signature.py   # 中文签名域外对照实验
   fit_calibration.py     # 在检测验证集上拟合置信度校准（Platt）
+  regression_check.py    # 权重/阈值升级后的重校准 + 回归检查
   export_onnx.py         # 导出部署用 ONNX（检测 + 质量）及校验
   export_annotation.py   # 导出 Label Studio JSON / LabelImg VOC
   import_labelstudio.py  # Label Studio 结果转回 YOLO 标签
@@ -97,7 +108,7 @@ scripts/
   run_audit.py          # 批量审核 CLI
   camera_audit.py       # 实时摄像头：USB / 手机 IP Webcam / RTSP / 视频文件
 app/webapp.py           # 标准库 HTTP 服务（静态资源 + JSON API）
-app/static/             # 前端：index.html / style.css / app.js / camera.html / camera.js
+app/static/             # 前端：index.html / style.css / app.js / camera.js / queue.js（单页切换上传审核/摄像头）
 environment.yml         # conda 环境定义
 weights/                # 权重（检测 + 质量分类器）
 data/                   # 数据集（raw / synthetic / detection / quality）
@@ -180,6 +191,10 @@ outputs/                # 评测结果 JSON / 打印测试单；大体积训练/
   **共享骨干的两个分类头**（清晰度 / 完整性）。一次前向同时给两路判断。
 - 拆成两个二分类而非"合格/不合格"四分类：类别边界模糊会导致标注一致性崩溃。
 - `RuleGrader` 与 `MobileNetGrader` 同接口，可随时互切（`quality.mode`）。
+- **签名栏特写质量 TTA**：实时特写对同一签名框按 `quality.closeup_pad_ratios`（默认
+  `[0.05, 0.10, 0.20]`）做多 ROI 裁切，平均清晰度/完整性概率后再进双阈值。特写框常常
+  刚好卡住笔画，单次裁切稍宽/稍窄就会翻转边界；多比例平均不靠放宽阈值，因此不会把模糊
+  签名直接放成清晰。
 
 ### 决策层（`decision.py`）
 
@@ -232,6 +247,7 @@ python tools/evaluate.py audit  --config configs/default.yaml
 | 新增回单模板 | 往 `configs/templates.yaml` 里加一组归一化 slot |
 | 版式自动识别 | `position.template: auto`（默认）；已知版式时直接写模板名（如 `print_a4`） |
 | 质量评分器 | `quality.mode: auto / rule / mobilenet`，或 `--grader` |
+| 特写质量 TTA | `quality.closeup_pad_ratios: [0.05, 0.10, 0.20]`（实时特写使用；批量仍用 `pad_ratio`） |
 | 双阈值 | 跑 `calibrate_thresholds.py`，或改权重里的 `thresholds` |
 | 收紧/放宽审核 | `decision.*`（`position_fail_is_manual`、`manual_below_score`、`weights`） |
 | 防伪码校验 | 默认开启；`--no-provenance` 关闭；`provenance.enabled` / `decision.require_provenance` / `registry`；见第 9 节 |
@@ -245,7 +261,10 @@ python tools/evaluate.py audit  --config configs/default.yaml
 
 ## 7. 前端界面
 
-浏览器打开 `http://127.0.0.1:7860`。单页应用，原生 HTML/CSS/JS，无构建步骤、无 CDN 依赖；
+浏览器打开 `http://127.0.0.1:7860`（推荐直接执行 `./start.sh`）。单页应用，原生 HTML/CSS/JS，
+无构建步骤、无 CDN 依赖；顶栏「实时摄像头 / 返回审核」在**同一个前端**内切换上传审核和实时摄像头，
+`/camera` 只是打开同一份前端并默认切到摄像头视图的直达地址。
+
 后端只负责静态资源与 JSON 接口。
 
 ![亮色主题](docs/ui-light.png)
@@ -266,11 +285,13 @@ python tools/evaluate.py audit  --config configs/default.yaml
 - **传统指标**：拉普拉斯方差、填充率、最大连通域占比、碎连通域数、笔画宽度、墨迹占比。
 - **真值对照**：示例库 18 张（含 2 张已签发）。默认开启防伪码校验后，未签发样本的
   真值按当前策略显示为「·无防伪码（应拒）」，界面直接显示「真值 vs 预测」是否一致。
-- **批量审核**：多选或拖入多张 → 顺序推理，左侧队列带结论徽标，顶部有结论分布条。
+- **批量审核**：多选或拖入多张图片/多页 PDF → 后台异步任务队列逐页推理，左侧队列带结论徽标、
+  进度和结论分布条；断网时进入 IndexedDB 离线队列。
 - **放大 / 下载标注图**：标注图由后端 `annotate()` 生成，含中文结论条。
 - **深链**：`/?sample=syn_00895.jpg` 打开即审核；`?still=1` 关闭动效（截图/录屏用）。
-- **实时摄像头**：`/camera`（首页右上角「实时摄像头」入口），浏览器摄像头连续审核，
-  实时叠加签名框、签名栏与防伪码框；详见第 10 节。
+- **实时摄像头**：顶栏「实时摄像头」在同一个单页内切换到摄像头视图（`/camera` 直达也可），
+  低分辨率预检、最新 3 帧滚动采样、多帧综合审核、在线/离线队列与上传审核共用同一前端和接口；
+  详见第 10 节。
 
 **接口**
 
@@ -281,9 +302,14 @@ python tools/evaluate.py audit  --config configs/default.yaml
 | GET | `/api/health` | 模型与流水线状态 |
 | GET | `/api/samples` | 示例回单（测试集，带真值） |
 | GET | `/sample/<name>` | 示例图片 |
-| GET | `/camera` | 浏览器实时摄像头页面 |
+| GET | `/camera` | 统一前端的实时摄像头视图（与 `/` 同一份页面） |
 | GET | `/api/templates` | 模板列表（前端下拉用） |
-| POST | `/api/audit` | 审核：multipart `file=` 或 JSON `{"sample": "..."}`；`annotated=0` 跳过标注图，`position=layout` 切换签名栏特写位置校验 |
+| POST | `/api/precheck` | 实时签名栏特写预检：反光/阴影/空白、二维码、签名与是否可开始滚动采样 |
+| POST | `/api/camera/frame` | 摄像头滚动窗口：每次上传 1 帧；服务端缓存逐帧结果、窗口始终滑动到最近连续 3 帧，返回综合结论（不足 3 帧返回 `sampling`）；实时窗口固定签名栏特写 |
+| POST | `/api/audit` | 审核：multipart `file=` 或 JSON `{"sample": "..."}`；`annotated=0` 跳过标注图；`position=template/layout/none`；`closeup=1` 启用签名栏特写策略（跳过位置校验并用多裁切质量 TTA）；`rectify=1` 自动裁边校正 |
+| POST | `/api/audit_consensus` | 一次性上传 2~4 帧做多帧综合（离线队列/批处理/调试；摄像头在线实时模式走 `/api/camera/frame`） |
+| POST | `/api/jobs` | 提交图片/多页 PDF 异步批处理任务 |
+| GET | `/api/jobs/<id>` | 查询批处理进度与结果 |
 
 返回同时包含扁平字段（兼容）与分层结构：`detections` / `slot` / `quality` / `timings` / `gt`。
 
@@ -298,8 +324,8 @@ node tools/camera_smoke_test.js http://127.0.0.1:7860
 覆盖：示例渲染、点击审核、叠加层开关、放大弹层、主题切换（按钮 + 快捷键 T）、
 单张上传、批量队列、`?sample=` 深链、控制台无报错；摄像头测试用一张已签发回单替换
 `getUserMedia` 流，验证打开 → 实时审核 → 三类叠加框 → 防伪状态 → 停止清屏。
-本机实测主界面 21 项、摄像头 11 项断言全部通过（`docs/ui-batch.png` 是批量截图，
-`docs/ui-camera.png` 是实时摄像头截图）。
+本机实测主界面、摄像头、PDF/离线队列、摄像头离线抓拍四组冒烟测试全部通过
+（`docs/ui-batch.png` 是批量截图，`docs/ui-camera.png` 是统一前端的实时摄像头视图截图）。
 
 ---
 
@@ -580,12 +606,32 @@ python scripts/run_audit.py --input 照片.jpg --registry outputs/print/ledger.j
 
 ### 10.1 浏览器摄像头（推荐，零安装）
 
-1. 启动 `python app/webapp.py --port 7860`；
-2. 打开 `http://127.0.0.1:7860/camera`（也可从首页右上角「实时摄像头」进入）；
-3. 点击「开启摄像头」并允许权限。页面会连续抓帧审核，实时叠加签名框、签名栏、防伪码框，
-   右侧显示结论/类别/原因/防伪状态；支持「停止」「单帧审核」「自动实时」、切换摄像头和模板。
-   页面会尽量按 3840×2160 采集，工具栏可选「整张回单 / 签名栏特写」，部分手机/摄像头还会出现
-   变焦滑块。分辨率不足、防伪码未识别、签名模糊时，页面会直接给出提示。
+1. 执行 `./start.sh`（或 `python app/webapp.py --port 7860`）；
+2. 打开 `http://127.0.0.1:7860`，点顶栏「实时摄像头」；也可直接打开 `http://127.0.0.1:7860/camera`
+   （同一份前端，默认切到摄像头视图）；
+3. 点击「开启摄像头」并允许权限。实时检测**固定为签名栏特写**（不提供整张回单取景，
+   也不提供模板下拉）；请让签名栏和防伪码同时清晰入镜。实时模式采用**低分辨率预检 + 高清
+   滚动窗口**两段式：预检检查反光/阴影/空白、二维码和签名，并按特写提示调整；预检就绪后，
+   浏览器持续采集高清帧、每帧提交一次 `/api/camera/frame`，服务端把窗口滑动到**最近连续
+   3 帧**后逐帧审核、取判定最佳的一帧出结论，不做置信度/质量平均。每来一帧窗口就滑一帧，而不是抓 3 帧后停一段时间
+   再抓下一批；不足 3 帧时页面显示「采样中 n/3」。页面实时叠加签名框和防伪码框，右侧显示
+   结论/类别/原因/防伪状态；支持「停止」「自动实时」「自动采样」、切换摄像头。
+   特写模式不要求整页版面：**位置校验跳过**，避免局部画面被误判为“签名不在签名栏”；质量
+   分级采用多裁切 ROI TTA（默认裁切已明确通过时提前跳过，减少耗时的三倍质量推理）；检测低置信
+   时追加增强视图，低光下用 gamma/自动对比度多视图一致复核；滚动帧若偶发漏检，用预检刚给出的
+   签名框对当前高清帧做局部 ROI 复核（旧框不会直接充当当前结果，擦除签名也不会被误补）。
+   页面按 1920×1080 采集，持续尝试连续自动对焦/曝光控制，滚动帧约每 0.5 秒提交一次（视服务端
+   推理速度而定），预检约每 0.45 秒一次；预检与滚动帧串行提交，避免并发导致旧预检覆盖新结论。
+   这些调整用于降低近距离特写时的帧间漏检和界面卡顿。
+   特写画面只需让签名栏与防伪码清晰占据画面；**不要贴得过近**，两项都要完整入镜并留一点边距，
+   否则近距离失焦或裁切会造成逐帧漏检。
+   断网时预检循环会把每约 8 秒的一组高清帧保存到 IndexedDB 离线队列，联网后自动补传
+   （页面右上角有队列计数）。
+   实时结论随滚动窗口持续刷新：回单移走、空白或二维码/签名不再就绪时，旧“合格”结论会先
+   失效为「未就绪」；画面恢复后丢弃旧窗口，从新的连续 3 帧重新采样。
+   特写精度回归：12 张“签名+防伪码”特写帧（含中文/英文手写签名）检测 12/12、二维码有效
+   12/12、预检就绪 12/12、合格 12/12；同样 12 张走旧整页位置校验只有 8/12 合格（见
+   `tools/closeup_test.py`）。
 
 浏览器摄像头要求**安全上下文**：`http://127.0.0.1` / `localhost` 或 HTTPS。手机用局域网 IP
 访问 `http://192.168.x.x:7860` 时浏览器会禁用摄像头，这时请用 10.2 的手机 IP 摄像头方案。
@@ -602,8 +648,8 @@ python scripts/camera_audit.py --source http://192.168.1.23:8080/video
 # 网络摄像头 RTSP
 python scripts/camera_audit.py --source "rtsp://user:pass@192.168.1.64:554/Streaming/Channels/101"
 
-# 1080p 摄像头整张拍时防伪码太小：靠近拍签名栏+防伪码，位置改用版面分析
-python scripts/camera_audit.py --source 0 --closeup
+# 实时摄像头固定签名栏特写：把签名栏和防伪码同时贴近镜头
+python scripts/camera_audit.py --source 0
 
 # 服务器/录制：不弹窗，逐帧写 JSONL，每 30 个结果存一张标注截图
 python scripts/camera_audit.py --source 0 --no-display --jsonl outputs/camera.jsonl --snapshot-every 30
@@ -613,15 +659,17 @@ python scripts/camera_audit.py --source 0 --no-provenance
 ```
 
 - 实时窗口：按 `q` / `ESC` 退出，按 `s` 保存当前帧（标注 jpg + 结果 json）；
-  `--template print_a4` 等参数与 `run_audit.py` 一致；检测权重同样可换 ONNX。
-- 实时性能：视画面分辨率与内容约 2~5 帧/秒；1080p 特写模式通常更快。默认会请求高分辨率
-  （`--width 3840 --height 2160`，摄像头不支持则自动取最接近的）；脚本会打印实际采集尺寸。
+  检测权重同样可换 ONNX。实时模式固定为签名栏特写，位置校验跳过；`--closeup` 仅为兼容旧命令保留。
+- 实时性能：视画面分辨率与内容约 2~5 帧/秒。默认会请求高分辨率
+  （`--width 1920 --height 1080`，摄像头不支持则自动取最接近的；需要更高分辨率可手动加大）；
+  脚本会打印实际采集尺寸。
+  脚本仍然是逐帧完整审核路径；低分辨率预检、最新 3 帧滚动窗口、特写质量 TTA 和离线队列在
+  浏览器摄像头页中实现。
 - 手机方案：把 `IP Webcam` 的 HTTP(MJPEG) 地址填到 `--source`；RTSP 摄像头直接填 URL。
   脚本通过 OpenCV 直接取流，不需要浏览器摄像头权限。
-- **1080p 横屏整张 A4 的物理限制**：回单填满画面高度时二维码只有约 2 像素/模块，
-  任何解码器都无法稳定识别。浏览器/脚本会提示；解决办法是提高摄像头分辨率（≥2560×1440
-  或 4K）、使用摄像头/手机的原生变焦，或改用「签名栏特写」让签名和防伪码贴近镜头。
-  特写模式的位置校验改用版面分析（不像整单模板那样区分具体签收栏），属于速度与识别率的折中。
+- **实时特写 vs 整页上传**：实时摄像头/脚本固定拍签名栏特写，不再要求整张回单；批量上传和
+  `/api/audit` 仍可处理整页图。若整页图片在 1080p 下防伪码只有约 2 像素/模块，需要更高分辨率
+  （≥2560×1440 或 4K）、原生变焦，或使用实时特写让签名和防伪码贴近镜头。
 
 ---
 
@@ -652,8 +700,46 @@ python scripts/camera_audit.py --source 0 --no-provenance
 - 位置模块的模板坐标需要针对实际回单版式重新标注（`templates.yaml` 当前含合成版式、
   新版 A4 打印单模板 `print_a4` 与一个通用默认模板）。
 - 摄像头实时模式受 CPU 推理速度和采集分辨率限制；浏览器摄像头仅在 localhost/HTTPS 下可用，
-  局域网手机摄像头请用 `camera_audit.py` 或配置 HTTPS。1080p 横屏摄像头整张拍 A4 时，
-  防伪码物理像素不足，需要更高的摄像头分辨率、原生变焦，或使用 `--closeup` /「签名栏特写」。
+  局域网手机摄像头请用 `camera_audit.py` 或配置 HTTPS。实时摄像头固定签名栏特写；整页图
+  防伪码物理像素不足时，需要更高的摄像头分辨率或原生变焦。
 - 手写检测的**原始 YOLO 分数**仍低于合成字（中文约 0.82、公开真实手写约 0.60~0.84）；
   当前界面显示的是校准后的概率。若要让原始模型分数本身更高，需要用真实手写签收单
   微调检测器（现有 800 张渲染手写数据只能覆盖到一定程度）。
+
+
+---
+
+## 13. 采集端、批处理与离线队列优化
+
+- **统一前端/启动**：上传审核、摄像头预检/抓拍、离线队列和批量队列都在 `index.html` 一个前端内，
+  顶栏切换；根目录 `./start.sh` 一条命令激活环境并启动服务。
+- **拍照端预处理**：`capture.py` 自动定位有明显背景的纸张四边并做透视校正；对整页扫描件
+  不误裁边。校正后的框、签名栏、二维码框通过逆单应矩阵映射回原图，叠加层坐标不变。
+- **现场质量提示**：空白、反光/高光、阴影/光照不均、对焦/清晰度；拍照直接给“靠近、避开反光、
+  调整光线”的提示，不替代最终阶段3质量分级。
+- **二维码优先与自动放大**：预检先快速查二维码；低分辨率解不出时裁剪二维码区域放大重试；
+  仍失败提示靠近/特写。空白帧和无码帧直接跳过重型签名检测，不反复跑完整流水线。
+- **仅签名栏特写 + 最新 3 帧滚动窗口**：浏览器摄像头固定签名栏特写（无整页/模板模式），
+  预检就绪后持续提交高清帧；服务端窗口始终只保留最近连续 3 帧，逐帧完整审核后**取最佳帧**
+  出结论（防伪码有效 > 有签名 > 合格 > 质量 > 置信度），不做三帧平均；保留签名多数保护
+  （少数帧有签名时合格降为待人工，但不会清空签名框）；不足 3 帧返回 `sampling`。特写跳过
+  位置校验和整页透视校正；质量分级使用多裁切 ROI TTA，检测低置信时追加增强视图，滚动帧
+  漏检时用预检签名框做当前帧 ROI 复核。实时采集 1080p、连续自动对焦，滚动帧约 0.5 秒一帧。
+- **批处理入口**：CLI `run_audit.py` 支持图片/目录/**多页 PDF**，`--workers` 多进程、`--rectify`
+  透视校正；Web 首页支持多张图片/PDF、来源选择（手机/扫描仪/高拍仪/PDF）、自动裁边。
+- **异步任务队列**：Web `/api/jobs` 在后台上传、逐页审核、轮询进度；不阻塞 HTTP 请求；
+  首页批量队列显示实时进度。
+- **离线队列**：IndexedDB 保存待审核文件/高清帧；任务保存 `job_id`，断网后继续轮询、
+  页面刷新后恢复，联网自动补传（`queue.js`）。摄像头在线时走逐帧滚动窗口；断网时退化为
+  约每 8 秒抓拍 3 帧并加入离线队列；恢复网络自动补传。
+- **验收指标**：`benchmark.py` 与 `acceptance_report.py` 现在同时输出 **P95 延迟、吞吐量、
+  单票成本**（CPU 成本可配）；P95 目标 ≤1000ms。当前回归基线要求业务指标不下降。
+- **模型更新回归**：换权重后执行 `python tools/regression_check.py --refit --with-detection`
+  （或 `--quick` 复用现有结果），会重新拟合 Platt 校准并核对审核、手写、性能与 Brier 指标。
+- **测试**：`tools/input_offline_test.js` 覆盖多页 PDF 与离线队列补传；
+  `tools/camera_offline_test.js` 覆盖摄像头断网抓拍/补传；`tools/camera_smoke_test.js`
+  覆盖摄像头实时滚动窗口/旧结论失效/仅特写界面；`tools/consensus_test.py` 覆盖多帧最佳帧与
+  签名多数保护；`tools/rolling_window_test.py` 直接验证窗口在
+  `[好,好,好] → [好,好,空] → [好,空,空] → …` 的每次滑动后都只保留最近连续 3 帧；
+  `tools/closeup_test.py` 验证 12 张特写帧在特写模式下
+  全部通过，并对照旧整页位置校验的误拒数；同时检查低光漏检救援与“擦除签名+旧框提示”不误检。

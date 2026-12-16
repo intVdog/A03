@@ -39,6 +39,7 @@ quality:
   checkpoint: weights/quality_mobilenetv3s.pt
   device: cpu
   pad_ratio: 0.10           # ROI 按检测框外扩
+  closeup_pad_ratios: [0.05, 0.10, 0.20]  # 签名栏特写质量 TTA：多 ROI 裁切比例融合，降低单次边界波动导致的误转人工
   rule:                     # 规则评分器的阈值（由 calibrate_thresholds 标定）
     lap_var: 317.8610
     fill_ratio: 0.0972

@@ -16,18 +16,43 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Sequence
 
+import cv2
 import numpy as np
 
 from .calibration import calibrate_score, load_calibrator
+from .capture import (find_document_quad, image_checks,
+                      map_result_to_source, warp_document)
 from .classifier import QualityGrader
 from .config import PipelineConfig
 from .decision import DecisionMaker, derive_category
 from .detector import SignatureDetector, _load_image
 from .position import PositionValidator
 from .llm import LLMReviewer
-from .provenance import ProvenanceChecker
-from .schema import AuditResult
+from .provenance import ProvenanceChecker, probe_qr
+from .schema import AuditResult, ProvenanceResult
 from .utils import annotate, imread_unicode, imwrite_unicode, summarize, write_csv
+
+
+def _filter_qr_detections(stage1, bbox) -> None:
+    """命中防伪码时过滤掉二维码纹理误检（保持 Stage1Result 的 best/detections 一致）。"""
+    if not bbox or not stage1.detections:
+        return
+    qx1, qy1, qx2, qy2 = bbox
+    kept = []
+    for det in stage1.detections:
+        cx, cy = det.center
+        inside_center = qx1 <= cx <= qx2 and qy1 <= cy <= qy2
+        ix1, iy1 = max(det.box[0], qx1), max(det.box[1], qy1)
+        ix2, iy2 = min(det.box[2], qx2), min(det.box[3], qy2)
+        inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+        det_area = max(1e-6, (det.box[2] - det.box[0]) * (det.box[3] - det.box[1]))
+        if inside_center or inter / det_area > 0.5:
+            continue
+        kept.append(det)
+    if len(kept) != len(stage1.detections):
+        stage1.detections = kept
+        stage1.best = max(kept, key=lambda d: d.score) if kept else None
+        stage1.has_signature = bool(kept)
 
 
 class SignatureAuditPipeline:
@@ -170,8 +195,13 @@ class SignatureAuditPipeline:
         template: str | None = None,
         image_name: str | None = None,
         position_method: str | None = None,
+        rectify: bool = False,
+        closeup: bool = False,
+        hint_box: tuple[float, float, float, float] | None = None,
     ) -> AuditResult:
         t0 = time.perf_counter()
+        if closeup:
+            position_method = "none"  # 签名栏特写没有整页版面，不做整页位置校验
         result = AuditResult(image=image_name or (str(image) if not isinstance(image, np.ndarray) else "<ndarray>"))
 
         try:
@@ -184,32 +214,46 @@ class SignatureAuditPipeline:
             return result
 
         h, w = img.shape[:2]
+        work = img
+        inv_h = None
+        preprocess = {"rectified": False}
+        if rectify and not closeup:
+            doc = find_document_quad(img)
+            if doc is not None:
+                work, _h, winfo = warp_document(img, doc.quad)
+                inv_h = winfo.get("_inv")
+                preprocess = {
+                    "rectified": True,
+                    "document": {
+                        "quad": winfo.get("quad"),
+                        "area_ratio": round(float(doc.area_ratio), 4),
+                        "background_contrast": round(float(doc.background_contrast), 2),
+                    },
+                    "source": {"width": h, "height": w},
+                    "warped": {"width": winfo.get("width"), "height": winfo.get("height")},
+                }
+            else:
+                preprocess = {"rectified": False,
+                              "reason": "未找到有明显背景的纸张边缘，保持原图"}
+        result.preprocess = preprocess
 
         # ---- 阶段0：防伪来源校验（可选）----
         if self.cfg.provenance.enabled:
-            result.provenance = self.provenance.check(img)
+            result.provenance = self.provenance.check(work)
 
         # ---- 阶段1：签名检测 ----
-        result.stage1 = self.detector.detect(img)
+        result.stage1 = self.detector.detect(work, closeup=closeup)
+        # 特写滚动帧若偶发漏检，用预检刚给出的签名位置做一次局部 ROI 复核；
+        # 只在全图完全没有候选时触发，不会用旧框伪造当前帧结果。
+        if closeup and result.stage1.best is None and hint_box is not None:
+            recovered = self._recover_with_hint(work, hint_box)
+            if recovered is not None:
+                recovered.elapsed_ms += result.stage1.elapsed_ms
+                result.stage1 = recovered
+                result.preprocess["hint_recovery"] = True
 
         # 防伪二维码区域内的检出多为"二维码纹理"误检：命中防伪码时过滤掉。
-        if result.provenance.bbox and result.stage1.detections:
-            qx1, qy1, qx2, qy2 = result.provenance.bbox
-            kept = []
-            for det in result.stage1.detections:
-                cx, cy = det.center
-                inside_center = qx1 <= cx <= qx2 and qy1 <= cy <= qy2
-                ix1, iy1 = max(det.box[0], qx1), max(det.box[1], qy1)
-                ix2, iy2 = min(det.box[2], qx2), min(det.box[3], qy2)
-                inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
-                det_area = max(1e-6, (det.box[2] - det.box[0]) * (det.box[3] - det.box[1]))
-                if inside_center or inter / det_area > 0.5:
-                    continue
-                kept.append(det)
-            if len(kept) != len(result.stage1.detections):
-                result.stage1.detections = kept
-                result.stage1.best = max(kept, key=lambda d: d.score) if kept else None
-                result.stage1.has_signature = bool(kept)
+        _filter_qr_detections(result.stage1, result.provenance.bbox)
 
         # ---- 阶段2：位置校验 ----
         position = self._position_for(position_method)
@@ -221,8 +265,8 @@ class SignatureAuditPipeline:
             result.stage2 = position.check(
                 result.stage1.best,
                 template=template or self.cfg.position.template,
-                shape=(h, w),
-                img=img,
+                shape=(work.shape[0], work.shape[1]),
+                img=work,
             )
 
         # ---- 阶段3：质量分级 ----
@@ -231,7 +275,9 @@ class SignatureAuditPipeline:
             result.stage3.completeness = "skipped"
             result.stage3.grader = self.grader.backend
         else:
-            result.stage3 = self.grader.grade_box(img, result.stage1.best.box)
+            result.stage3 = self.grader.grade_box(
+                work, result.stage1.best.box,
+                pad_ratios=self.cfg.quality.closeup_pad_ratios if closeup else None)
 
         # ---- 决策层 ----
         result.decision = self._decision.decide(result.stage1, result.stage2, result.stage3,
@@ -241,6 +287,10 @@ class SignatureAuditPipeline:
         result.category, result.category_detail = derive_category(
             result.stage1.has_signature, result.verdict, result.reasons)
 
+        # 校正图坐标映射回原图，供页面叠加/标注和审计追溯
+        if inv_h is not None:
+            map_result_to_source(result, inv_h, (h, w))
+
         # ---- 可选：大模型复核（默认关闭，只在转人工/按配置时调用）----
         llm_cfg = self.cfg.llm
         if llm_cfg.enabled and self.llm.ready:
@@ -249,6 +299,136 @@ class SignatureAuditPipeline:
 
         result.total_ms = (time.perf_counter() - t0) * 1000.0
         return result
+
+    def _recover_with_hint(self, work: np.ndarray,
+                           hint_box: tuple[float, float, float, float]):
+        """用归一化提示框裁出局部区域再检测一次，坐标全部映射回原图。"""
+        x1n, y1n, x2n, y2n = [float(v) for v in hint_box]
+        h, w = work.shape[:2]
+        bw, bh = (x2n - x1n), (y2n - y1n)
+        ex = max(0.08, bw * 0.65)   # 签名可能轻微移动/手抖，给足上下文
+        ey = max(0.08, bh * 0.65)
+        gx1 = int(max(0.0, (x1n - ex)) * w)
+        gy1 = int(max(0.0, (y1n - ey)) * h)
+        gx2 = int(min(1.0, (x2n + ex)) * w)
+        gy2 = int(min(1.0, (y2n + ey)) * h)
+        if gx2 - gx1 < 32 or gy2 - gy1 < 32:
+            return None
+        crop = work[gy1:gy2, gx1:gx2]
+        s1 = self.detector.detect(crop, closeup=True)
+        if s1.best is None:
+            return None
+        for det in s1.detections:
+            bx1, by1, bx2, by2 = det.box
+            det.box = (bx1 + gx1, by1 + gy1, bx2 + gx1, by2 + gy1)
+        return s1
+
+    # -------------------------------------------------------------- 拍照预检
+    def precheck(self, image: str | Path | np.ndarray) -> dict:
+        """签名栏特写的低分辨率快速预检。
+
+        只做实时特写需要的事：取景质量检查、二维码/签名是否存在、是否可开始采样。
+        位置校验和整页透视校正与特写无关，不在这里执行。
+        """
+        try:
+            src = _load_image(image)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc), "ready": False,
+                    "recommendations": [{"code": "read_error", "text": "无法读取画面"}]}
+        h, w = src.shape[:2]
+        scale = min(1.0, 1600.0 / float(max(h, w)))
+        work = src if scale >= 1.0 else cv2.resize(
+            src, (max(1, int(w * scale)), max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
+        sw, sh = work.shape[1], work.shape[0]
+        checks = image_checks(work)
+        qr_required = bool(self.cfg.decision.require_provenance)
+        prov = ProvenanceResult(status="skipped")
+        qinfo: dict = {"present": False, "decoded": False, "regions": [], "bbox": None}
+        if self.cfg.provenance.enabled and not checks.get("blank"):
+            prov, qinfo = probe_qr(work, self.provenance, try_regions=True, fast=False)
+
+        skip_reason = ""
+        if checks.get("blank"):
+            skip_reason = "blank"
+        elif qr_required and (not self.cfg.provenance.enabled or prov.status != "valid"):
+            skip_reason = "provenance"
+
+        s1 = None
+        s3 = None
+        if not skip_reason:
+            s1 = self.detector.detect(work, closeup=True)
+            _filter_qr_detections(s1, prov.bbox)
+            if s1.best is not None:
+                s3 = self.grader.grade_box(
+                    work, s1.best.box, pad_ratios=self.cfg.quality.closeup_pad_ratios)
+
+        dets = []
+        best_box = None
+        if s1 is not None:
+            for d in s1.detections:
+                item = {"box": [round(float(v), 1) for v in d.box],
+                        "score": round(float(d.score), 4)}
+                dets.append(item)
+                if d is s1.best:
+                    best_box = item["box"]
+
+        recs: list[dict] = []
+
+        def rec(code: str, text: str) -> None:
+            if not any(r["code"] == code for r in recs):
+                recs.append({"code": code, "text": text})
+
+        if skip_reason == "blank":
+            rec("blank", "画面几乎空白：请把签名栏和防伪码放入取景框。")
+        elif skip_reason == "provenance":
+            if not self.cfg.provenance.enabled:
+                rec("provenance", "策略要求防伪校验但当前已关闭，请启用 provenance 后再拍照。")
+            elif prov.status == "invalid":
+                rec("qr_invalid", "防伪码校验失败：请确认回单来源，或对准二维码重新拍摄。")
+            elif qinfo.get("present"):
+                rec("qr_unreadable", "二维码区域不够清晰：请靠近、对焦并避开反光。")
+            else:
+                rec("qr_missing", "未识别到防伪码：请让签名栏和防伪码同时清晰完整入镜。")
+        else:
+            if "glare" in checks.get("warnings", []):
+                rec("glare", "检测到反光/高光：请调整拍摄角度或避开灯光直射。")
+            if "shadow" in checks.get("warnings", []):
+                rec("shadow", "画面光照不均或阴影较重：建议补光或移动到均匀光源处。")
+            if s1 is None or s1.best is None:
+                rec("no_signature", "未检测到签名：请让签名栏完整、清晰入镜，避免裁切。")
+            elif s3 is not None:
+                if s3.clarity == "fail":
+                    rec("blur", "签名区域模糊：请对焦、保持稳定后再拍。")
+                elif s3.clarity == "uncertain":
+                    rec("clarity_uncertain", "签名清晰度处于边界：建议再靠近一点并保持稳定。")
+                if s3.completeness == "fail":
+                    rec("broken", "签名可能不完整：请让签名的笔画全部入镜，避免裁切。")
+            if prov.status == "missing" and not qr_required:
+                rec("qr_missing", "画面中未识别到防伪码；如该回单应有防伪码，请靠近二维码重新拍摄。")
+
+        quality_ok = s3 is None or (s3.clarity != "fail" and s3.completeness != "fail")
+        ready = bool(
+            not skip_reason and s1 is not None and s1.best is not None
+            and quality_ok
+            and (prov.status == "valid" if qr_required else True)
+        )
+        if ready:
+            rec("ready", "画面就绪，开始自动滚动采样。")
+
+        qr_bbox = prov.bbox or qinfo.get("bbox")
+        return {
+            "ok": True,
+            "ready": ready,
+            "image": {"width": sw, "height": sh},
+            "qr": {
+                "decoded": bool(qinfo.get("decoded")),
+                "bbox": [round(float(v), 1) for v in qr_bbox] if qr_bbox else None,
+                "regions": [[round(float(v), 1) for v in b] for b in (qinfo.get("regions") or [])],
+            },
+            "signature": {"box": best_box},
+            "detections": dets,
+            "recommendations": recs,
+        }
 
     # -------------------------------------------------------------- 批量审核
     def run_batch(
