@@ -49,7 +49,7 @@ class Stage1Result:
     model: str = ""
     sliced: bool = False
     fallback: bool = False  # 是否触发"低置信度二次切片"兜底
-    enhanced: bool = False  # 是否走了灰度/最大通道增强兜底
+    enhanced: bool = False  # 是否做了低光增强（或灰度/最大通道兜底）
 
     @property
     def top_score(self) -> float:
@@ -189,6 +189,7 @@ class AuditResult:
             "category_detail": self.category_detail,
             "reasons": ";".join(self.reasons),
             "has_signature": self.stage1.has_signature,
+            "enhanced": self.stage1.enhanced,
             "det_score": round(self.stage1.top_score, 4),
             "det_score_raw": round(self.stage1.raw_top_score, 4),
             "n_boxes": len(self.stage1.detections),

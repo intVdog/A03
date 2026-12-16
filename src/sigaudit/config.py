@@ -8,6 +8,7 @@ from typing import Any
 import yaml
 
 from .decision import DecisionPolicy
+from .enhance import EnhanceConfig
 from .llm import LLMConfig
 
 
@@ -68,6 +69,8 @@ class QualityConfig:
     checkpoint: str = "weights/quality_mobilenetv3s.pt"
     device: str = "cpu"
     pad_ratio: float = 0.10
+    # 增强图的清晰度阈值重标定（None = 沿用模型自带阈值）
+    enhanced_clarity_hi: float | None = 0.70
     rule: dict[str, Any] = field(
         default_factory=lambda: {
             "lap_var": 400.0,
@@ -103,6 +106,7 @@ class ProvenanceConfig:
 @dataclass
 class PipelineConfig:
     detector: DetectorConfig = field(default_factory=DetectorConfig)
+    enhance: EnhanceConfig = field(default_factory=EnhanceConfig)
     position: PositionConfig = field(default_factory=PositionConfig)
     quality: QualityConfig = field(default_factory=QualityConfig)
     provenance: ProvenanceConfig = field(default_factory=ProvenanceConfig)
@@ -124,6 +128,7 @@ class PipelineConfig:
 
         return cls(
             detector=pick(DetectorConfig, raw.get("detector")).resolved(),
+            enhance=pick(EnhanceConfig, raw.get("enhance")),
             position=pick(PositionConfig, raw.get("position")).resolved(),
             quality=pick(QualityConfig, raw.get("quality")).resolved(),
             provenance=pick(ProvenanceConfig, raw.get("provenance")).resolved(),

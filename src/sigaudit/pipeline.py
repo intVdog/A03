@@ -23,6 +23,7 @@ from .classifier import QualityGrader
 from .config import PipelineConfig
 from .decision import DecisionMaker, derive_category
 from .detector import SignatureDetector, _load_image
+from .enhance import LowLightEnhancer
 from .position import PositionValidator
 from .llm import LLMReviewer
 from .provenance import ProvenanceChecker
@@ -42,6 +43,8 @@ class SignatureAuditPipeline:
         decision: DecisionMaker | None = None,
     ) -> None:
         self.cfg = cfg or PipelineConfig()
+        # 低光增强只在这里做一次，检测/防伪/位置/质量共用同一视角，避免重复处理
+        self._enhancer = LowLightEnhancer(self.cfg.enhance)
         self._detector = detector
         self._position = position
         self._position_layout = None
@@ -85,6 +88,7 @@ class SignatureAuditPipeline:
                 max_det=d.max_det,
                 min_area=d.min_area,
                 backend=d.backend,
+                enhance=self.cfg.enhance,
             )
         return self._detector
 
@@ -138,6 +142,7 @@ class SignatureAuditPipeline:
                 rule_thresholds=q.rule,
                 device=q.device,
                 pad_ratio=q.pad_ratio,
+                enhanced_clarity_hi=q.enhanced_clarity_hi,
             )
         return self._grader
 
@@ -183,6 +188,8 @@ class SignatureAuditPipeline:
             result.total_ms = (time.perf_counter() - t0) * 1000.0
             return result
 
+        img, enhance_info = self._enhancer(img)
+        pre_enhanced = bool(enhance_info.get("applied"))
         h, w = img.shape[:2]
 
         # ---- 阶段0：防伪来源校验（可选）----
@@ -190,7 +197,9 @@ class SignatureAuditPipeline:
             result.provenance = self.provenance.check(img)
 
         # ---- 阶段1：签名检测 ----
-        result.stage1 = self.detector.detect(img)
+        result.stage1 = self.detector.detect(img, pre_enhanced=pre_enhanced)
+        if pre_enhanced:
+            result.stage1.enhanced = True
 
         # 防伪二维码区域内的检出多为"二维码纹理"误检：命中防伪码时过滤掉。
         if result.provenance.bbox and result.stage1.detections:
@@ -231,7 +240,8 @@ class SignatureAuditPipeline:
             result.stage3.completeness = "skipped"
             result.stage3.grader = self.grader.backend
         else:
-            result.stage3 = self.grader.grade_box(img, result.stage1.best.box)
+            result.stage3 = self.grader.grade_box(
+                img, result.stage1.best.box, enhanced=result.stage1.enhanced)
 
         # ---- 决策层 ----
         result.decision = self._decision.decide(result.stage1, result.stage2, result.stage3,

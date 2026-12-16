@@ -189,13 +189,15 @@ class MobileNetGrader:
             return "fail", 1.0 - prob
         return "uncertain", max(prob, 1.0 - prob) * 0.5 + 0.25
 
-    def grade(self, roi_bgr: np.ndarray, metrics: QualityMetrics | None = None) -> Stage3Result:
+    def grade(self, roi_bgr: np.ndarray, metrics: QualityMetrics | None = None,
+              thresholds: dict[str, float] | None = None) -> Stage3Result:
         t0 = time.perf_counter()
         m = metrics or compute_metrics(roi_bgr)
         p_clear, p_complete = self._probs(roi_bgr, m)
-        clarity, c_conf = self._map(p_clear, self.thresholds["clarity_hi"], self.thresholds["clarity_lo"])
+        thr = thresholds or self.thresholds
+        clarity, c_conf = self._map(p_clear, thr["clarity_hi"], thr["clarity_lo"])
         completeness, k_conf = self._map(
-            p_complete, self.thresholds["completeness_hi"], self.thresholds["completeness_lo"]
+            p_complete, thr["completeness_hi"], thr["completeness_lo"]
         )
         return Stage3Result(
             clarity=clarity,
@@ -259,9 +261,13 @@ class QualityGrader:
         rule_thresholds: dict[str, Any] | None = None,
         device: str = "cpu",
         pad_ratio: float = 0.10,
+        enhanced_clarity_hi: float | None = None,
     ) -> None:
         self.mode = mode
         self.pad_ratio = pad_ratio
+        # 增强图的清晰度概率整体下移（质量模型没见过增强域），
+        # 用低光标定的 pass 阈值覆盖默认值；None = 不改。
+        self.enhanced_clarity_hi = enhanced_clarity_hi
         self.rule = RuleGrader(rule_thresholds or {})
         self.model: MobileNetGrader | None = None
         self.loaded_from = ""
@@ -282,10 +288,14 @@ class QualityGrader:
     def backend(self) -> str:
         return self.model.name if self.model else self.rule.name
 
-    def grade_box(self, img: np.ndarray, box) -> Stage3Result:
+    def grade_box(self, img: np.ndarray, box, enhanced: bool = False) -> Stage3Result:
         roi = crop_roi(img, box, self.pad_ratio)
         if roi.size == 0:
             return Stage3Result(clarity="skipped", completeness="skipped", grader=self.backend)
         metrics = compute_metrics(roi)
         grader = self.model if (self.model and self.mode in ("auto", "mobilenet")) else self.rule
+        if enhanced and self.enhanced_clarity_hi is not None and grader is self.model:
+            thresholds = dict(self.model.thresholds)
+            thresholds["clarity_hi"] = float(self.enhanced_clarity_hi)
+            return grader.grade(roi, metrics, thresholds=thresholds)
         return grader.grade(roi, metrics)

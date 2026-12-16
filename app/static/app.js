@@ -309,7 +309,7 @@
     const detStatus = dets.length ? 'pass' : 'fail';
     list.appendChild(flowItem(next(), '签名检测', detStatus,
       dets.length
-        ? `${dets.length} 个框 · 最高（校准） ${Number(p.best_score || 0).toFixed(2)} · ${p.model && p.model.sliced ? 'SAHI 切片' : '整图推理'}`
+        ? `${dets.length} 个框 · 最高（校准） ${Number(p.best_score || 0).toFixed(2)} · ${p.model && p.model.sliced ? 'SAHI 切片' : '整图推理'}${p.model && p.model.enhanced ? ' · 低光增强' : ''}`
         : '未检测到签名',
       t.detect));
 
@@ -341,7 +341,7 @@
     }
   }
 
-  function qualityItem(name, status, conf, hint) {
+  function qualityItem(name, status, conf, hint, prob) {
     const wrap = document.createElement('div');
     wrap.className = 'q-item';
     const head = document.createElement('div');
@@ -351,7 +351,8 @@
     n.textContent = name;
     const v = document.createElement('span');
     v.className = 'q-val';
-    v.textContent = `${STATUS_TEXT[status] || status} · 置信度 ${pct(conf)}%`;
+    v.textContent = `${STATUS_TEXT[status] || status} · 置信度 ${pct(conf)}%` +
+      (prob != null ? ` · P=${pct(prob)}%` : '');
     v.title = hint || '';
     head.append(n, v);
     const bar = document.createElement('div');
@@ -371,9 +372,9 @@
     const pc = q.probs && q.probs.clear != null ? q.probs.clear : null;
     const pk = q.probs && q.probs.complete != null ? q.probs.complete : null;
     box.appendChild(qualityItem('清晰度', q.clarity || 'skipped', q.clarity_conf,
-      pc != null ? `P(清晰) = ${pct(pc)}%` : ''));
+      pc != null ? `P(清晰) = ${pct(pc)}%` : '', pc));
     box.appendChild(qualityItem('完整性', q.completeness || 'skipped', q.completeness_conf,
-      pk != null ? `P(完整) = ${pct(pk)}%` : ''));
+      pk != null ? `P(完整) = ${pct(pk)}%` : '', pk));
   }
 
   function renderMetrics(p) {

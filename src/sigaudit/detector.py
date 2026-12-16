@@ -19,6 +19,7 @@ import cv2
 import numpy as np
 
 from .calibration import calibrate_score, load_calibrator
+from .enhance import EnhanceConfig, LowLightEnhancer
 from .schema import Detection, Stage1Result
 
 
@@ -113,6 +114,7 @@ class SignatureDetector:
         max_det: int = 30,
         min_area: float = 0.0,
         backend: str = "native",
+        enhance: EnhanceConfig | None = None,
     ) -> None:
         from ultralytics import YOLO  # 延迟导入，便于无依赖时读文档
 
@@ -142,6 +144,8 @@ class SignatureDetector:
         self.max_det = max_det
         self.min_area = min_area
         self.backend = backend
+        # 检测前低光增强：auto 模式只在偏暗/低对比图像上生效，正常图直通
+        self.enhancer = LowLightEnhancer(enhance or EnhanceConfig())
 
         self.model = YOLO(self.weights)
         self.names = getattr(self.model, "names", {0: "signature"})
@@ -204,9 +208,18 @@ class SignatureDetector:
         return out
 
     # ------------------------------------------------------------ 推理入口
-    def detect(self, image: str | Path | np.ndarray) -> Stage1Result:
+    def detect(self, image: str | Path | np.ndarray, pre_enhanced: bool = False) -> Stage1Result:
+        """检测签名。
+
+        ``pre_enhanced=True`` 表示调用方已经做过低光增强（流水线统一入口），
+        这里不再重复处理，避免二次增强与额外耗时。
+        """
         t0 = time.perf_counter()
         img = _load_image(image)
+        enhanced = bool(pre_enhanced)
+        if not pre_enhanced:
+            img, einfo = self.enhancer(img)
+            enhanced = bool(einfo.get("applied"))
         h, w = img.shape[:2]
 
         use_sahi = self._sahi_active((h, w))
@@ -219,8 +232,7 @@ class SignatureDetector:
 
         # 低置信增强兜底：真实手写拍照时，灰度/最大通道往往比彩色图更稳。
         # 只替换"同一目标"的检测（高置信且与原框有重叠），避免换到背景上的错误目标。
-        enhanced = False
-        if (not use_sahi) and dets and self.enhance_below > 0:
+        if (not use_sahi) and dets and self.enhance_below > 0 and not enhanced:
             top0 = max(d.score for d in dets)
             if top0 < self.enhance_below:
                 base_best = max(dets, key=lambda d: d.score)
