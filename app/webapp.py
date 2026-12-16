@@ -254,6 +254,7 @@ def build_payload(res, img: np.ndarray, *, name: str, image_url: str | None = No
             "n_required": res.multisign.n_required,
             "n_signed_required": res.multisign.n_signed_required,
             "missing_roles": list(res.multisign.missing_roles),
+            "slot_mismatch_roles": list(res.multisign.slot_mismatch_roles),
             "quality_fail_roles": list(res.multisign.quality_fail_roles),
             "quality_uncertain_roles": list(res.multisign.quality_uncertain_roles),
             "slots": [
@@ -266,6 +267,8 @@ def build_payload(res, img: np.ndarray, *, name: str, image_url: str | None = No
                     "rect": [_r(v, 1) for v in s.rect] if s.rect else None,
                     "box": [_r(v, 1) for v in s.box] if s.box else None,
                     "det_score": _r(s.det_score),
+                    "position_ok": s.position_ok,
+                    "overlap": _r(s.overlap),
                     "clarity": s.quality.clarity,
                     "completeness": s.quality.completeness,
                     "clarity_conf": _r(s.quality.clarity_conf),

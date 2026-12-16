@@ -102,8 +102,11 @@ def main() -> int:
         print(f"类别: {res.category}" + (f"（{res.category_detail}）" if res.category_detail else ""))
         print(f"阶段1 检测: {len(res.stage1.detections)} 个框, 最高分 {res.stage1.top_score:.3f}, "
               f"{res.stage1.elapsed_ms:.0f}ms, 模型 {res.stage1.model}")
-        print(f"阶段2 位置: {res.stage2.status} (method={res.stage2.method}, "
-              f"overlap={res.stage2.overlap:.3f}) {res.stage2.reason}")
+        if res.multisign.enabled:
+            print("阶段2 位置: 双签模式已跳过（由多方会签按栏位匹配）")
+        else:
+            print(f"阶段2 位置: {res.stage2.status} (method={res.stage2.method}, "
+                  f"overlap={res.stage2.overlap:.3f}) {res.stage2.reason}")
         print(f"阶段3 质量: 清晰度={res.stage3.clarity}({res.stage3.clarity_conf:.3f}) "
               f"完整性={res.stage3.completeness}({res.stage3.completeness_conf:.3f}) "
               f"评分器={res.stage3.grader}")

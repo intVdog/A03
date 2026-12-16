@@ -6,9 +6,11 @@
   * 单签字模板不走本模块，保持原 pipeline 的行为。
 
 分配规则（一对一）：
-  1. 检测框中心落入扩展后的栏位，或与栏位交集足够大，才视为可分配；
-  2. 按匹配分数从高到低贪心分配，一个检测框只能占一个栏位；
-  3. 没分到栏位的检测框：落在已填栏位内 -> 重复签；否则 -> 栏外签名；
+  1. 先按"中心落入扩展栏位/重叠度高"严格分配；没分到的签名再按
+     到栏位边缘的距离补到最近的空栏（双签模式不做独立的位置阶段）；
+  2. 一个检测框只能占一个栏位，中心落在已填栏位内的多余框按重复签名处理；
+  3. 签名框与所属栏位的交集不足 50% -> slot_mismatch_roles（偏离超过 50%）；
+     没分到任何栏位的检测框 -> extra；
   4. required=true 的栏位没有检测框 -> missing_roles。
 
 后续若需要支持模板栏位重叠/复杂版式，可把这里的贪心替换为匈牙利算法，
@@ -20,6 +22,7 @@ import time
 from typing import Any, Sequence
 
 import numpy as np
+from math import hypot
 
 from .position import TemplateStore, _expand, box_overlap_ratio, point_in_box
 from .schema import (
@@ -40,11 +43,15 @@ class MultiSignValidator:
         margin: float = 0.02,
         min_overlap: float = 0.5,
         require_center: bool = True,
+        relaxed_position: bool = True,
     ) -> None:
         self.store = store
         self.margin = margin
         self.min_overlap = min_overlap
         self.require_center = require_center
+        # 多签模式默认不做严格位置门控：栏位只用于区分客户/司机角色，
+        # 签名稍微偏移仍可归到最近的空栏；空白位置/重复签名另有判据。
+        self.relaxed_position = relaxed_position
 
     def is_multi(self, template: str | None) -> bool:
         return self.store.is_multi(template)
@@ -57,6 +64,7 @@ class MultiSignValidator:
         self,
         detections: Sequence[Detection],
         expanded_slots: list[tuple[float, float, float, float]],
+        relaxed: bool = False,
     ) -> tuple[dict[int, int], dict[int, float], list[Detection]]:
         """返回 slot_idx -> det_idx、slot_idx -> overlap、未分配检测框。"""
         pairs: list[tuple[float, int, int, float]] = []
@@ -84,6 +92,36 @@ class MultiSignValidator:
             used_slot.add(si)
             slot_to_det[si] = di
             slot_overlap[si] = ov
+
+        # 多签模式：如果某个空栏附近还有未分配签名，允许按"离栏位最近"补齐，
+        # 但中心已落在其他已填栏位内的框仍按重复签名处理，不拿去填别的栏。
+        if relaxed:
+            filled_slot = set(slot_to_det)
+            candidates: list[tuple[float, int, int]] = []
+            for di, det in enumerate(detections):
+                if di in used_det:
+                    continue
+                if any(point_in_box(det.center, expanded_slots[si]) for si in filled_slot):
+                    continue
+                for si, slot in enumerate(expanded_slots):
+                    if si in used_slot:
+                        continue
+                    # 到矩形边缘的距离（矩形内为 0）
+                    dx = max(slot[0] - det.center[0], 0.0, det.center[0] - slot[2])
+                    dy = max(slot[1] - det.center[1], 0.0, det.center[1] - slot[3])
+                    dist = hypot(dx, dy)
+                    # 不再用距离限制丢弃签名；先归到最近空栏，再用重叠率判断
+                    # 是否属于"偏离超过 50%"（见 run 中的 position_ok）。
+                    candidates.append((dist, di, si))
+            candidates.sort(key=lambda x: (x[0], x[1], x[2]))
+            for dist, di, si in candidates:
+                if di in used_det or si in used_slot:
+                    continue
+                used_det.add(di)
+                used_slot.add(si)
+                slot_to_det[si] = di
+                slot_overlap[si] = box_overlap_ratio(detections[di].box, expanded_slots[si])
+
         unmatched = [d for i, d in enumerate(detections) if i not in used_det]
         return slot_to_det, slot_overlap, unmatched
 
@@ -105,7 +143,9 @@ class MultiSignValidator:
             )
 
         expanded = [_expand(m["rect"], self.margin, w, h) for m in metas]
-        slot_to_det, slot_overlaps, unmatched = self._assign(detections, expanded)
+        slot_to_det, slot_overlaps, unmatched = self._assign(
+            detections, expanded, relaxed=self.relaxed_position
+        )
 
         slots: list[SlotResult] = []
         for si, meta in enumerate(metas):
@@ -121,8 +161,10 @@ class MultiSignValidator:
             if di is not None:
                 det = detections[di]
                 slot.signed = True
-                slot.position_ok = True
                 slot.overlap = float(slot_overlaps.get(si, 0.0))
+                # 多签模式不再走独立的 stage2 位置阶段，但栏位匹配仍要求
+                # "签名框至少 50% 落在该栏位内"；不足 50% 视为不匹配。
+                slot.position_ok = slot.overlap >= self.min_overlap
                 slot.box = det.box
                 slot.det_score = float(det.score)
                 slot.quality = grader.grade_box(img, det.box)
@@ -153,6 +195,7 @@ class MultiSignValidator:
 
         required_slots = [s for s in slots if s.required]
         missing = [s.role for s in required_slots if not s.signed]
+        mismatch = [s.role for s in slots if s.signed and not s.position_ok]
         fail_roles = [s.role for s in slots if s.signed and s.quality_fail]
         uncertain_roles = [s.role for s in slots if s.signed and s.quality_uncertain]
         return MultiSignResult(
@@ -163,6 +206,7 @@ class MultiSignValidator:
             n_required=len(required_slots),
             n_signed_required=sum(1 for s in required_slots if s.signed),
             missing_roles=missing,
+            slot_mismatch_roles=mismatch,
             quality_fail_roles=fail_roles,
             quality_uncertain_roles=uncertain_roles,
             elapsed_ms=(time.perf_counter() - t0) * 1000.0,
@@ -194,11 +238,15 @@ def select_multi_template(
     for name in sorted(store.templates):
         if not store.is_multi(name):
             continue
+        # dual_sign 是旧的宽松通用模板，自动模式不使用；只在显式指定时生效。
+        if name == "dual_sign":
+            continue
         tname, metas = store.get_slot_meta(name, w, h)
         if not tname or not metas:
             continue
         expanded = [_expand(m["rect"], margin, w, h) for m in metas]
-        slot_to_det, overlaps, _ = validator._assign(detections, expanded)
+        # auto 选模板时仍用严格匹配，避免两个签名被"就近"塞进任意双签模板。
+        slot_to_det, overlaps, _ = validator._assign(detections, expanded, relaxed=False)
         required_idx = [i for i, m in enumerate(metas) if m["required"]]
         if not required_idx or not all(i in slot_to_det for i in required_idx):
             continue

@@ -37,6 +37,8 @@ class DecisionPolicy:
             "no_signature": 1.0,
             "missing_signature": 1.0,
             "duplicate_signature": 0.7,
+            "extra_signature": 0.8,
+            "slot_mismatch": 0.8,
             "position": 0.8,
             "blur": 0.7,
             "broken": 0.7,
@@ -136,7 +138,7 @@ class DecisionMaker:
         p = self.policy
         if reason in p.weights:
             return float(p.weights[reason])
-        for base in ("missing_signature", "duplicate_signature", "blur", "broken"):
+        for base in ("missing_signature", "duplicate_signature", "slot_mismatch", "blur", "broken"):
             if reason.startswith(base + "_"):
                 return float(p.weights.get(base, 0.7))
         return float(p.weights.get("uncertain", 0.35))
@@ -157,10 +159,13 @@ class DecisionMaker:
         if multisign.missing_roles:
             for role in multisign.missing_roles:
                 reasons.append(self._role_reason("missing_signature", role))
+        if multisign.slot_mismatch_roles:
+            for role in multisign.slot_mismatch_roles:
+                reasons.append(self._role_reason("slot_mismatch", role))
         if multisign.has_duplicate:
             reasons.append("duplicate_signature")
-        if p.require_position and multisign.has_out_of_slot:
-            reasons.append("position")
+        if multisign.has_out_of_slot:
+            reasons.append("extra_signature")
 
         if p.require_clarity:
             for slot in multisign.slots:
@@ -174,7 +179,7 @@ class DecisionMaker:
         if reasons:
             risk = min(1.0, sum(self._weight_for(r) for r in reasons))
             # 缺签/质量失败都要驳回；位置类单独一个原因时允许按策略转人工。
-            if p.position_fail_is_manual and set(reasons) == {"position"}:
+            if p.position_fail_is_manual and set(reasons) <= {"position", "extra_signature"}:
                 return finish("manual", reasons, risk)
             return finish("reject", reasons, risk)
 
@@ -211,7 +216,11 @@ REASON_TEXT = {
     "missing_signature": "缺少必填签名栏",
     "missing_signature_customer": "缺少客户签收",
     "missing_signature_driver": "缺少司机签字",
+    "slot_mismatch": "签名偏离签名栏超过 50%",
+    "slot_mismatch_customer": "客户签名偏离签名栏超过 50%",
+    "slot_mismatch_driver": "司机签字偏离签名栏超过 50%",
     "duplicate_signature": "同一签名栏出现重复签名",
+    "extra_signature": "检测到签名栏外的额外签名",
     "blur_customer": "客户签收模糊、不清晰",
     "blur_driver": "司机签字模糊、不清晰",
     "broken_customer": "客户签收不完整、笔画断裂或缺失",

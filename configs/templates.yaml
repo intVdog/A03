@@ -43,7 +43,8 @@ templates:
   # 多方会签（客户 + 司机）版式。
   # slot 坐标与 gen_synthetic_receipts.py 中各 Layout 的
   # slot / driver_slot 完全一致。单签 auto 版式匹配会跳过这些多栏模板；
-  # 只有当一帧检测到多个签名、且能填满全部必填栏时，才由 pipeline 自动选入。
+  # 检测到多个签名时由 pipeline 自动选入（优先严格填满必填栏，其次版面分析）。
+  # 旧的通用 dual_sign 太宽松，只在显式指定模板时使用，不参与自动选择。
   # roles/required 与 slots 一一对应，required=true 的栏位缺签即判不合格。
   # ---------------------------------------------------------------
   standard_bottom_dual:

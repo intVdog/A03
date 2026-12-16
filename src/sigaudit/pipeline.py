@@ -27,7 +27,7 @@ from .position import PositionValidator
 from .llm import LLMReviewer
 from .multisign import MultiSignValidator, select_multi_template
 from .provenance import ProvenanceChecker
-from .schema import AuditResult
+from .schema import AuditResult, Stage2Result
 from .utils import annotate, imread_unicode, imwrite_unicode, summarize, write_csv
 
 
@@ -219,10 +219,11 @@ class SignatureAuditPipeline:
         position = self._position_for(position_method)
         requested_template = template or self.cfg.position.template
         resolved_template = requested_template
+        store = position.template_checker.store if position.method == "template" else None
         # auto 模式：若检测到多个签名且能填满某个多栏模板的全部必填栏，
         # 优先选多栏模板；否则按原逻辑只选单栏模板，避免旧单签流程被误判缺签。
         if position.method == "template" and resolved_template == "auto":
-            store = position.template_checker.store
+            assert store is not None
             multi_template = select_multi_template(
                 store,
                 result.stage1.detections,
@@ -234,8 +235,26 @@ class SignatureAuditPipeline:
             if multi_template:
                 resolved_template = multi_template
             else:
-                resolved_template = position._auto_template(img)
-        if result.stage1.best is None:
+                # 检测框完全贴栏时用上面的严格匹配；若签名有偏移导致没有模板
+                # 能填满全部栏位，再用版面分析找最接近的多栏模板，避免宽松
+                # 的通用双签模板把"完全签在栏外"误放过去。
+                multi_template = None
+                if len(result.stage1.detections) >= 2:
+                    multi_template = position.auto_multi_template(img)
+                resolved_template = multi_template or position._auto_template(img)
+        multi_mode = bool(
+            store is not None and resolved_template and store.is_multi(resolved_template)
+        )
+        if multi_mode:
+            # 双签/会签：角色由栏位模板就近归类，不做单独的"签名栏位置"门控，
+            # 避免签名稍微越栏就被位置阶段判错；缺签由多签模块单独判定。
+            result.stage2 = Stage2Result(
+                status="skipped",
+                reason="多方会签模式跳过签名栏位置校验",
+                template=resolved_template or "",
+                method="template",
+            )
+        elif result.stage1.best is None:
             result.stage2.status = "fail"
             result.stage2.reason = "未检测到签名，无法做位置校验"
             result.stage2.method = position.method
@@ -256,18 +275,16 @@ class SignatureAuditPipeline:
             result.stage3 = self.grader.grade_box(img, result.stage1.best.box)
 
         # ---- 可选：多方会签（显式选择多栏模板时才启用）----
-        if position.method == "template" and resolved_template:
-            store = position.template_checker.store
-            if store.is_multi(resolved_template):
-                validator = MultiSignValidator(
-                    store,
-                    margin=self.cfg.position.margin,
-                    min_overlap=self.cfg.position.min_overlap,
-                    require_center=self.cfg.position.require_center,
-                )
-                result.multisign = validator.run(
-                    img, result.stage1.detections, resolved_template, (h, w), self.grader
-                )
+        if multi_mode and store is not None:
+            validator = MultiSignValidator(
+                store,
+                margin=self.cfg.position.margin,
+                min_overlap=self.cfg.position.min_overlap,
+                require_center=self.cfg.position.require_center,
+            )
+            result.multisign = validator.run(
+                img, result.stage1.detections, resolved_template, (h, w), self.grader
+            )
 
         # ---- 决策层 ----
         result.decision = self._decision.decide(result.stage1, result.stage2, result.stage3,

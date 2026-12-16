@@ -134,6 +134,36 @@ def test_auto_selects_multi_template_only_with_both_slots():
     assert select_multi_template(store, both[:1], (1000, 1000)) is None
 
 
+def test_signature_far_from_slot_is_mismatch():
+    # 两个签名框中心在栏内，但都超过一半在栏位外 -> 重叠不足 50%，应判不匹配。
+    customer = (450, 700, 1050, 900)
+    driver = (0, 700, 400, 900)
+    ms = run_validator(make_detections(customer, driver))
+    assert all(s.signed for s in ms.slots)
+    assert ms.slot_mismatch_roles == ["customer", "driver"]
+    d = decide(ms, s1=make_s1(make_detections(customer, driver)))
+    assert d.verdict == "reject"
+    assert "slot_mismatch_customer" in d.reasons
+    assert "slot_mismatch_driver" in d.reasons
+
+
+def test_off_slot_signature_assigned_to_nearest_slot():
+    # 双签模式不再用距离丢弃签名：越过栏位边界的签名归到最近空栏，
+    # 再按 50% 重叠率判"不匹配"，而不是把它当成缺签。
+    store = make_store()
+    validator = MultiSignValidator(store)
+    ms = validator.run(
+        np.zeros((1000, 1000, 3), dtype=np.uint8),
+        make_detections((410, 750, 610, 850), (270, 750, 470, 850)),
+        "standard_bottom_dual",
+        (1000, 1000),
+        FakeGrader(),
+    )
+    assert all(s.signed for s in ms.slots)
+    assert ms.missing_roles == []
+    assert ms.slot_mismatch_roles == ["customer", "driver"]
+
+
 def decide(ms, s1=None, grader=None):
     dets = s1.detections if s1 else make_detections(CUSTOMER, DRIVER)
     s1 = s1 or make_s1(dets)

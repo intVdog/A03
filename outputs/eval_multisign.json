@@ -12,10 +12,10 @@
   "slot_metrics": {
     "customer": {
       "gt_signed": 132,
-      "pred_signed": 132,
+      "pred_signed": 138,
       "tp": 132,
       "fn": 0,
-      "fp": 0,
+      "fp": 6,
       "quality_n": 117,
       "clarity_ok": 116,
       "completeness_ok": 112,
@@ -25,10 +25,10 @@
     },
     "driver": {
       "gt_signed": 115,
-      "pred_signed": 115,
+      "pred_signed": 116,
       "tp": 115,
       "fn": 0,
-      "fp": 0,
+      "fp": 1,
       "quality_n": 108,
       "clarity_ok": 108,
       "completeness_ok": 107,
@@ -71,8 +71,8 @@
   "detection_miss_false_pass": 0,
   "extra": {
     "n_gt_extra": 12,
-    "n_pred_extra": 13,
-    "out_of_slot_hit": 12
+    "n_pred_extra": 6,
+    "out_of_slot_hit": 5
   },
   "auto_decision": {
     "n": 194,
@@ -83,8 +83,8 @@
     "auto_pass_precision": 0.9643
   },
   "manual_rate": 0.03,
-  "avg_ms": 57.8,
-  "p95_ms": 124.0,
+  "avg_ms": 58.0,
+  "p95_ms": 123.2,
   "bad_cases": [
     {
       "file": "ms_00001.jpg",

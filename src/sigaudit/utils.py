@@ -111,6 +111,8 @@ def annotate(img: np.ndarray, result: AuditResult) -> np.ndarray:
             x1, y1, x2, y2 = [int(v) for v in s.rect]
             if not s.signed:
                 sc = (0, 140, 255)
+            elif s.position_ok is False:
+                sc = PALETTE["reject"]
             elif s.quality_fail:
                 sc = PALETTE["reject"]
             elif s.quality_uncertain:
@@ -120,6 +122,7 @@ def annotate(img: np.ndarray, result: AuditResult) -> np.ndarray:
             cv2.rectangle(vis, (x1, y1), (x2, y2), sc, 3)
             tag = f"{s.role_label}:{'已签' if s.signed else '未签'}"
             if s.signed:
+                tag += "(不匹配)" if s.position_ok is False else ""
                 tag += f"({s.quality.clarity}/{s.quality.completeness})"
             texts.append((tag, (x1 + 6, max(2, y1 - 34)), sc, 26))
     # 签名栏（阶段2）

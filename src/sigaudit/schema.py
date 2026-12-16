@@ -186,6 +186,7 @@ class MultiSignResult:
     n_required: int = 0
     n_signed_required: int = 0
     missing_roles: list[str] = field(default_factory=list)
+    slot_mismatch_roles: list[str] = field(default_factory=list)
     quality_fail_roles: list[str] = field(default_factory=list)
     quality_uncertain_roles: list[str] = field(default_factory=list)
     elapsed_ms: float = 0.0
@@ -218,7 +219,11 @@ class DecisionResult:
             "missing_signature": "缺少必填签名栏",
             "missing_signature_customer": "缺少客户签收",
             "missing_signature_driver": "缺少司机签字",
+            "slot_mismatch": "签名偏离签名栏超过 50%",
+            "slot_mismatch_customer": "客户签名偏离签名栏超过 50%",
+            "slot_mismatch_driver": "司机签字偏离签名栏超过 50%",
             "duplicate_signature": "同一签名栏出现重复签名",
+            "extra_signature": "检测到签名栏外的额外签名",
             "position": "签名位置异常（不在签名栏内）",
             "blur": "签名模糊、不清晰",
             "broken": "签名不完整、笔画断裂或缺失",
@@ -277,6 +282,7 @@ class AuditResult:
             "n_slots": len(self.multisign.slots),
             "n_required_signed": self.multisign.n_signed_required,
             "missing_roles": ";".join(self.multisign.missing_roles),
+            "slot_mismatch_roles": ";".join(self.multisign.slot_mismatch_roles),
             "quality_fail_roles": ";".join(self.multisign.quality_fail_roles),
             "slot_states": "|".join(
                 f"{s.role}:{'signed' if s.signed else 'unsigned'}" for s in self.multisign.slots

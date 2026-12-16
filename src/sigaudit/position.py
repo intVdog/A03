@@ -386,3 +386,42 @@ class PositionValidator:
                     if v > best:
                         best, best_name = v, name
         return best_name if best >= self.auto_min_iou else "default"
+
+    def auto_multi_template(
+        self,
+        img: np.ndarray | None,
+        min_iou: float = 0.25,
+        exclude: tuple[str, ...] = ("dual_sign",),
+    ) -> str | None:
+        """版面分析辅助选择多栏模板（用于检测到多签名但不完全贴合栏位的场景）。
+
+        与单签 `_auto_template` 不同，这里允许较低的版面 IoU，并且只考虑
+        带 roles/required 的多栏模板；宽松通用模板 dual_sign 不参与自动选择。
+        """
+        if img is None:
+            return None
+        h, w = img.shape[:2]
+        scale = min(1.0, 1100.0 / float(max(h, w)))
+        small = img if scale >= 1.0 else cv2.resize(
+            img, (max(1, int(w * scale)), max(1, int(h * scale))),
+            interpolation=cv2.INTER_AREA,
+        )
+        try:
+            cands = self.layout_checker.candidate_slots(small)
+        except Exception:  # noqa: BLE001
+            return None
+        if not cands:
+            return None
+        sh, sw = small.shape[:2]
+        store = self.template_checker.store
+        best_name: str | None = None
+        best = 0.0
+        for name, slots in store.templates.items():
+            if not store.is_multi(name) or name in exclude:
+                continue
+            for s in slots:
+                for c in cands:
+                    v = _iou((c[0] / sw, c[1] / sh, c[2] / sw, c[3] / sh), s)
+                    if v > best:
+                        best, best_name = v, name
+        return best_name if best >= min_iou else None
