@@ -389,7 +389,7 @@
     const flow = $('#camFlow');
     flow.innerHTML = '';
     const dets = p.detections || [];
-    row(flow, '签名检测', dets.length ? `${dets.length} 个框 · 最高分（校准） ${Number(p.best_score || 0).toFixed(2)}${p.model && p.model.enhanced ? ' · 低光增强' : ''}` : '未检测到签名',
+    row(flow, '签名检测', dets.length ? `${dets.length} 个框 · 最高分（校准） ${Number(p.best_score || 0).toFixed(2)}${p.model && p.model.enhanced ? ' · 曝光增强' : ''}` : '未检测到签名',
       dets.length ? 'ok' : 'bad');
     const slot = p.slot || {};
     const slotMode = slot.method === 'layout' ? '版面分析' : (slot.method === 'none' ? '关闭' : (slot.template || '模板'));

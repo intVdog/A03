@@ -41,6 +41,11 @@ enhance:
   denoise_max_pixels: 4000000  # 超大图改用双边滤波控制耗时
   sharpen_amount: 0.55      # 非锐化掩模强度
   sharpen_sigma: 1.0
+  bright_luma: 215          # 过曝分支：平均亮度高于此值才考虑
+  bright_dark_ratio: 0.001  # 暗像素(<100)占比低于此值视为墨迹被冲淡
+  bright_gamma: 1.6         # 过曝压暗 gamma
+  bright_clip_limit: 3.0    # 过曝分支 CLAHE 限幅
+  bright_sharpen: 0.0       # 过曝分支锐化强度（0=不锐化；实测锐化会掉召回）
 
 position:
   method: template          # template | layout | none
