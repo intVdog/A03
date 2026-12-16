@@ -4,10 +4,10 @@
   "configured": {
     "n": 25,
     "stage1_detect": {
-      "mean_ms": 50.8,
-      "p50_ms": 48.9,
-      "p95_ms": 58.6,
-      "max_ms": 127.0
+      "mean_ms": 55.5,
+      "p50_ms": 54.6,
+      "p95_ms": 65.7,
+      "max_ms": 70.4
     },
     "stage2_position": {
       "mean_ms": 0.0,
@@ -16,18 +16,21 @@
       "max_ms": 0.0
     },
     "stage3_quality": {
-      "mean_ms": 7.3,
-      "p50_ms": 8.0,
-      "p95_ms": 12.3,
-      "max_ms": 14.2
+      "mean_ms": 10.4,
+      "p50_ms": 10.7,
+      "p95_ms": 18.3,
+      "max_ms": 21.2
     },
     "end_to_end": {
-      "mean_ms": 512.6,
-      "p50_ms": 505.1,
-      "p95_ms": 622.4,
-      "max_ms": 770.6
+      "mean_ms": 629.2,
+      "p50_ms": 631.2,
+      "p95_ms": 777.3,
+      "max_ms": 778.5
     },
-    "throughput_img_per_s": 1.95,
+    "throughput_img_per_s": 1.59,
+    "cpu_cost_per_hour_cny": 2.0,
+    "cost_per_image_cny": 0.00035,
+    "cost_per_1000_images_cny": 0.35,
     "detector": "signature_yolo_best.pt",
     "use_sahi": null,
     "slice_wh": [
@@ -40,10 +43,10 @@
   "full": {
     "n": 25,
     "stage1_detect": {
-      "mean_ms": 46.7,
-      "p50_ms": 46.5,
-      "p95_ms": 55.7,
-      "max_ms": 57.2
+      "mean_ms": 54.7,
+      "p50_ms": 53.4,
+      "p95_ms": 64.7,
+      "max_ms": 67.9
     },
     "stage2_position": {
       "mean_ms": 0.0,
@@ -52,18 +55,21 @@
       "max_ms": 0.0
     },
     "stage3_quality": {
-      "mean_ms": 8.1,
-      "p50_ms": 8.5,
-      "p95_ms": 13.2,
-      "max_ms": 13.7
+      "mean_ms": 10.8,
+      "p50_ms": 10.9,
+      "p95_ms": 17.4,
+      "max_ms": 20.9
     },
     "end_to_end": {
-      "mean_ms": 507.9,
-      "p50_ms": 542.1,
-      "p95_ms": 616.4,
-      "max_ms": 693.8
+      "mean_ms": 638.8,
+      "p50_ms": 667.7,
+      "p95_ms": 895.7,
+      "max_ms": 900.4
     },
-    "throughput_img_per_s": 1.97,
+    "throughput_img_per_s": 1.57,
+    "cpu_cost_per_hour_cny": 2.0,
+    "cost_per_image_cny": 0.000355,
+    "cost_per_1000_images_cny": 0.355,
     "detector": "signature_yolo_best.pt",
     "use_sahi": false,
     "slice_wh": [
@@ -76,10 +82,10 @@
   "sahi": {
     "n": 25,
     "stage1_detect": {
-      "mean_ms": 793.7,
-      "p50_ms": 675.9,
-      "p95_ms": 1189.8,
-      "max_ms": 1190.9
+      "mean_ms": 1000.7,
+      "p50_ms": 914.9,
+      "p95_ms": 1620.7,
+      "max_ms": 1648.8
     },
     "stage2_position": {
       "mean_ms": 0.0,
@@ -88,18 +94,21 @@
       "max_ms": 0.0
     },
     "stage3_quality": {
-      "mean_ms": 9.7,
-      "p50_ms": 9.3,
-      "p95_ms": 12.9,
-      "max_ms": 16.3
+      "mean_ms": 13.7,
+      "p50_ms": 13.4,
+      "p95_ms": 20.1,
+      "max_ms": 20.1
     },
     "end_to_end": {
-      "mean_ms": 1251.1,
-      "p50_ms": 1006.4,
-      "p95_ms": 1732.9,
-      "max_ms": 1741.5
+      "mean_ms": 1602.3,
+      "p50_ms": 1384.8,
+      "p95_ms": 2388.4,
+      "max_ms": 2410.8
     },
-    "throughput_img_per_s": 0.8,
+    "throughput_img_per_s": 0.62,
+    "cpu_cost_per_hour_cny": 2.0,
+    "cost_per_image_cny": 0.00089,
+    "cost_per_1000_images_cny": 0.89,
     "detector": "signature_yolo_best.pt",
     "use_sahi": true,
     "slice_wh": [

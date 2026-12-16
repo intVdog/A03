@@ -33,7 +33,7 @@ def warmup(pipe: SignatureAuditPipeline, paths: list[Path], k: int = 3) -> None:
             pass
 
 
-def bench(pipe: SignatureAuditPipeline, paths: list[Path]) -> dict:
+def bench(pipe: SignatureAuditPipeline, paths: list[Path], cpu_cost_per_hour: float = 2.0) -> dict:
     s1, s2, s3, total = [], [], [], []
     for p in paths:
         r = pipe.run(p)
@@ -52,13 +52,18 @@ def bench(pipe: SignatureAuditPipeline, paths: list[Path]) -> dict:
             "max_ms": round(xs[-1], 1) if n else 0.0,
         }
 
+    e2e = stats(total)
+    per_image_cny = (e2e["mean_ms"] / 1000.0 / 3600.0) * float(cpu_cost_per_hour)
     return {
         "n": len(paths),
         "stage1_detect": stats(s1),
         "stage2_position": stats(s2),
         "stage3_quality": stats(s3),
-        "end_to_end": stats(total),
+        "end_to_end": e2e,
         "throughput_img_per_s": round(1000.0 / max(1e-6, statistics.mean(total)), 2) if total else 0.0,
+        "cpu_cost_per_hour_cny": round(float(cpu_cost_per_hour), 2),
+        "cost_per_image_cny": round(per_image_cny, 6),
+        "cost_per_1000_images_cny": round(per_image_cny * 1000.0, 3),
     }
 
 
@@ -72,6 +77,8 @@ def main() -> int:
     ap.add_argument("--compare-sahi", action="store_true", help="同时测整图推理与 SAHI 切片")
     ap.add_argument("--no-provenance", action="store_true", help="测速时关闭防伪码校验")
     ap.add_argument("--out", default="outputs/benchmark.json")
+    ap.add_argument("--cpu-cost-per-hour", type=float, default=2.0,
+                    help="单票成本估算用的 CPU 小时成本（默认 ¥2/小时）")
     args = ap.parse_args()
 
     src = Path(args.input)
@@ -98,7 +105,7 @@ def main() -> int:
         pipe = SignatureAuditPipeline(cfg)
         _ = pipe.detector  # 预热加载
         warmup(pipe, paths)
-        rep = bench(pipe, paths)
+        rep = bench(pipe, paths, cpu_cost_per_hour=args.cpu_cost_per_hour)
         rep["detector"] = Path(cfg.detector.weights).name
         rep["use_sahi"] = use_sahi
         rep["slice_wh"] = cfg.detector.slice_wh
@@ -107,7 +114,8 @@ def main() -> int:
         report[name] = rep
         print(f"[{name}] 端到端 mean={rep['end_to_end']['mean_ms']}ms "
               f"p95={rep['end_to_end']['p95_ms']}ms "
-              f"吞吐={rep['throughput_img_per_s']} img/s")
+              f"吞吐={rep['throughput_img_per_s']} img/s "
+              f"成本≈¥{rep['cost_per_image_cny']}/张")
 
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)

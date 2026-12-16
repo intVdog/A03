@@ -7,28 +7,25 @@
   const ov = $('#camOverlay');
   const placeholder = $('#camPlaceholder');
 
+  const PRECHECK_INTERVAL = 450;
+  const ROLL_INTERVAL = 500;
+  const OFFLINE_INTERVAL = 8000;
   const S = {
     stream: null,
     running: false,
-    busy: false,
-    timer: null,
-    count: 0,
     activeDevice: '',
     devicesLoaded: false,
     zoomBound: false,
+    lastPre: null,
+    lastPreAt: 0,
+    lastRollAt: 0,
+    offlineShotAt: 0,
+    hasFinal: false,
+    unreadyStreak: 0,
+    sessionId: '',
+    preReady: false,
+    sampling: false,
   };
-
-  // ------------------------------------------------------------ 主题
-  function initTheme() {
-    let theme = 'light';
-    try { theme = localStorage.getItem('sigaudit.theme') || 'light'; } catch (e) { /* ignore */ }
-    document.documentElement.dataset.theme = theme;
-  }
-  $('#camThemeBtn').addEventListener('click', () => {
-    const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
-    document.documentElement.dataset.theme = next;
-    try { localStorage.setItem('sigaudit.theme', next); } catch (e) { /* ignore */ }
-  });
 
   // ------------------------------------------------------------ 小工具
   function setStatus(text) { $('#camStatus').textContent = text; }
@@ -38,7 +35,6 @@
     if (!text) { el.hidden = true; el.textContent = ''; return; }
     el.hidden = false; el.textContent = text;
   }
-  function modeIsCloseup() { return $('#camMode').value === 'closeup'; }
 
   function setupZoom(track) {
     const wrap = $('#camZoomWrap');
@@ -63,6 +59,22 @@
       S.zoomBound = true;
     }
   }
+  async function tuneCamera(track) {
+    if (!track || !track.getCapabilities) return;
+    let caps = {};
+    try { caps = track.getCapabilities(); } catch (e) { return; }
+    const adv = {};
+    const pick = (list, vals) => Array.isArray(list) ? vals.find((v) => list.includes(v)) : null;
+    const focus = pick(caps.focusMode, ['continuous', 'single-shot']);
+    if (focus) adv.focusMode = focus;
+    const exposure = pick(caps.exposureMode, ['continuous']);
+    if (exposure) adv.exposureMode = exposure;
+    const wb = pick(caps.whiteBalanceMode, ['continuous']);
+    if (wb) adv.whiteBalanceMode = wb;
+    if (!Object.keys(adv).length) return;
+    try { await track.applyConstraints({ advanced: [adv] }); } catch (e) { /* 设备不支持则保持默认 */ }
+  }
+
   function row(parent, key, value, cls) {
     const div = document.createElement('div');
     div.className = 'cam-row';
@@ -82,26 +94,7 @@
     $('#camReasons').appendChild(s);
   }
 
-  // ------------------------------------------------------------ 模板 / 设备
-  async function loadTemplates() {
-    const sel = $('#camTemplate');
-    try {
-      const r = await fetch('/api/templates');
-      const j = await r.json();
-      sel.innerHTML = '';
-      const labels = { auto: '模板：自动', default: '模板：default' };
-      (j.templates || ['auto']).forEach((t) => {
-        const o = document.createElement('option');
-        o.value = t;
-        o.textContent = labels[t] || ('模板：' + t);
-        sel.appendChild(o);
-      });
-      sel.value = 'auto';
-    } catch (e) {
-      sel.innerHTML = '<option value="auto">模板：自动</option>';
-    }
-  }
-
+  // ------------------------------------------------------------ 设备
   async function refreshDevices() {
     const sel = $('#camDevice');
     try {
@@ -115,12 +108,20 @@
       cams.forEach((d, i) => {
         const o = document.createElement('option');
         o.value = d.deviceId;
-        o.textContent = d.label || ('摄像头 ' + (i + 1));
+        o.textContent = String(d.label || '').trim() || ('摄像头 ' + (i + 1));
         sel.appendChild(o);
       });
-      if (S.activeDevice) sel.value = S.activeDevice;
+      selectDevice(sel);
       S.devicesLoaded = true;
     } catch (e) { /* ignore */ }
+  }
+
+  function selectDevice(sel) {
+    if (S.activeDevice && Array.from(sel.options).some((o) => o.value === S.activeDevice)) {
+      sel.value = S.activeDevice;
+    } else if (sel.options.length) {
+      sel.selectedIndex = 0;
+    }
   }
 
   // ------------------------------------------------------------ 摄像头控制
@@ -130,9 +131,20 @@
     placeholder.hidden = false;
   }
 
-  function stopCamera(clearResult = true) {
+  function resetResult() {
+    $('#camVerdict').textContent = '—';
+    $('#camVerdict').className = 'cam-verdict';
+    $('#camSub').textContent = '';
+    $('#camReasons').innerHTML = '';
+    $('#camProv').innerHTML = '';
+    $('#camFlow').innerHTML = '';
+    $('#camMetrics').innerHTML = '';
+    setTip('');
+    ov.innerHTML = '';
+  }
+
+  function stopCamera(clear = true) {
     S.running = false;
-    if (S.timer) { clearTimeout(S.timer); S.timer = null; }
     if (S.stream) {
       S.stream.getTracks().forEach((t) => t.stop());
       S.stream = null;
@@ -141,19 +153,24 @@
     video.srcObject = null;
     $('.cam-stage').classList.remove('has-video');
     $('#camStop').disabled = true;
-    $('#camShot').disabled = true;
     $('#camStart').disabled = false;
     ov.innerHTML = '';
+    S.lastPre = null;
+    S.offlineShotAt = 0;
+    S.hasFinal = false;
+    S.unreadyStreak = 0;
+    S.sessionId = '';
+    S.preReady = false;
+    S.sampling = false;
+    S.lastPreAt = 0;
+    S.lastRollAt = 0;
+    $('#camGuide').textContent = '';
+    $('#camGuide').className = 'cam-guide';
     setStatus('已停止');
     setMeta('未连接');
-    if (clearResult) {
-      $('#camVerdict').textContent = '—';
-      $('#camVerdict').className = 'cam-verdict';
+    if (clear) {
+      resetResult();
       $('#camSub').textContent = '摄像头已停止';
-      $('#camReasons').innerHTML = '';
-      $('#camProv').innerHTML = '';
-      $('#camFlow').innerHTML = '';
-      $('#camMetrics').innerHTML = '';
     }
     setTip('');
     showPlaceholder('<strong>摄像头已停止</strong><span>点击「开启摄像头」重新开始</span>');
@@ -175,7 +192,9 @@
       return;
     }
     stopCamera(false);
-    const videoC = { width: { ideal: 3840 }, height: { ideal: 2160 }, frameRate: { ideal: 30 } };
+    resetResult();
+    $('#camStart').disabled = true;
+    const videoC = { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } };
     if (deviceId) {
       videoC.deviceId = { exact: deviceId };
     } else {
@@ -185,6 +204,7 @@
       S.stream = await navigator.mediaDevices.getUserMedia({ video: videoC, audio: false });
     } catch (err) {
       showPlaceholder('<strong>无法开启摄像头</strong><span>' + cameraErrorText(err) + '</span>');
+      $('#camStart').disabled = false;
       setStatus('不可用');
       setMeta('未连接');
       return;
@@ -195,105 +215,122 @@
     const track = S.stream.getVideoTracks()[0];
     S.activeDevice = track && track.getSettings ? (track.getSettings().deviceId || '') : '';
     setupZoom(track);
+    await tuneCamera(track);
     hidePlaceholder();
     $('#camStart').disabled = true;
     $('#camStop').disabled = false;
-    $('#camShot').disabled = false;
     S.running = true;
+    S.sessionId = newSessionId();
+    S.preReady = false;
+    S.sampling = false;
+    S.lastPreAt = 0;
+    S.lastRollAt = 0;
     setStatus('实时检测中');
     setMeta('实时 · 初始化');
     if (!S.devicesLoaded) await refreshDevices();
-    if (S.activeDevice) $('#camDevice').value = S.activeDevice;
+    selectDevice($('#camDevice'));
     $('#camVerdict').textContent = '—';
     $('#camVerdict').className = 'cam-verdict';
-    $('#camSub').textContent = '等待第一帧审核结果…';
-    const vw = video.videoWidth, vh = video.videoHeight;
-    if (vw && vh && vh < 1400 && !modeIsCloseup()) {
-      setTip(`当前摄像头画面 ${vw}×${vh}：整张回单模式下防伪码可能太小。建议把摄像头分辨率提高到 ≥2560×1440，或切换到「签名栏特写」。`);
-    } else {
-      setTip(modeIsCloseup() ? '特写模式：请让签名栏和防伪码同时入镜，位置改用版面分析。' : '');
-    }
-    schedule();
+    $('#camSub').textContent = '等待连续滚动采样结果…';
+    setTip('签名栏特写：签名和防伪码要完整入镜并留一点边距，不要贴得过近；保持对焦、避免反光。');
   }
 
   // ------------------------------------------------------------ 捕获与审核
-  function captureBlob() {
+  function sleep(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
+
+  async function postJson(url, fd) {
+    const r = await fetch(url, { method: 'POST', body: fd });
+    if (!r.ok) {
+      const txt = await r.text().catch(() => '');
+      throw new Error('HTTP ' + r.status + (txt ? ' ' + txt.slice(0, 120) : ''));
+    }
+    return r.json();
+  }
+
+  function newSessionId() {
+    return crypto.randomUUID ? crypto.randomUUID()
+      : 'cam_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10);
+  }
+
+  function captureBlob(maxSide, quality) {
     const vw = video.videoWidth, vh = video.videoHeight;
     if (!vw || !vh) return Promise.resolve(null);
-    const maxSide = 3840;
     const scale = Math.min(1, maxSide / Math.max(vw, vh));
     const c = document.createElement('canvas');
     c.width = Math.max(1, Math.round(vw * scale));
     c.height = Math.max(1, Math.round(vh * scale));
     c.getContext('2d').drawImage(video, 0, 0, c.width, c.height);
-    return new Promise((resolve) => c.toBlob(resolve, 'image/jpeg', 0.9));
+    return new Promise((resolve) => c.toBlob(resolve, 'image/jpeg', quality));
   }
 
-  async function auditOnce() {
-    if (!S.running || S.busy) return;
-    const blob = await captureBlob();
-    if (!blob) return;
-    S.busy = true;
-    try {
-      const fd = new FormData();
-      fd.append('file', blob, 'camera.jpg');
-      fd.append('template', $('#camTemplate').value || 'auto');
-      fd.append('position', modeIsCloseup() ? 'layout' : 'template');
-      fd.append('annotated', '0');
-      const r = await fetch('/api/audit', { method: 'POST', body: fd });
-      if (!r.ok) {
-        const txt = await r.text().catch(() => '');
-        throw new Error('HTTP ' + r.status + (txt ? ' ' + txt.slice(0, 120) : ''));
-      }
-      const p = await r.json();
-      if (!S.running) return;
-      S.count += 1;
-      render(p);
-    } catch (err) {
-      setStatus('审核失败');
-      setMeta('审核错误');
-    } finally {
-      S.busy = false;
-    }
+  function precheckHint() {
+    const p = S.lastPre;
+    const sig = p && p.signature;
+    const im = p && p.image;
+    if (!sig || !sig.box || !im || !im.width || !im.height) return '';
+    const [x1, y1, x2, y2] = sig.box;
+    const W = im.width, H = im.height;
+    return [x1 / W, y1 / H, x2 / W, y2 / H].map((v) => Number(v).toFixed(4)).join(',');
   }
 
-  function schedule() {
+  function precheckGuideText(p) {
+    const recs = (p.recommendations || []).filter((r) => r.code !== 'ready');
+    const warn = recs.slice(0, 2).map((r) => r.text).join(' ');
+    if (p.ready) return warn ? '预检就绪（提醒）：' + warn : '预检就绪：自动连续采样，始终取最新连续 3 帧综合判定';
+    return warn ? '预检：' + warn : '预检：请调整取景';
+  }
+
+  function renderPrecheck(p) {
+    S.lastPre = p;
+    const guide = $('#camGuide');
+    const ready = !!p.ready;
+    guide.className = 'cam-guide' + (ready ? '' : ' warn');
+    guide.textContent = precheckGuideText(p);
+    if (!S.hasFinal && !S.sampling) setMeta(ready ? '实时 · 预检就绪' : '实时 · 预检引导');
+    if (!S.hasFinal) renderPrecheckOverlay(p);
+  }
+
+  // 当前画面不再满足“可审核”条件时，上一次合格/不合格结论必须立即失效，
+  // 否则用户把回单拿走/换成空白画面后，页面会长期停留在旧“合格”。
+  function invalidateFinal() {
+    if (!S.hasFinal && !S.sampling) return;
+    S.hasFinal = false;
+    S.sampling = false;
+    S.unreadyStreak = 0;
+    S.preReady = false;
+    S.sessionId = newSessionId();  // 丢弃旧窗口，恢复就绪后从新的连续帧重新采样
+    S.lastRollAt = 0;
+    resetResult();
+    $('#camVerdict').textContent = '未就绪';
+    $('#camVerdict').className = 'cam-verdict idle';
+    $('#camSub').textContent = '当前画面未就绪，上次审核结论已失效；请把回单、签名和防伪码放入画面。';
+    $('#camGuide').className = 'cam-guide warn';
+    $('#camGuide').textContent = '当前画面未通过预检：旧结论已失效，等待回单/签名/防伪码就绪。';
+    setMeta('实时 · 等待画面');
+  }
+
+  function noteUnready() {
+    S.unreadyStreak += 1;
+    if ((S.hasFinal || S.sampling) && S.unreadyStreak >= 2) invalidateFinal();
+  }
+
+  function renderSampling(p) {
     if (!S.running) return;
-    if (S.timer) clearTimeout(S.timer);
-    S.timer = setTimeout(async () => {
-      if (!S.running) return;
-      if ($('#camAuto').checked) await auditOnce();
-      schedule();
-    }, 40);
+    S.hasFinal = false;
+    S.sampling = true;
+    resetResult();
+    $('#camVerdict').textContent = '采样中';
+    $('#camVerdict').className = 'cam-verdict idle';
+    $('#camSub').textContent = `滚动窗口：已采样 ${p.n_frames || 0}/${p.window || 3} 帧，满 3 帧后自动综合判定`;
+    setMeta('实时 · 采样中');
   }
 
-  $('#camStart').addEventListener('click', () => startCamera($('#camDevice').value || ''));
-  $('#camStop').addEventListener('click', () => stopCamera(true));
-  $('#camShot').addEventListener('click', () => auditOnce());
-  $('#camDevice').addEventListener('change', async () => {
-    const id = $('#camDevice').value;
-    if (S.running && id) await startCamera(id);
-  });
-  $('#camMode').addEventListener('change', () => {
-    const closeup = modeIsCloseup();
-    $('#camTemplate').disabled = closeup;
-    if (S.running) {
-      setTip(closeup ? '特写模式：请让签名栏和防伪码同时入镜，位置改用版面分析。'
-        : '整张回单模式：请让整张回单和防伪码清晰入镜。');
-    }
-  });
-  window.addEventListener('beforeunload', () => stopCamera(false));
-
-  // ------------------------------------------------------------ 结果渲染
-  function renderOverlay(p) {
+  function drawOverlay(W, H, items) {
     ov.innerHTML = '';
-    if (!p.image || !p.image.width || !p.image.height) return;
-    const W = p.image.width, H = p.image.height;
-    const addBox = (cls, rect, label) => {
-      if (!rect || rect.length !== 4) return;
-      const [x1, y1, x2, y2] = rect;
+    for (const item of items) {
+      const [x1, y1, x2, y2] = item.rect;
       const box = document.createElement('div');
-      box.className = cls;
+      box.className = item.cls;
       box.style.left = (x1 / W * 100) + '%';
       box.style.top = (y1 / H * 100) + '%';
       box.style.width = ((x2 - x1) / W * 100) + '%';
@@ -301,31 +338,174 @@
       ov.appendChild(box);
       const lab = document.createElement('div');
       lab.className = 'box-label';
-      lab.textContent = label;
+      lab.textContent = item.label;
       lab.style.left = (x1 / W * 100) + '%';
       lab.style.top = (y1 / H * 100) + '%';
       ov.appendChild(lab);
-    };
-    const slot = p.slot || {};
-    if (slot.rect) addBox('slot-box', slot.rect, '签名栏 · ' + (slot.template || slot.method || ''));
-    const prov = p.provenance || {};
-    if (prov.bbox) addBox('qr-box', prov.bbox, '防伪码 ' + (prov.status || ''));
-    (p.detections || []).forEach((d, i) => {
-      addBox(i === 0 ? 'box' : 'box secondary', d.box, '签名 ' + Number(d.score).toFixed(2));
+    }
+  }
+
+  function renderPrecheckOverlay(p) {
+    if (!p.image?.width || !p.image?.height) { ov.innerHTML = ''; return; }
+    const qr = p.qr || {};
+    const items = [];
+    const regions = qr.bbox ? [qr.bbox] : (qr.regions || []);
+    regions.slice(0, 2).forEach((rect) => items.push({
+      cls: 'qr-box', rect, label: qr.decoded ? '防伪码' : '二维码区域（待确认）',
+    }));
+    (p.detections || []).forEach((d, i) => items.push({
+      cls: i === 0 ? 'box' : 'box secondary', rect: d.box,
+      label: '签名 ' + Number(d.score).toFixed(2),
+    }));
+    drawOverlay(p.image.width, p.image.height, items);
+  }
+
+  async function precheckOnce() {
+    if (!S.running) return;
+    const session = S.sessionId;
+    try {
+      const blob = await captureBlob(1600, 0.85);
+      if (!blob) return;
+      const fd = new FormData();
+      fd.append('file', blob, 'precheck.jpg');
+      const p = await postJson('/api/precheck', fd);
+      if (!S.running || session !== S.sessionId) return;
+      S.preReady = !!p.ready;
+      if (p.ready) {
+        S.unreadyStreak = 0;
+      } else {
+        noteUnready();
+      }
+      renderPrecheck(p);
+    } catch (err) {
+      if (!S.running || session !== S.sessionId) return;
+      S.preReady = false;
+      noteUnready();
+      const guide = $('#camGuide');
+      guide.className = 'cam-guide warn';
+      if (!navigator.onLine || (err && err.name === 'TypeError')) {
+        if ($('#camAutoShot').checked) {
+          const now = Date.now();
+          if (now - S.offlineShotAt >= OFFLINE_INTERVAL) {
+            S.offlineShotAt = now;
+            guide.textContent = '网络离线：高清帧正在加入离线队列（约每 8 秒一次），联网自动补传。';
+            setMeta('实时 · 离线抓拍');
+            await queueOfflineConsensus();
+            return;
+          }
+          guide.textContent = '网络离线：离线队列保存中；恢复网络后自动补传。';
+        } else {
+          guide.textContent = '网络不可用：自动采样已关闭。';
+        }
+        setMeta('实时 · 离线');
+      } else {
+        guide.textContent = '预检失败：' + (err && err.message ? err.message : String(err));
+      }
+    }
+  }
+
+  async function captureFrames(count) {
+    const frames = [];
+    for (let i = 0; i < count; i++) {
+      if (!S.running) break;
+      const b = await captureBlob(1920, 0.90);
+      if (b) frames.push(b);
+      if (i < count - 1) await sleep(70);
+    }
+    return frames;
+  }
+
+  async function queueOfflineConsensus() {
+    const frames = await captureFrames(3);
+    if (!frames.length || !S.running || !window.SigQueue) return;
+    try {
+      await window.SigQueue.enqueue({
+        kind: 'consensus',
+        frames,
+        options: { closeup: true, annotated: false, source: 'camera' },
+      });
+      if (window.SigQueue.refreshBadge) window.SigQueue.refreshBadge();
+    } catch (e) { /* 队列失败保留在页面提示 */ }
+  }
+
+  // 单循环串行：预检/滚动帧不会并发，结果不会相互覆盖或乱序。
+  async function rollingOnce() {
+    if (!S.running || !S.preReady || !S.sessionId) return;
+    const session = S.sessionId;
+    try {
+      const blob = await captureBlob(1920, 0.90);
+      if (!blob || !S.running || session !== S.sessionId) return;
+      const fd = new FormData();
+      fd.append('file', blob, 'rolling.jpg');
+      fd.append('session', session);
+      fd.append('annotated', '0');
+      fd.append('source', 'camera');
+      const hint = precheckHint();
+      if (hint) fd.append('hint', hint);
+      const p = await postJson('/api/camera/frame', fd);
+      if (!S.running || session !== S.sessionId) return;
+      if (p.sampling) {
+        renderSampling(p);
+      } else {
+        render(p);
+      }
+    } catch (err) {
+      S.preReady = false;
+    }
+  }
+
+  async function realtimeLoop() {
+    while (true) {
+      await sleep(120);
+      if (!S.running || !$('#camAuto').checked) continue;
+      if (Date.now() - S.lastPreAt >= PRECHECK_INTERVAL) {
+        S.lastPreAt = Date.now();
+        await precheckOnce();
+        if (!S.running) continue;
+      }
+      if (!S.preReady || !S.sessionId || !$('#camAutoShot').checked || !navigator.onLine) continue;
+      if (Date.now() - S.lastRollAt < ROLL_INTERVAL) continue;
+      S.lastRollAt = Date.now();
+      await rollingOnce();
+    }
+  }
+
+  $('#camStart').addEventListener('click', () => startCamera($('#camDevice').value || ''));
+  $('#camStop').addEventListener('click', () => stopCamera(true));
+  $('#camDevice').addEventListener('change', async () => {
+    const id = $('#camDevice').value;
+    if (S.running && id) await startCamera(id);
+  });
+  window.addEventListener('beforeunload', () => stopCamera(false));
+
+  // ------------------------------------------------------------ 结果渲染
+  function renderOverlay(p) {
+    if (!p.image?.width || !p.image?.height) { ov.innerHTML = ''; return; }
+    const items = [];
+    if (p.provenance?.bbox) items.push({
+      cls: 'qr-box', rect: p.provenance.bbox, label: '防伪码 ' + (p.provenance.status || ''),
     });
+    (p.detections || []).forEach((d, i) => items.push({
+      cls: i === 0 ? 'box' : 'box secondary', rect: d.box,
+      label: '签名 ' + Number(d.score).toFixed(2),
+    }));
+    drawOverlay(p.image.width, p.image.height, items);
   }
 
   function render(p) {
-    S.payload = p;
+    S.hasFinal = true;
+    S.sampling = false;
+    S.unreadyStreak = 0;
     const verdict = p.verdict || 'manual';
     const vd = $('#camVerdict');
     vd.textContent = p.verdict_text || verdict;
     vd.className = 'cam-verdict ' + verdict;
-    const sizeText = p.image ? `${p.image.width}×${p.image.height}` : '—';
-    $('#camPerf').textContent = '#' + S.count + ' · ' + p.total_ms + ' ms · ' + sizeText;
     setMeta('实时 · ' + (p.verdict_text || verdict));
-    $('#camSub').textContent = (modeIsCloseup() ? '特写模式 · ' : '') + '类别：' + (p.category || '—') +
-      (p.category_detail ? ' · ' + p.category_detail : '') + ' · 检测置信度（校准） ' +
+    const cons = p.consensus || {};
+    const multi = !!(cons.n_frames && cons.n_frames > 1);
+    $('#camSub').textContent = '特写模式 · 类别：' + (p.category || '—') +
+      (p.category_detail ? ' · ' + p.category_detail : '') + ' · ' +
+      (multi ? '最佳帧置信度（校准） ' : '检测置信度（校准） ') +
       (p.best_score != null ? Number(p.best_score).toFixed(2) : '—');
 
     $('#camReasons').innerHTML = '';
@@ -333,7 +513,7 @@
     if (reasons.length) {
       reasons.forEach((r) => chip(r, p.verdict === 'manual' ? 'warn' : ''));
     } else {
-      chip('位置 / 清晰度 / 完整性 / 防伪码 全部通过', 'ok');
+      chip('清晰度 / 完整性 / 防伪码 全部通过（特写模式跳过位置）', 'ok');
     }
 
     // 防伪
@@ -356,18 +536,9 @@
       row(provBox, '防伪码', '未启用校验', 'warn');
     }
     if (prov.status === 'missing') {
-      const low = p.image && p.image.height < 1400;
-      if (modeIsCloseup()) {
-        setTip('特写模式仍未识别到防伪码：请让签名栏和防伪码同时入镜，必要时再靠近一点、避免反光。');
-      } else if (low) {
-        setTip(`未识别到防伪码，且当前画面高度 ${p.image.height}px 偏低（整张回单时防伪码约 2 像素/模块）。请提高摄像头分辨率到 ≥2560×1440，或切换到「签名栏特写」。`);
-      } else {
-        setTip('未识别到防伪码：请让防伪码更清晰、更靠近镜头，避免反光与抖动。');
-      }
+      setTip('仍未识别到防伪码：请让签名栏和防伪码同时入镜，必要时再靠近一点、避免反光。');
     } else if (prov.status === 'invalid') {
       setTip('有防伪码，但验签或登记表校验失败：可能是伪造/被涂改的单据，请核实来源。');
-    } else if (modeIsCloseup()) {
-      setTip('特写模式：位置校验用版面分析（不按整张回单模板），请保持签名与防伪码清晰。');
     } else {
       setTip('');
     }
@@ -379,9 +550,7 @@
       } else if (reasonSet.has('uncertain_quality')) {
         setTip('清晰度/完整性不确定：请保持稳定、对焦后再拍，或稍微靠近一点。');
       } else if (reasonSet.has('no_signature')) {
-        setTip(modeIsCloseup()
-          ? '未检测到签名：特写模式请确保签名和防伪码同时完整入镜。'
-          : '未检测到签名：请让整张回单（至少签名栏）清晰完整入镜；画面太小时可切「签名栏特写」。');
+        setTip('未检测到签名：请让签名栏和防伪码同时完整入镜，避免裁切。');
       }
     }
 
@@ -389,12 +558,11 @@
     const flow = $('#camFlow');
     flow.innerHTML = '';
     const dets = p.detections || [];
-    row(flow, '签名检测', dets.length ? `${dets.length} 个框 · 最高分（校准） ${Number(p.best_score || 0).toFixed(2)}` : '未检测到签名',
+    row(flow, '签名检测', dets.length
+      ? `${dets.length} 个框 · 最高分（校准） ${Number(p.best_score || 0).toFixed(2)}`
+      : '未检测到签名',
       dets.length ? 'ok' : 'bad');
-    const slot = p.slot || {};
-    const slotMode = slot.method === 'layout' ? '版面分析' : (slot.method === 'none' ? '关闭' : (slot.template || '模板'));
-    row(flow, '签名栏位置', `${slot.status || '—'} · ${slotMode}`,
-      slot.status === 'pass' ? 'ok' : (slot.status === 'skipped' ? 'warn' : 'bad'));
+    row(flow, '签名栏位置', '特写模式跳过', 'warn');
     const q = p.quality || {};
     row(flow, '清晰度', `${q.clarity || '—'} (${q.clarity_conf != null ? Number(q.clarity_conf).toFixed(2) : '—'})`,
       q.clarity === 'pass' ? 'ok' : (q.clarity === 'fail' ? 'bad' : 'warn'));
@@ -404,15 +572,57 @@
     // 指标
     const metrics = $('#camMetrics');
     metrics.innerHTML = '';
-    row(metrics, '传统指标', `拉普拉斯 ${p.lap_var} · 填充率 ${p.fill_ratio} · 碎连通域 ${p.small_cc_count}`);
-    row(metrics, '耗时', `总 ${p.total_ms} ms · 检测 ${p.timings && p.timings.detect} · 位置 ${p.timings && p.timings.position} · 质量 ${p.timings && p.timings.quality}`);
+    if (cons.n_frames && cons.n_frames > 1) {
+      const sigVotes = (cons.signature_votes || []).filter(Boolean).length;
+      const qrVotes = (cons.qr_valid_votes || []).filter(Boolean).length;
+      const vc = cons.verdict_counts || {};
+      const winLabel = (p.window && p.window.rolling) ? '最新连续 3 帧' : '多帧投票';
+      row(metrics, winLabel,
+        `${cons.n_frames} 帧 · 合格 ${vc.pass || 0} / 不合格 ${vc.reject || 0} / 待人工 ${vc.manual || 0}` +
+        ` · 签名 ${sigVotes}/${cons.n_frames} · 防伪有效 ${qrVotes}/${cons.n_frames}`,
+        cons.signature_majority && cons.qr_valid_any && cons.verdict_counts && (vc.reject || 0) === 0 ? 'ok' : 'warn');
+      const details = cons.frame_details || [];
+      if (details.length) {
+        row(metrics, '逐帧状态', details.map((d) => {
+          const vt = d.verdict_text || d.verdict || '—';
+          const q = d.signature ? '有签名' : '无签名';
+          return `${vt} ${q} ${Number(d.score || 0).toFixed(2)}`;
+        }).join(' · '));
+      }
+    }
 
     renderOverlay(p);
   }
 
+  // ------------------------------------------------------------ 离线队列
+  function bindQueue() {
+    if (!window.SigQueue) return;
+    window.SigQueue.onResult((item, payload) => {
+      if (!payload || !item) return;
+      if (item.kind !== 'audit' && item.kind !== 'consensus') return;
+      try {
+        if (payload.results) {
+          const first = payload.results[0];
+          if (!first) return;
+            render(first);
+          setMeta('实时 · 离线补传');
+          setTip(`离线队列补传完成：共 ${payload.results.length} 页；可在首页批量队列查看全部。`);
+        } else if (payload.verdict) {
+            render(payload);
+          setMeta('实时 · 离线补传完成');
+          setTip('离线审核已完成。');
+        }
+      } catch (e) { /* 渲染失败不影响队列继续补传 */ }
+    });
+    window.SigQueue.onError((item, err) => {
+      setTip('离线任务失败：' + (err && err.message ? err.message : String(err)));
+    });
+    window.SigQueue.start();
+  }
+
   // ------------------------------------------------------------ 初始化
-  initTheme();
-  loadTemplates();
+  bindQueue();
+  realtimeLoop();
   if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {
     refreshDevices();
   }

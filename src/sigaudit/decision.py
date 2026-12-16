@@ -233,6 +233,7 @@ REASON_TEXT = {
     "position_unchecked": "位置未校验且证据不足",
     "no_provenance": "未检测到防伪码（无法验证来源，疑似伪造或 AI 生成）",
     "invalid_provenance": "防伪码校验失败（来源不可信）",
+    "consensus_uncertain": "多帧签名证据不一致，建议人工复核",
 }
 
 

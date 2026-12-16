@@ -74,6 +74,7 @@ class QualityConfig:
     checkpoint: str = "weights/quality_mobilenetv3s.pt"
     device: str = "cpu"
     pad_ratio: float = 0.10
+    closeup_pad_ratios: list[float] = field(default_factory=lambda: [0.05, 0.10, 0.20])  # 特写质量 TTA：多裁切比例融合
     rule: dict[str, Any] = field(
         default_factory=lambda: {
             "lap_var": 400.0,

@@ -50,13 +50,20 @@ class Stage1Result:
     sliced: bool = False
     fallback: bool = False  # 是否触发"低置信度二次切片"兜底
     enhanced: bool = False  # 是否走了灰度/最大通道增强兜底
+    # 多帧合成时使用：综合置信度（例如三帧平均），不覆盖检测框自身的逐帧分数
+    score_override: float | None = None
+    raw_score_override: float | None = None
 
     @property
     def top_score(self) -> float:
+        if self.score_override is not None:
+            return float(self.score_override)
         return self.best.score if self.best else 0.0
 
     @property
     def raw_top_score(self) -> float:
+        if self.raw_score_override is not None:
+            return float(self.raw_score_override)
         if self.best is None:
             return 0.0
         return self.best.raw_score if self.best.raw_score is not None else self.best.score
@@ -260,6 +267,8 @@ class AuditResult:
     provenance: ProvenanceResult = field(default_factory=ProvenanceResult)
     llm: dict[str, Any] = field(default_factory=dict)
     decision: DecisionResult = field(default_factory=DecisionResult)
+    preprocess: dict[str, Any] = field(default_factory=dict)  # 透视校正/裁剪等预处理信息
+    consensus: dict[str, Any] = field(default_factory=dict)   # 多帧一致性投票信息
     total_ms: float = 0.0
     error: str = ""
 
@@ -299,6 +308,8 @@ class AuditResult:
             "small_cc_count": self.stage3.metrics.small_cc_count,
             "grader": self.stage3.grader,
             "provenance": self.provenance.status,
+            "rectified": bool(self.preprocess.get("rectified")),
+            "consensus_frames": int(self.consensus.get("n_frames", 1) or 1),
             "order_id": str(self.provenance.payload.get("id", "")) if self.provenance.payload else "",
             "llm_status": self.llm.get("status", ""),
             "llm_verdict": self.llm.get("verdict", ""),

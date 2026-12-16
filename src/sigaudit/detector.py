@@ -158,14 +158,58 @@ class SignatureDetector:
         self._sahi_model: Any = None
 
     @staticmethod
-    def _enhance_variants(img: np.ndarray) -> dict[str, np.ndarray]:
-        """暗光/彩色纸面的简化增强：灰度、取 BGR 最大通道，几何位置保持不变。"""
+    def _enhance_variants(img: np.ndarray, closeup: bool = False) -> dict[str, np.ndarray]:
+        """低置信画面的简化增强（几何位置不变）。
+
+        灰度、最大通道、反锐化掩模用于真实拍照/摄像头的低对比画面；
+        特写还会加入伽马提亮和 LAB 自动对比度，针对摄像头自动曝光偏暗时
+        签名框时有时无的问题。只有低置信/特写失败时才尝试，且要求几何一致。
+        """
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
         maxbgr = np.max(img, axis=2)
-        return {
+        blur = cv2.GaussianBlur(img, (0, 0), 3)
+        sharp = cv2.addWeighted(img, 2.2, blur, -1.2, 0)
+        variants = {
             "gray": cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR),
             "maxbgr": cv2.cvtColor(maxbgr.astype(np.uint8), cv2.COLOR_GRAY2BGR),
+            "unsharp": sharp,
         }
+        if closeup:
+            # gamma=0.5：提亮暗部；auto-contrast：按亮度分布拉伸，二者都不改几何
+            gamma = cv2.LUT(img, np.array(
+                [((i / 255.0) ** 0.5) * 255 for i in range(256)], dtype=np.uint8))
+            lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB)
+            l, a, b = cv2.split(lab)
+            l = cv2.normalize(l, None, 0, 255, cv2.NORM_MINMAX)
+            autocontrast = cv2.cvtColor(cv2.merge([l, a, b]), cv2.COLOR_LAB2BGR)
+            variants["gamma"] = gamma
+            variants["autocontrast"] = autocontrast
+        return variants
+
+    def _closeup_rescue(self, img: np.ndarray) -> list[Detection]:
+        """特写低光而且整图没有任何候选时的兜底：多增强视图一致才接受。"""
+        variants = self._enhance_variants(img, closeup=True)
+        found: list[tuple[str, Detection]] = []
+        for name, view in variants.items():
+            dets = [d for d in self._parse(self._predict(view)[0], source=f"{name}:{Path(self.weights).stem}")
+                    if d.area >= self.min_area]
+            if dets:
+                found.append((name, max(dets, key=lambda d: d.score)))
+        if len(found) < 2:
+            return []
+        best: tuple[tuple[float, float], Detection, str] | None = None
+        for name, cand in found:
+            support = sum(1 for _, other in found if box_iou(cand.box, other.box) > 0.4)
+            if support < 2:
+                continue
+            key = (float(support), float(cand.score))
+            if best is None or key > best[0]:
+                best = (key, cand, name)
+        if best is None:
+            return []
+        _, winner, _ = best
+        winner.source = f"rescue:{winner.source}"
+        return [winner]
 
     # ------------------------------------------------------------------ 后端
     def _sahi_active(self, shape: tuple[int, int]) -> bool:
@@ -211,7 +255,7 @@ class SignatureDetector:
         return out
 
     # ------------------------------------------------------------ 推理入口
-    def detect(self, image: str | Path | np.ndarray) -> Stage1Result:
+    def detect(self, image: str | Path | np.ndarray, closeup: bool = False) -> Stage1Result:
         t0 = time.perf_counter()
         img = _load_image(image)
         h, w = img.shape[:2]
@@ -224,9 +268,19 @@ class SignatureDetector:
         else:
             dets = self._detect_native(img)
 
+        enhanced = False
+        # 特写低光兜底：自动曝光偏暗时，单帧可能完全检测不到签名。用多种
+        # 亮度/对比度增强视图再推理，至少两个视图给出同一个框才接受，避免误检。
+        if closeup and not dets:
+            mean_luma = float(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).mean())
+            if mean_luma < 120.0:
+                rescued = self._closeup_rescue(img)
+                if rescued:
+                    dets = rescued
+                    enhanced = True
+
         # 低置信增强兜底：真实手写拍照时，灰度/最大通道往往比彩色图更稳。
         # 只替换"同一目标"的检测（高置信且与原框有重叠），避免换到背景上的错误目标。
-        enhanced = False
         # 零检测兜底：红/彩笔签名在彩色图上可能完全低于置信度阈值，
         # 但灰度图上能稳定检出（实测见 README 多方会签示例）。
         # 原 enhance_below 分支要求 dets 非空，因此零检测时不会触发。
@@ -249,7 +303,7 @@ class SignatureDetector:
                 base_best = max(dets, key=lambda d: d.score)
                 best_dets: list[Detection] | None = None
                 best_top = top0
-                for name, view in self._enhance_variants(img).items():
+                for name, view in self._enhance_variants(img, closeup=closeup).items():
                     alt = self._parse(self._predict(view)[0], source=f"{name}:{Path(self.weights).stem}")
                     alt = [d for d in alt if d.area >= self.min_area]
                     if not alt:

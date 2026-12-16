@@ -14,9 +14,14 @@
     GET  /api/health            模型与流水线状态
     GET  /api/samples           示例回单列表（带真值标签）
     GET  /sample/<name>         示例回单图片
-    POST /api/audit             审核一张图
+    POST /api/audit             审核一张图（可带 rectify/source/template/position）
          multipart: file=<图片>           （上传）
          application/json: {"sample": "syn_00010.jpg"}  （示例库）
+    POST /api/precheck          摄像头低分辨率预检（边缘/质量/二维码/低置信门控）
+    POST /api/camera/frame      摄像头滚动窗口：每提交 1 帧，返回最近连续 3 帧的综合结果
+    POST /api/audit_consensus   一次性提交 2~4 帧做综合（批处理/离线补传/调试）
+    POST /api/jobs              批量/多页 PDF 异步任务，返回 job_id
+    GET  /api/jobs/<id>         轮询任务进度与结果
 
 返回 JSON 同时包含扁平字段（兼容旧用法）与分层结构（detections / slot / quality / timings）。
 """
@@ -27,11 +32,15 @@ import base64
 import cgi
 import json
 import mimetypes
+import queue
 import random
 import sys
 import threading
+import time
 import traceback
-from collections import OrderedDict
+import uuid
+from collections import OrderedDict, deque
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
@@ -43,7 +52,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from sigaudit.config import PipelineConfig  # noqa: E402
+from sigaudit.consensus import combine as combine_frames  # noqa: E402
 from sigaudit.decision import REASON_TEXT, VERDICT_TEXT, explain  # noqa: E402
+from sigaudit.pdf import is_pdf, render_pdf_pages  # noqa: E402
 from sigaudit.pipeline import SignatureAuditPipeline  # noqa: E402
 from sigaudit.utils import annotate  # noqa: E402
 
@@ -57,6 +68,12 @@ SAMPLE_ROOTS = [
     (ROOT / "data" / "issued", ROOT / "data" / "issued" / "images"),
 ]
 MAX_UPLOAD = 25 * 1024 * 1024
+MAX_JOB_UPLOAD = 300 * 1024 * 1024
+MAX_FRAME_UPLOAD = 80 * 1024 * 1024
+MAX_BATCH_FILES = 100
+MAX_PDF_PAGES = 200
+JOB_MAX_KEEP = 50
+JOB_MAX_PAGES = 250
 
 PIPE: SignatureAuditPipeline | None = None
 CFG: PipelineConfig | None = None
@@ -64,6 +81,169 @@ SAMPLES: list[dict] = []
 META: dict[str, dict] = {}
 SAMPLE_PATHS: dict[str, Path] = {}
 LOCK = threading.Lock()
+
+# ---------------------------------------------------------------- 批处理任务队列
+# 推理模型常驻且非线程安全；用单后台 worker + 队列把 HTTP 请求和重推理解耦，
+# 前端轮询进度，不会因为一批回单而阻塞或 HTTP 超时。
+@dataclass
+class BatchJob:
+    id: str
+    created: float
+    status: str = "queued"          # queued | running | done | error
+    total: int = 0
+    processed: int = 0
+    results: list[dict] = field(default_factory=list)
+    errors: list[dict] = field(default_factory=list)
+    error: str = ""
+    inputs: list[tuple[str, bytes]] = field(default_factory=list)
+    options: dict = field(default_factory=dict)
+
+
+class BadRequest(Exception):
+    pass
+
+
+class NotFound(Exception):
+    pass
+
+
+class ServiceUnavailable(Exception):
+    pass
+
+
+JOBS: "OrderedDict[str, BatchJob]" = OrderedDict()
+JOB_Q: "queue.Queue[str | None]" = queue.Queue()
+JOB_LOCK = threading.Lock()
+JOB_THREAD: threading.Thread | None = None
+
+
+def prune_jobs() -> None:
+    finished = [jid for jid, j in JOBS.items() if j.status in ("done", "error")]
+    while len(JOBS) >= JOB_MAX_KEEP and finished:
+        JOBS.pop(finished.pop(0), None)
+
+
+def submit_job(inputs: list[tuple[str, bytes]], options: dict) -> BatchJob:
+    job = BatchJob(id=uuid.uuid4().hex[:12], created=time.time(), inputs=inputs, options=options)
+    with JOB_LOCK:
+        prune_jobs()
+        JOBS[job.id] = job
+    JOB_Q.put(job.id)
+    return job
+
+
+def _job_state(job: BatchJob) -> dict:
+    with JOB_LOCK:
+        data = {
+            "job_id": job.id, "status": job.status, "total": job.total,
+            "processed": job.processed, "error": job.error,
+            "errors": list(job.errors),
+        }
+        if job.status == "done":
+            data["results"] = list(job.results)
+        return data
+
+
+def _run_job(job_id: str) -> None:
+    global PIPE
+    with JOB_LOCK:
+        job = JOBS.get(job_id)
+        if job is None:
+            return
+        job.status = "running"
+    try:
+        if PIPE is None:
+            raise ServiceUnavailable("模型尚未加载")
+        items: list[tuple[str, np.ndarray]] = []
+        errors: list[dict] = []
+        remaining = JOB_MAX_PAGES
+        for name, data in job.inputs:
+            if is_pdf(name):
+                try:
+                    pages = render_pdf_pages(data, name=name, dpi=200, max_pages=max(1, remaining))
+                except Exception as exc:  # noqa: BLE001
+                    errors.append({"name": name, "error": str(exc)})
+                    continue
+                if len(pages) >= remaining:
+                    errors.append({"name": name, "error": f"PDF 超过总页数上限（{JOB_MAX_PAGES} 页）"})
+                for pno, img in pages:
+                    items.append((f"{name} · 第{pno}页", img))
+                    remaining -= 1
+                    if remaining <= 0:
+                        break
+            else:
+                img = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+                if img is None:
+                    errors.append({"name": name, "error": "无法解码图片"})
+                else:
+                    items.append((name, img))
+            if remaining <= 0:
+                break
+        with JOB_LOCK:
+            job.total = len(items) + len(errors)
+            job.errors = errors
+        opt = job.options
+        for name, img in items:
+            with LOCK:
+                res = PIPE.run(img, template=opt.get("template") or None,
+                               image_name=name, position_method=opt.get("position"),
+                               rectify=bool(opt.get("rectify")),
+                               closeup=bool(opt.get("closeup")))
+            payload = build_payload(res, img, name=name, with_annotated=bool(opt.get("annotated", True)))
+            payload["source"] = opt.get("source") or ""
+            with JOB_LOCK:
+                job.results.append(payload)
+                job.processed += 1
+        with JOB_LOCK:
+            job.processed = job.total
+            job.status = "done"
+            job.inputs = []  # 释放上传字节
+    except Exception as exc:  # noqa: BLE001
+        traceback.print_exc()
+        with JOB_LOCK:
+            job.error = str(exc)
+            job.status = "error"
+            job.processed = job.total
+
+
+def _job_worker_loop() -> None:
+    while True:
+        job_id = JOB_Q.get()
+        if job_id is None:
+            return
+        try:
+            _run_job(job_id)
+        finally:
+            JOB_Q.task_done()
+
+
+def start_job_worker() -> None:
+    global JOB_THREAD
+    if JOB_THREAD is not None and JOB_THREAD.is_alive():
+        return
+    JOB_THREAD = threading.Thread(target=_job_worker_loop, name="sigaudit-batch", daemon=True)
+    JOB_THREAD.start()
+
+
+# ---------------------------------------------------------------- 摄像头滚动窗口
+# 每个浏览器会话只保留最近 3 帧的审核结果（不含原图）。上限 50 个会话，
+# 按最近使用顺序淘汰，避免长期运行时无限增长。
+CAMERA_WINDOW = 3
+CAMERA_SESSION_MAX = 50
+CAMERA_SESSIONS: "OrderedDict[str, deque]" = OrderedDict()
+CAMERA_LOCK = threading.Lock()
+
+
+def append_camera_frame(sid: str, result: "AuditResult") -> list["AuditResult"]:
+    with CAMERA_LOCK:
+        frames = CAMERA_SESSIONS.pop(sid, None)
+        if frames is None:
+            frames = deque(maxlen=CAMERA_WINDOW)
+        frames.append(result)
+        CAMERA_SESSIONS[sid] = frames
+        while len(CAMERA_SESSIONS) > CAMERA_SESSION_MAX:
+            CAMERA_SESSIONS.popitem(last=False)
+        return list(frames)
 
 
 # ---------------------------------------------------------------- 元数据 / 真值
@@ -179,7 +359,8 @@ def _r(v, nd: int = 4) -> float:
 
 
 def build_payload(res, img: np.ndarray, *, name: str, image_url: str | None = None,
-                  gt: dict | None = None, with_annotated: bool = True) -> dict:
+                  gt: dict | None = None, with_annotated: bool = True,
+                  source: str | None = None) -> dict:
     s1, s2, s3 = res.stage1, res.stage2, res.stage3
     h, w = img.shape[:2]
     m = s3.metrics
@@ -311,6 +492,9 @@ def build_payload(res, img: np.ndarray, *, name: str, image_url: str | None = No
             "bbox": [_r(v, 1) for v in res.provenance.bbox] if res.provenance.bbox else None,
         },
         "llm": res.llm,
+        "preprocess": res.preprocess,
+        "consensus": res.consensus,
+        "source": source or "",
         "annotated": annotated,
         "gt": gt,
         "summary": row,
@@ -351,7 +535,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_file(STATIC_DIR / "index.html")
                 return
             if path in ("/camera", "/camera.html"):
-                self._send_file(STATIC_DIR / "camera.html")
+                # 统一前端：/camera 与首页共用同一份 index.html，由前端切换视图。
+                self._send_file(STATIC_DIR / "index.html")
                 return
             if path.startswith("/static/"):
                 rel = unquote(path[len("/static/"):])
@@ -368,6 +553,7 @@ class Handler(BaseHTTPRequestHandler):
                     "grader": PIPE.grader.backend if PIPE else "",
                     "sahi": str(CFG.detector.use_sahi) if CFG else "",
                     "samples": len(SAMPLES),
+                    "jobs": len(JOBS),
                 })
                 return
             if path == "/api/samples":
@@ -389,6 +575,15 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 self._send_file(target, cache=True)
                 return
+            if path.startswith("/api/jobs/"):
+                job_id = path[len("/api/jobs/"):].strip("/")
+                with JOB_LOCK:
+                    job = JOBS.get(job_id)
+                if job is None:
+                    self._err("job not found", 404)
+                    return
+                self._json(_job_state(job))
+                return
             self._err("not found", 404)
         except (BrokenPipeError, ConnectionResetError):
             return
@@ -396,107 +591,267 @@ class Handler(BaseHTTPRequestHandler):
             traceback.print_exc()
             self._err(str(exc), 500)
 
+    # ---------------------------------------------------------- 请求解析
+    def _read_json(self):
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        if length > MAX_UPLOAD:
+            raise BadRequest("请求过大")
+        raw = self.rfile.read(length) if length else b"{}"
+        try:
+            return json.loads(raw or b"{}")
+        except Exception as exc:  # noqa: BLE001
+            raise BadRequest("JSON 解析失败: " + str(exc))
+
+    def _form(self, max_bytes: int):
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        if length > max_bytes:
+            raise BadRequest(f"上传过大（>{max_bytes // (1024 * 1024)}MB）")
+        ctype = self.headers.get("Content-Type", "")
+        if not ctype.startswith("multipart/form-data"):
+            raise BadRequest("不支持的 Content-Type")
+        return cgi.FieldStorage(
+            fp=self.rfile, headers=self.headers,
+            environ={"REQUEST_METHOD": "POST", "CONTENT_TYPE": ctype,
+                     "CONTENT_LENGTH": str(length)},
+        )
+
+    def _form_files(self, form) -> list[tuple[str, bytes]]:
+        files: list[tuple[str, bytes]] = []
+        for item in list(getattr(form, "list", None) or []):
+            filename = getattr(item, "filename", None)
+            if not filename:
+                continue
+            try:
+                data = item.file.read()
+            except Exception:  # noqa: BLE001
+                continue
+            files.append((Path(filename).name, data))
+        return files
+
+    @staticmethod
+    def _flag(value, default: bool = False) -> bool:
+        if value is None:
+            return default
+        return str(value).lower() not in ("0", "false", "no", "off", "")
+
+    def _img(self, data: bytes) -> np.ndarray:
+        img = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if img is None:
+            raise BadRequest("无法解码图片")
+        return img
+
+    @staticmethod
+    def _hint_box(value) -> tuple[float, float, float, float] | None:
+        if not value:
+            return None
+        try:
+            vals = [float(v) for v in str(value).split(",")]
+        except Exception:  # noqa: BLE001
+            return None
+        if len(vals) != 4:
+            return None
+        x1, y1, x2, y2 = vals
+        if not (0.0 <= x1 < x2 <= 1.0 and 0.0 <= y1 < y2 <= 1.0):
+            return None
+        return x1, y1, x2, y2
+
+    @staticmethod
+    def _req_options(form_or_body) -> dict:
+        if hasattr(form_or_body, "getvalue"):
+            get = lambda k, d=None: form_or_body.getvalue(k, d)
+        else:
+            get = lambda k, d=None: form_or_body.get(k, d)
+        template = get("template")
+        position = get("position")
+        if position not in ("template", "layout", "none", None, ""):
+            raise BadRequest("position 必须是 template/layout/none")
+        return {
+            "template": None if (not template or template == "auto") else template,
+            "position": position or None,
+            "rectify": Handler._flag(get("rectify"), False),
+            "source": get("source", "") or "",
+            "annotated": Handler._flag(get("annotated"), True),
+            "closeup": Handler._flag(get("closeup"), False),
+        }
+
+    @staticmethod
+    def _form_upload(form, key: str):
+        if key not in form:
+            return None
+        item = form[key]
+        if isinstance(item, list):
+            item = item[0]
+        return Path(getattr(item, "filename", "upload") or "upload").name, item.file.read()
+
+    # ---------------------------------------------------------- 路由
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
-        if path != "/api/audit":
-            self._err("not found", 404)
-            return
         try:
-            ctype = self.headers.get("Content-Type", "")
-            image = None
-            image_name = "upload"
-            sample_name = None
-            gt = None
-            template_req = None
-            meta_template = None
-            position_req = None
-            with_annotated = True
-
-            if ctype.startswith("application/json"):
-                length = int(self.headers.get("Content-Length", "0"))
-                raw = self.rfile.read(length) if length else b"{}"
-                body = json.loads(raw or b"{}")
-                sample_name = body.get("sample")
-                template_req = body.get("template")
-                position_req = body.get("position")
-                if "annotated" in body:
-                    with_annotated = bool(body.get("annotated"))
-                if not sample_name:
-                    self._err("请求缺少 file 或 sample 字段")
-                    return
-                if sample_name not in SAMPLE_PATHS:
-                    self._err("sample 不存在", 404)
-                    return
-                data = SAMPLE_PATHS[sample_name].read_bytes()
-                image = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
-                image_name = sample_name
-                gt = expected_gt(META[sample_name])
-                meta_template = META[sample_name].get("template")
-            elif ctype.startswith("multipart/form-data"):
-                if int(self.headers.get("Content-Length", "0")) > MAX_UPLOAD:
-                    self._err("图片过大（>25MB）", 413)
-                    return
-                form = cgi.FieldStorage(fp=self.rfile, headers=self.headers,
-                                        environ={"REQUEST_METHOD": "POST",
-                                                 "CONTENT_TYPE": ctype,
-                                                 "CONTENT_LENGTH": self.headers.get("Content-Length", "0")})
-                if "file" not in form:
-                    self._err("缺少 file 字段")
-                    return
-                if "template" in form:
-                    template_req = form.getvalue("template")
-                if "position" in form:
-                    position_req = form.getvalue("position")
-                if "annotated" in form:
-                    with_annotated = str(form.getvalue("annotated")).lower() not in ("0", "false", "no", "")
-                item = form["file"]
-                data = item.file.read()
-                image = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
-                image_name = Path(getattr(item, "filename", "upload") or "upload").name
-            elif ctype.startswith("application/x-www-form-urlencoded"):
-                length = int(self.headers.get("Content-Length", "0"))
-                form = parse_qs(self.rfile.read(length).decode("utf-8", "ignore"))
-                sample_name = (form.get("sample") or [None])[0]
-                if not sample_name or sample_name not in SAMPLE_PATHS:
-                    self._err("sample 不存在", 404)
-                    return
-                data = SAMPLE_PATHS[sample_name].read_bytes()
-                image = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
-                image_name = sample_name
-                gt = expected_gt(META[sample_name])
-                meta_template = META[sample_name].get("template")
-                template_req = (form.get("template") or [None])[0]
-                position_req = (form.get("position") or [None])[0]
-                with_annotated = (form.get("annotated") or ["1"])[0].lower() not in ("0", "false", "no", "")
+            if path == "/api/audit":
+                self._post_audit()
+            elif path == "/api/precheck":
+                self._post_precheck()
+            elif path == "/api/camera/frame":
+                self._post_camera_frame()
+            elif path == "/api/audit_consensus":
+                self._post_consensus()
+            elif path == "/api/jobs":
+                self._post_job()
             else:
-                self._err("不支持的 Content-Type")
-                return
-
-            if image is None:
-                self._err("无法解码图片")
-                return
-            if PIPE is None or CFG is None:
-                self._err("模型尚未加载", 503)
-                return
-
-            template = None
-            if template_req and template_req != "auto":
-                template = template_req
-            elif meta_template:
-                template = meta_template
-            position_method = position_req if position_req in ("template", "layout", "none") else None
-            with LOCK:
-                res = PIPE.run(image, template=template, image_name=image_name,
-                               position_method=position_method)
-
-            payload = build_payload(res, image, name=image_name, gt=gt,
-                                    with_annotated=with_annotated)
-            self._json(payload)
+                raise NotFound("not found")
         except (BrokenPipeError, ConnectionResetError):
             return
+        except BadRequest as exc:
+            self._err(str(exc), 400)
+        except NotFound as exc:
+            self._err(str(exc), 404)
+        except ServiceUnavailable as exc:
+            self._err(str(exc), 503)
         except Exception as exc:  # noqa: BLE001
             traceback.print_exc()
             self._err(str(exc), 500)
+
+    def _post_audit(self) -> None:
+        ctype = self.headers.get("Content-Type", "")
+        image = None
+        image_name = "upload"
+        gt = None
+        meta_template = None
+        opts = {"template": None, "position": None, "rectify": False, "source": "", "annotated": True}
+        if ctype.startswith("application/json"):
+            body = self._read_json()
+            opts.update(self._req_options(body))
+            sample_name = body.get("sample")
+            if not sample_name:
+                raise BadRequest("请求缺少 file 或 sample 字段")
+            if sample_name not in SAMPLE_PATHS:
+                raise NotFound("sample 不存在")
+            data = SAMPLE_PATHS[sample_name].read_bytes()
+            image_name = sample_name
+            gt = expected_gt(META[sample_name])
+            meta_template = META[sample_name].get("template")
+        elif ctype.startswith("multipart/form-data"):
+            form = self._form(MAX_UPLOAD)
+            opts.update(self._req_options(form))
+            up = self._form_upload(form, "file")
+            if up is None:
+                raise BadRequest("缺少 file 字段")
+            image_name, data = up
+            if is_pdf(image_name):
+                raise BadRequest("单张接口不支持 PDF；多页 PDF 请用批量入口 /api/jobs")
+        elif ctype.startswith("application/x-www-form-urlencoded"):
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            form = parse_qs(self.rfile.read(length).decode("utf-8", "ignore"))
+            flat = {k: v[0] for k, v in form.items() if v}
+            opts.update(self._req_options(flat))
+            sample_name = flat.get("sample")
+            if not sample_name or sample_name not in SAMPLE_PATHS:
+                raise NotFound("sample 不存在")
+            data = SAMPLE_PATHS[sample_name].read_bytes()
+            image_name = sample_name
+            gt = expected_gt(META[sample_name])
+            meta_template = META[sample_name].get("template")
+        else:
+            raise BadRequest("不支持的 Content-Type")
+
+        if image is None:
+            image = self._img(data)
+        if PIPE is None or CFG is None:
+            raise ServiceUnavailable("模型尚未加载")
+        template = opts.get("template") or meta_template
+        position_method = opts.get("position")
+        with LOCK:
+            res = PIPE.run(image, template=template, image_name=image_name,
+                           position_method=position_method, rectify=opts["rectify"],
+                           closeup=bool(opts.get("closeup")))
+        payload = build_payload(res, image, name=image_name, gt=gt,
+                                with_annotated=opts["annotated"], source=opts.get("source"))
+        self._json(payload)
+
+    def _post_precheck(self) -> None:
+        form = self._form(MAX_UPLOAD)
+        up = self._form_upload(form, "file")
+        if up is None:
+            raise BadRequest("缺少 file 字段")
+        image_name, data = up
+        if is_pdf(image_name):
+            raise BadRequest("预检接口不支持 PDF")
+        image = self._img(data)
+        if PIPE is None:
+            raise ServiceUnavailable("模型尚未加载")
+        with LOCK:
+            payload = PIPE.precheck(image)
+        self._json(payload)
+
+    def _post_camera_frame(self) -> None:
+        """滚动窗口：每请求一帧，窗口 = 最近连续 3 帧；不足 3 帧返回 sampling。"""
+        form = self._form(MAX_UPLOAD)
+        up = self._form_upload(form, "file")
+        if up is None:
+            raise BadRequest("缺少 file 字段")
+        image_name, data = up
+        if is_pdf(image_name):
+            raise BadRequest("摄像头帧接口不支持 PDF")
+        image = self._img(data)
+        if PIPE is None:
+            raise ServiceUnavailable("模型尚未加载")
+        sid = str(form.getvalue("session") or "").strip()[:128] or uuid.uuid4().hex
+        hint = self._hint_box(form.getvalue("hint"))
+        with LOCK:
+            res = PIPE.run(image, image_name=image_name, closeup=True, hint_box=hint)
+        frames = append_camera_frame(sid, res)
+        if len(frames) < CAMERA_WINDOW:
+            self._json({"session_id": sid, "sampling": True,
+                        "n_frames": len(frames), "window": CAMERA_WINDOW})
+            return
+        best = combine_frames(frames)
+        payload = build_payload(best, image, name=image_name,
+                                with_annotated=self._flag(form.getvalue("annotated"), True),
+                                source=form.getvalue("source") or "")
+        payload["session_id"] = sid
+        payload["window"] = {"size": CAMERA_WINDOW, "filled": len(frames), "rolling": True}
+        self._json(payload)
+
+    def _post_consensus(self) -> None:
+        form = self._form(MAX_FRAME_UPLOAD)
+        files = self._form_files(form)
+        if not files:
+            raise BadRequest("缺少 frames/file 字段")
+        if len(files) > 4:
+            raise BadRequest("多帧投票最多支持 4 帧")
+        if any(is_pdf(n) for n, _ in files):
+            raise BadRequest("多帧接口不支持 PDF，请用 /api/jobs")
+        if PIPE is None:
+            raise ServiceUnavailable("模型尚未加载")
+        opts = self._req_options(form)
+        frames = [self._img(data) for _, data in files]
+        with LOCK:
+            results = [PIPE.run(img, template=opts.get("template"), image_name=name,
+                                position_method=opts.get("position"), rectify=opts["rectify"],
+                                closeup=bool(opts.get("closeup")))
+                       for (name, _), img in zip(files, frames)]
+        best = combine_frames(results)
+        selected_idx = int(best.consensus.get("selected_frame", 0))
+        best.consensus["frame_names"] = [n for n, _ in files]
+        payload = build_payload(best, frames[selected_idx], name=files[selected_idx][0],
+                                with_annotated=opts["annotated"], source=opts.get("source"))
+        self._json(payload)
+
+    def _post_job(self) -> None:
+        form = self._form(MAX_JOB_UPLOAD)
+        files = self._form_files(form)
+        if not files:
+            raise BadRequest("缺少 file/files 字段")
+        if len(files) > MAX_BATCH_FILES:
+            raise BadRequest(f"单个任务最多 {MAX_BATCH_FILES} 个文件")
+        total = sum(len(data) for _, data in files)
+        if total > MAX_JOB_UPLOAD:
+            raise BadRequest("批量上传过大")
+        if PIPE is None:
+            raise ServiceUnavailable("模型尚未加载")
+        opts = self._req_options(form)
+        job = submit_job(files, opts)
+        self._json({"job_id": job.id, "status": job.status, "total": len(files)}, 202)
 
     # -------------------------------------------------------- 文件响应
     def _send_file(self, path: Path, cache: bool = False) -> None:
@@ -528,6 +883,7 @@ def main() -> int:
     _ = PIPE.detector  # 预热：提前加载检测权重
     _ = PIPE.grader    # 预热：提前加载质量分类器
     _ = PIPE.position  # 预热：模板库
+    start_job_worker()
     META = load_meta()
     SAMPLE_PATHS.clear()
     for root, img_dir in SAMPLE_ROOTS:

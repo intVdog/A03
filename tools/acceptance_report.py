@@ -76,7 +76,13 @@ def _rows() -> list[dict]:
     e2e = bench.get("end_to_end", {})
     add("单张推理耗时（CPU，均值，含防伪码）", "满足批量处理", f"{e2e.get('mean_ms')} ms",
         "outputs/benchmark_pt.json", (e2e.get("mean_ms") or 9999) < 1000)
+    add("P95 延迟（CPU，含防伪码）", "≤ 1000 ms", f"{e2e.get('p95_ms')} ms",
+        "outputs/benchmark_pt.json", (e2e.get("p95_ms") or 9999) < 1000)
     add("吞吐", "—", f"{bench.get('throughput_img_per_s')} 张/秒", "outputs/benchmark_pt.json")
+    cost = bench.get("cost_per_image_cny")
+    add("单票推理成本（按 CPU ¥%s/小时估算）" % bench.get("cpu_cost_per_hour_cny", 2.0),
+        "—", f"¥{cost}/张（约 ¥{bench.get('cost_per_1000_images_cny')}/千张）" if cost is not None else "—",
+        "outputs/benchmark_pt.json")
     add("模型大小（检测 + 质量，PyTorch）", "轻量",
         f"{_size('weights/signature_yolo_best.pt')} MB + {_size('weights/quality_mobilenetv3s.pt')} MB",
         "weights/")
@@ -84,7 +90,26 @@ def _rows() -> list[dict]:
         f"检测 {export.get('detector', {}).get('size_mb')} MB / 质量 {export.get('quality', {}).get('size_mb')} MB",
         "outputs/export_report.json",
         bool(export.get("detector", {}).get("onnx")))
-    add("批量审核", "支持", "scripts/run_audit.py --input <目录>；Web 批量上传", "—")
+    add("统一前端 / 一键启动", "支持",
+        "./start.sh；同一页面内切换上传审核与实时摄像头", "start.sh / app/static/index.html")
+    add("批量审核", "支持",
+        "CLI 多进程 scripts/run_audit.py（图片/目录/多页 PDF）；Web 异步任务 + 批量队列", "—")
+    add("输入入口", "扫描仪 / 高拍仪 / 手机拍照 / 多页 PDF",
+        "Web 支持图片/PDF/批量；摄像头页支持实时特写与最新 3 帧滚动；CLI 支持目录/PDF", "—")
+    add("拍照端采集优化", "支持",
+        "自动纸张边缘与透视校正、反光/阴影/空白/对焦检查、低分辨率预检、二维码区域放大、最新 3 帧滚动采样", "—")
+    add("低置信流程优化", "支持",
+        "低分辨率预检先查二维码/空白，不通过时跳过重型签名检测；无码或空白帧不反复跑完整流水线", "—")
+    add("多帧一致性", "支持",
+        "Web 摄像头持续提交高清帧，服务端每次滑动窗口到最近连续 3 帧，逐帧完整审核后取判定最佳帧；签名多数保护保留；前端显示窗口帧和逐帧状态", "—")
+    add("实时签名特写识别精度", "固定特写",
+        "实时检测仅签名栏特写：跳过局部画面无意义的整页位置校验，质量分级采用多 ROI 裁切 TTA（明确通过时提前退出）；"
+        "低光多视图救援、预检签名框 ROI 复核；12 张特写帧全部合格（旧整页位置校验仅 8/12），检测与二维码均 12/12；"
+        "擦除签名+旧框提示不误检", "tools/closeup_test.py")
+    add("离线队列 / 断网续传", "支持",
+        "IndexedDB 持久化待传任务（批处理保存 job_id 续传），联网后自动补传", "—")
+    add("模型更新回归", "重新校准 + 回归",
+        "tools/fit_calibration.py；tools/regression_check.py（可选 --refit）", "—")
     add("多类别输出", "有签名/无签名/合格/不合格",
         "category 字段（无签名/合格/不合格/待人工）+ has_signature", "—")
     add("标注工具支持", "LabelImg / LabelStudio",

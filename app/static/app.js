@@ -14,7 +14,18 @@
     showBoxes: true,
     showSlot: true,
     template: 'auto',
+    source: 'phone',
+    rectify: true,
+    previewAnnotated: false,
   };
+
+  const SOURCE_HINT = {
+    phone: '手机拍照：上传照片即可；现场实时取景请点顶部「实时摄像头」',
+    scanner: '扫描仪：上传扫描的 JPG/PDF；默认不做透视校正',
+    overhead: '高拍仪：上传高拍仪导出的图片/PDF；默认自动裁边校正',
+    pdf: '多页 PDF：选择 PDF 后会按页拆分，逐页审核',
+  };
+  const isPdfName = (name) => /\.pdf$/i.test(name || '');
 
   const STATUS_TEXT = {
     pass: '通过', fail: '不通过', uncertain: '待人工', skipped: '跳过',
@@ -57,6 +68,47 @@
     const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
     applyTheme(next);
     try { localStorage.setItem('sigaudit.theme', next); } catch (e) { /* 忽略 */ }
+  }
+
+  // ------------------------------------------------------------ 视图切换（上传审核 / 实时摄像头）
+  function isCameraPath() {
+    return location.pathname === '/camera' || location.pathname === '/camera.html' || location.hash === '#camera';
+  }
+
+  function setView(view, push = false) {
+    const cam = view === 'camera';
+    const auditView = $('#auditView');
+    const cameraView = $('#cameraView');
+    if (!auditView || !cameraView) return;
+    auditView.hidden = cam;
+    cameraView.hidden = !cam;
+    const link = $('#viewSwitchLink');
+    if (link) {
+      link.textContent = cam ? '返回审核' : '实时摄像头';
+      link.href = cam ? '/' : '/camera';
+      link.title = cam ? '返回上传审核' : '切换浏览器实时摄像头';
+      link.classList.toggle('is-current', cam);
+    }
+    document.title = cam ? '实时摄像头检测 · 回单签名审核' : '回单签名审核 · 级联四层';
+    document.body.dataset.view = view;
+    if (!cam) {
+      const stop = $('#camStop');
+      if (stop && !stop.disabled) stop.click();
+    }
+    if (push) history.pushState({ view }, '', cam ? '/camera' : '/');
+  }
+
+  function bindViewSwitch() {
+    const link = $('#viewSwitchLink');
+    if (link) {
+      link.addEventListener('click', (e) => {
+        if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+        e.preventDefault();
+        const cameraView = $('#cameraView');
+        setView(cameraView && !cameraView.hidden ? 'audit' : 'camera', true);
+      });
+    }
+    window.addEventListener('popstate', () => setView(isCameraPath() ? 'camera' : 'audit', false));
   }
 
   // ------------------------------------------------------------ 模型信息
@@ -132,8 +184,10 @@
   }
 
   async function auditSample(s) {
+    S.previewAnnotated = false;
     setImage('/sample/' + encodeURIComponent(s.name), s.name);
     S.batch = [];
+    S.batchIndex = -1;
     $('#batchCard').hidden = true;
     await runAudit({ sample: s.name }, s.gt);
   }
@@ -154,10 +208,17 @@
     return p;
   }
 
+  function isNetworkFailure(err) {
+    return !navigator.onLine || !err || err.name === 'TypeError' ||
+      /failed to fetch|networkerror|load failed/i.test(String(err.message || err));
+  }
+
   async function postFile(file) {
     const fd = new FormData();
     fd.append('file', file);
     fd.append('template', S.template);
+    fd.append('rectify', S.rectify ? '1' : '0');
+    fd.append('source', S.source);
     const res = await fetch('/api/audit', { method: 'POST', body: fd });
     const p = await res.json();
     if (!res.ok || p.error) throw new Error(p.error || `HTTP ${res.status}`);
@@ -173,6 +234,24 @@
       if (fallbackGt && !p.gt) p.gt = fallbackGt;
       renderPayload(p);
     } catch (e) {
+      if (body.file && isNetworkFailure(e) && window.SigQueue) {
+        try {
+          await window.SigQueue.enqueue({
+            kind: 'job',
+            files: [body.file],
+            options: {
+              template: S.template, rectify: S.rectify, annotated: false,
+              source: S.source,
+            },
+          });
+          showLoading(false);
+          S.batch = [];
+          S.batchIndex = -1;
+          $('#batchCard').hidden = true;
+          toast('网络不可用：已保存到离线队列，联网后自动补传');
+          return;
+        } catch (qerr) { /* 队列也不可用时继续报原错误 */ }
+      }
       toast('审核失败：' + e.message);
       showLoading(false);
     }
@@ -505,6 +584,7 @@
   function renderOverlay() {
     const ov = $('#overlay');
     ov.innerHTML = '';
+    if (S.previewAnnotated) return;
     const p = S.payload;
     const img = $('#viewImg');
     if (!p || !p.image || !img.naturalWidth) return;
@@ -603,6 +683,7 @@
       row.addEventListener('click', () => {
         if (!item.payload) return;
         S.batchIndex = i;
+        S.previewAnnotated = !!item.annotatedPreview;
         setImage(item.url, item.name);
         renderPayload(item.payload);
         renderBatch();
@@ -613,45 +694,169 @@
 
   async function handleFiles(fileList) {
     const files = Array.from(fileList).filter((f) =>
-      (f.type && f.type.startsWith('image/')) || /\.(jpe?g|png|bmp|webp|tiff?)$/i.test(f.name));
-    if (!files.length) { toast('请选择图片文件'); return; }
+      (f.type && f.type.startsWith('image/')) || isPdfName(f.name) ||
+      /\.(jpe?g|png|bmp|webp|tiff?)$/i.test(f.name));
+    if (!files.length) { toast('请选择图片或 PDF 文件'); return; }
 
-    if (files.length === 1) {
+    if (files.length === 1 && !isPdfName(files[0].name)) {
       const f = files[0];
       S.batch = [];
       S.batchIndex = -1;
       $('#batchCard').hidden = true;
+      S.previewAnnotated = false;
       setImage(URL.createObjectURL(f), f.name);
       await runAudit({ file: f });
       return;
     }
 
-    S.batch = files.map((f) => ({ file: f, name: f.name, url: URL.createObjectURL(f), status: 'idle', payload: null }));
+    const anyPdf = files.some((f) => isPdfName(f.name));
+    S.batch = files.map((f) => ({
+      file: f,
+      name: f.name,
+      url: isPdfName(f.name) ? '' : URL.createObjectURL(f),
+      status: 'idle',
+      payload: null,
+      annotatedPreview: false,
+    }));
     S.batchIndex = -1;
     $('#batchCard').hidden = false;
     renderBatch();
-    for (let i = 0; i < S.batch.length; i++) {
-      const item = S.batch[i];
-      item.status = 'running';
+    if (!window.SigQueue) {
+      toast('此浏览器不支持离线队列，无法启动批处理');
+      S.batch.forEach((b) => { b.status = 'error'; });
       renderBatch();
-      try {
-        const p = await postFile(item.file);
-        item.payload = p;
-        item.status = p.verdict;
-        S.batchIndex = i;
-        setImage(item.url, item.name);
-        renderPayload(p);
-      } catch (e) {
-        item.status = 'error';
-        toast(`${item.name}：${e.message}`);
-      }
-      renderBatch();
+      return;
     }
+    try {
+      await window.SigQueue.enqueue({
+        kind: 'job',
+        files,
+        options: {
+          template: S.template,
+          rectify: S.rectify,
+          // 图片批次用原始图做预览，不需要 annotated；含 PDF 时按页生成标注预览
+          annotated: anyPdf,
+          source: S.source,
+        },
+      });
+      toast(navigator.onLine ? '已提交后台批处理，完成后自动显示结果'
+        : '网络不可用：已保存到离线队列，联网后自动补传');
+    } catch (e) {
+      S.batch.forEach((b) => { b.status = 'error'; });
+      renderBatch();
+      toast('提交批处理失败：' + e.message);
+    }
+  }
+
+  // ------------------------------------------------------------ 离线队列结果
+  function bindQueue() {
+    if (!window.SigQueue) return;
+    window.SigQueue.onResult((item, payload) => {
+      if (!item || item.kind !== 'job') return;
+      try {
+        if (payload && payload.results) {
+          applyQueuedJob(item, payload);
+        } else if (payload && payload.verdict) {
+          // 摄像头/单张离线任务
+          const files = item.files || [];
+          const f = files[0];
+          const url = f && !isPdfName(f.name) && f.blob ? URL.createObjectURL(f.blob) : (payload.annotated || '');
+          S.previewAnnotated = false;
+          S.batch = [];
+          S.batchIndex = -1;
+          $('#batchCard').hidden = true;
+          if (url) setImage(url, payload.image && payload.image.name ? payload.image.name : 'upload');
+          renderPayload(payload);
+          toast('离线队列补传完成');
+        }
+      } catch (e) {
+        toast('离线结果渲染失败：' + e.message);
+      }
+    });
+    window.SigQueue.onError((item, err) => {
+      toast('离线任务失败：' + (err.message || err));
+    });
+    window.addEventListener('sigqueue:progress', (e) => {
+      const d = e.detail || {};
+      if (S.batch.some((b) => b.status === 'idle' || b.status === 'running') && d.total) {
+        $('#batchHint').textContent = d.status === 'running'
+          ? `后台处理中 ${d.processed}/${d.total}` : '后台排队中';
+      }
+    });
+    window.SigQueue.start();
+  }
+
+  function applyQueuedJob(item, state) {
+    const results = state.results || [];
+    if (!results.length) {
+      toast('离线任务没有返回结果');
+      return;
+    }
+    const files = item.files || [];
+    const urls = new Map();
+    for (const f of files) {
+      if (f && f.blob && !isPdfName(f.name)) urls.set(f.name, URL.createObjectURL(f.blob));
+    }
+    const items = results.map((p) => {
+      const name = (p.image && p.image.name) || '回单';
+      const raw = urls.get(name);
+      if (!raw) p._previewAnnotated = true;
+      return {
+        name,
+        url: raw || p.annotated || '',
+        payload: p,
+        status: p.verdict || 'manual',
+        annotatedPreview: !raw,
+      };
+    });
+    const single = items.length === 1 && files.length === 1;
+    if (single) {
+      S.batch = [];
+      S.batchIndex = -1;
+      $('#batchCard').hidden = true;
+      S.previewAnnotated = items[0].annotatedPreview;
+      if (items[0].url) setImage(items[0].url, items[0].name);
+      renderPayload(items[0].payload);
+      toast('离线队列补传完成');
+      return;
+    }
+    S.batch = items;
+    S.batchIndex = 0;
+    $('#batchCard').hidden = false;
+    renderBatch();
+    const first = S.batch[0];
+    if (first) {
+      S.previewAnnotated = !!first.annotatedPreview;
+      if (first.url) setImage(first.url, first.name);
+      renderPayload(first.payload);
+    }
+    toast(`离线队列补传完成：${items.length} 页`);
   }
 
   // ------------------------------------------------------------ 事件绑定
   function bind() {
     $('#themeBtn').addEventListener('click', toggleTheme);
+
+    const sourceSel = $('#sourceSel');
+    if (sourceSel) {
+      S.source = sourceSel.value || 'phone';
+      const applySource = () => {
+        S.source = sourceSel.value || 'phone';
+        const auto = S.source === 'phone' || S.source === 'overhead';
+        const rect = $('#autoRectify');
+        if (rect) rect.checked = auto;
+        S.rectify = !!auto;
+        const hint = $('#sourceHint');
+        if (hint) hint.textContent = SOURCE_HINT[S.source] || '';
+      };
+      sourceSel.addEventListener('change', applySource);
+      const rect = $('#autoRectify');
+      if (rect) {
+        rect.addEventListener('change', () => { S.rectify = rect.checked; });
+      }
+      // 初始化默认值（手机拍照 → 自动校正）
+      applySource();
+    }
 
     const fileInput = $('#fileInput');
     const dropzone = $('#dropzone');
@@ -718,7 +923,10 @@
     // ?still=1 关闭所有动效（用于截图/录屏，避免抓到过渡中间态）
     if (new URLSearchParams(location.search).has('still')) document.documentElement.classList.add('still');
     initTheme();
+    setView(isCameraPath() ? 'camera' : 'audit', false);
     bind();
+    bindViewSwitch();
+    bindQueue();
     loadHealth();
     await loadTemplates();
     await loadSamples();

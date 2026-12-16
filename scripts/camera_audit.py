@@ -6,7 +6,7 @@
     python scripts/camera_audit.py --source 0
 
     # 1080p 摄像头：让签名栏和防伪码贴近镜头（位置改用版面分析）
-    python scripts/camera_audit.py --source 0 --closeup
+    python scripts/camera_audit.py --source 0
 
     # 手机当网络摄像头（Android "IP Webcam" 等在局域网提供的 MJPEG）
     python scripts/camera_audit.py --source http://192.168.1.23:8080/video
@@ -80,8 +80,8 @@ def pipeline_from_args(args) -> SignatureAuditPipeline:
         cfg.detector.weights = args.weights
     if args.template:
         cfg.position.template = args.template
-    if args.closeup:
-        cfg.position.method = "layout"
+    # 实时摄像头固定为签名栏特写：局部取景没有整页版面，跳过位置校验
+    cfg.position.method = "none"
     if args.no_sahi:
         cfg.detector.use_sahi = False
     return SignatureAuditPipeline(cfg)
@@ -182,7 +182,7 @@ def run_headless(args, pipe, cap, jsonl) -> int:
         read += 1
         if args.stride > 1 and (read - 1) % args.stride != 0:
             continue
-        res = pipe.run(frame)
+        res = pipe.run(frame, closeup=True)
         processed += 1
         print(summary_line(res, processed, read), flush=True)
         write_record(jsonl, res, read)
@@ -238,7 +238,7 @@ def run_display(args, pipe, cap, jsonl) -> int:
                 time.sleep(0.005)
                 continue
             last_id = fid
-            res = pipe.run(frame)
+            res = pipe.run(frame, closeup=True)
             hud = build_hud(frame.shape[1], res)
             with lock:
                 state["res"] = res
@@ -303,10 +303,10 @@ def main() -> int:
     ap.add_argument("--template", default=None, help="指定签名栏模板（默认按配置 auto）")
     ap.add_argument("--no-sahi", action="store_true", help="关闭 SAHI 切片")
     ap.add_argument("--no-provenance", action="store_true", help="关闭防伪码校验（仅调试）")
-    ap.add_argument("--width", type=int, default=3840, help="请求的摄像头宽度（0=不设置；默认尽量取 4K）")
-    ap.add_argument("--height", type=int, default=2160, help="请求的摄像头高度（0=不设置）")
-    ap.add_argument("--closeup", action="store_true",
-                    help="签名栏特写模式：连同防伪码贴近拍，位置改用版面分析（适合 1080p 摄像头）")
+    ap.add_argument("--width", type=int, default=1920, help="请求的摄像头宽度（0=不设置；默认 1080p 特写，兼顾流畅度）")
+    ap.add_argument("--height", type=int, default=1080, help="请求的摄像头高度（0=不设置）")
+    # 保留参数兼容旧脚本；实时摄像头现在固定为签名栏特写
+    ap.add_argument("--closeup", action="store_true", help="兼容旧命令；实时摄像头已固定为签名栏特写")
     ap.add_argument("--no-display", action="store_true", help="不开窗口，只打印/记录结果")
     ap.add_argument("--stride", type=int, default=1, help="no-display 时每 N 帧处理 1 帧")
     ap.add_argument("--max-frames", type=int, default=0, help="最多审核多少帧（0=不限）")
@@ -326,11 +326,8 @@ def main() -> int:
     actual_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
     actual_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
     print(f"[camera] 源={src!r} 配置={args.config} 防伪={'off' if args.no_provenance else 'on'}"
-          f" 模式={'签名栏特写' if args.closeup else '整张回单'}"
-          f" 采集={actual_w}x{actual_h}")
-    if actual_h and actual_h < 1400 and not args.closeup:
-        print("[camera] 提示：画面高度低于 1400px，整张回单时防伪码可能只有约 2 像素/模块；"
-              "建议提高摄像头分辨率，或加 --closeup 让签名栏和防伪码贴近镜头。")
+          f" 模式=签名栏特写 采集={actual_w}x{actual_h}")
+    print("[camera] 提示：实时检测固定为签名栏特写，请让签名栏和防伪码同时清晰入镜，无需拍整张回单。")
     if gui_available(args):
         print("[camera] 窗口按键：q / ESC 退出，s 保存当前截图")
         n = run_display(args, pipe, cap, jsonl)
