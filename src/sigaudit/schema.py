@@ -127,6 +127,82 @@ class Stage3Result:
         return "fail" in (self.clarity, self.completeness)
 
 
+ROLE_TEXT = {
+    "customer": "客户签收",
+    "driver": "司机签字",
+    "signature": "签名",
+}
+
+
+@dataclass
+class SlotResult:
+    """多方会签中的一个签名栏位结果。"""
+
+    index: int = 0
+    role: str = "signature"        # customer | driver | signature | 自定义角色
+    role_label: str = "签名"
+    required: bool = True
+    rect: tuple | None = None      # 栏位像素矩形
+    signed: bool = False
+    position_ok: bool | None = None
+    overlap: float = 0.0
+    box: tuple | None = None       # 分配给该栏位的检测框
+    det_score: float = 0.0
+    quality: Stage3Result = field(default_factory=Stage3Result)
+    reason: str = ""
+
+    @property
+    def quality_pass(self) -> bool:
+        return self.quality.clarity == "pass" and self.quality.completeness == "pass"
+
+    @property
+    def quality_uncertain(self) -> bool:
+        return "uncertain" in (self.quality.clarity, self.quality.completeness)
+
+    @property
+    def quality_fail(self) -> bool:
+        return "fail" in (self.quality.clarity, self.quality.completeness)
+
+
+@dataclass
+class ExtraSignature:
+    """没有分配到空栏位的检测框：重复签或签在栏外。"""
+
+    box: tuple | None = None
+    score: float = 0.0
+    kind: str = "out_of_slot"      # duplicate | out_of_slot
+    slot_index: int | None = None
+    reason: str = ""
+
+
+@dataclass
+class MultiSignResult:
+    """多签名栏（多方会签）核验结果。"""
+
+    enabled: bool = False
+    template: str = ""
+    slots: list[SlotResult] = field(default_factory=list)
+    extras: list[ExtraSignature] = field(default_factory=list)
+    n_required: int = 0
+    n_signed_required: int = 0
+    missing_roles: list[str] = field(default_factory=list)
+    quality_fail_roles: list[str] = field(default_factory=list)
+    quality_uncertain_roles: list[str] = field(default_factory=list)
+    elapsed_ms: float = 0.0
+
+    @property
+    def all_required_signed(self) -> bool:
+        return self.n_required > 0 and self.n_signed_required >= self.n_required
+
+    @property
+    def has_duplicate(self) -> bool:
+        return any(e.kind == "duplicate" for e in self.extras)
+
+    @property
+    def has_out_of_slot(self) -> bool:
+        return any(e.kind == "out_of_slot" for e in self.extras)
+
+
 @dataclass
 class DecisionResult:
     """审核决策层输出。"""
@@ -139,6 +215,10 @@ class DecisionResult:
     def reason_texts(code: str) -> str:
         return {
             "no_signature": "未检测到签名",
+            "missing_signature": "缺少必填签名栏",
+            "missing_signature_customer": "缺少客户签收",
+            "missing_signature_driver": "缺少司机签字",
+            "duplicate_signature": "同一签名栏出现重复签名",
             "position": "签名位置异常（不在签名栏内）",
             "blur": "签名模糊、不清晰",
             "broken": "签名不完整、笔画断裂或缺失",
@@ -171,6 +251,7 @@ class AuditResult:
     stage1: Stage1Result = field(default_factory=Stage1Result)
     stage2: Stage2Result = field(default_factory=Stage2Result)
     stage3: Stage3Result = field(default_factory=Stage3Result)
+    multisign: MultiSignResult = field(default_factory=MultiSignResult)
     provenance: ProvenanceResult = field(default_factory=ProvenanceResult)
     llm: dict[str, Any] = field(default_factory=dict)
     decision: DecisionResult = field(default_factory=DecisionResult)
@@ -192,6 +273,14 @@ class AuditResult:
             "det_score": round(self.stage1.top_score, 4),
             "det_score_raw": round(self.stage1.raw_top_score, 4),
             "n_boxes": len(self.stage1.detections),
+            "multisign": self.multisign.enabled,
+            "n_slots": len(self.multisign.slots),
+            "n_required_signed": self.multisign.n_signed_required,
+            "missing_roles": ";".join(self.multisign.missing_roles),
+            "quality_fail_roles": ";".join(self.multisign.quality_fail_roles),
+            "slot_states": "|".join(
+                f"{s.role}:{'signed' if s.signed else 'unsigned'}" for s in self.multisign.slots
+            ),
             "position": self.stage2.status,
             "overlap": round(self.stage2.overlap, 4),
             "clarity": self.stage3.clarity,

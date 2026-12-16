@@ -36,3 +36,33 @@ templates:
     slots:
       - [0.50, 0.72, 0.96, 0.88]
       - [0.06, 0.72, 0.34, 0.88]
+    roles: [customer, driver]
+    required: [true, true]
+
+  # ---------------------------------------------------------------
+  # 多方会签（客户 + 司机）版式。
+  # slot 坐标与 gen_synthetic_receipts.py 中各 Layout 的
+  # slot / driver_slot 完全一致。单签 auto 版式匹配会跳过这些多栏模板；
+  # 只有当一帧检测到多个签名、且能填满全部必填栏时，才由 pipeline 自动选入。
+  # roles/required 与 slots 一一对应，required=true 的栏位缺签即判不合格。
+  # ---------------------------------------------------------------
+  standard_bottom_dual:
+    slots:
+      - [0.545, 0.760, 0.945, 0.845]
+      - [0.075, 0.760, 0.335, 0.845]
+    roles: [customer, driver]
+    required: [true, true]
+
+  wide_table_dual:
+    slots:
+      - [0.500, 0.800, 0.955, 0.880]
+      - [0.060, 0.800, 0.320, 0.880]
+    roles: [customer, driver]
+    required: [true, true]
+
+  compact_dual:
+    slots:
+      - [0.530, 0.700, 0.950, 0.800]
+      - [0.070, 0.700, 0.330, 0.800]
+    roles: [customer, driver]
+    required: [true, true]

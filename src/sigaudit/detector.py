@@ -107,6 +107,9 @@ class SignatureDetector:
         sahi_min_side: int = 6000,
         fallback_below: float = 0.5,
         enhance_below: float = 0.0,
+        empty_fallback: bool = True,
+        empty_top: float = 0.60,
+        empty_two: float = 0.50,
         calibration: str | Path | dict | None = None,
         overlap: float = 0.35,
         batch_slices: int = 8,
@@ -133,6 +136,10 @@ class SignatureDetector:
         self.fallback_below = fallback_below
         # 低置信/真实拍照场景：再试灰度、BGR 最大通道，取更可信的框（只用于低分图片）
         self.enhance_below = enhance_below
+        # 彩色图零检测兜底（灰度图重试）
+        self.empty_fallback = empty_fallback
+        self.empty_top = empty_top
+        self.empty_two = empty_two
         self._calib = load_calibrator(calibration)
         self.use_sahi = (use_sahi is not False) and slice_wh is not None
         self._adaptive = use_sahi == "auto"
@@ -220,6 +227,22 @@ class SignatureDetector:
         # 低置信增强兜底：真实手写拍照时，灰度/最大通道往往比彩色图更稳。
         # 只替换"同一目标"的检测（高置信且与原框有重叠），避免换到背景上的错误目标。
         enhanced = False
+        # 零检测兜底：红/彩笔签名在彩色图上可能完全低于置信度阈值，
+        # 但灰度图上能稳定检出（实测见 README 多方会签示例）。
+        # 原 enhance_below 分支要求 dets 非空，因此零检测时不会触发。
+        if (not use_sahi) and not dets and self.empty_fallback:
+            gray_view = self._enhance_variants(img)["gray"]
+            alt = self._parse(
+                self._predict(gray_view)[0],
+                source=f"gray:{Path(self.weights).stem}",
+            )
+            alt = [d for d in alt if d.area >= self.min_area]
+            alt_top = max((d.score for d in alt), default=0.0)
+            strong = sum(1 for d in alt if d.score >= self.empty_two)
+            if alt and (alt_top >= self.empty_top or strong >= 2):
+                dets = alt
+                enhanced = True
+
         if (not use_sahi) and dets and self.enhance_below > 0:
             top0 = max(d.score for d in dets)
             if top0 < self.enhance_below:

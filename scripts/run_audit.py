@@ -107,6 +107,19 @@ def main() -> int:
         print(f"阶段3 质量: 清晰度={res.stage3.clarity}({res.stage3.clarity_conf:.3f}) "
               f"完整性={res.stage3.completeness}({res.stage3.completeness_conf:.3f}) "
               f"评分器={res.stage3.grader}")
+        if res.multisign.enabled:
+            print("多方会签:")
+            for s in res.multisign.slots:
+                state = "已签" if s.signed else "未签"
+                detail = ""
+                if s.signed:
+                    detail = (f", 清晰度={s.quality.clarity}({s.quality.clarity_conf:.3f}), "
+                              f"完整性={s.quality.completeness}({s.quality.completeness_conf:.3f})")
+                print(f"  - {s.role_label}({s.role}, {'必填' if s.required else '选填'}): "
+                      f"{state}{detail}")
+            if res.multisign.extras:
+                for e in res.multisign.extras:
+                    print(f"  - 额外签名: {e.kind} {e.reason}")
         m = res.stage3.metrics
         print(f"        指标: lap_var={m.lap_var:.1f} fill={m.fill_ratio:.4f} "
               f"largest_cc={m.largest_cc_ratio:.4f} small_cc={m.small_cc_count} "

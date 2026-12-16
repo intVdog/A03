@@ -13,6 +13,13 @@ export PROJECT_ROOT
 export MAMBA_ROOT_PREFIX="${MAMBA_ROOT_PREFIX:-$PROJECT_ROOT/env/mamba}"
 export CONDA_PREFIX="$MAMBA_ROOT_PREFIX/envs/sigaudit"
 
+# 兼容本机没有 micromamba 环境、但已经建好项目内 venv 的情况：
+#   python3 -m venv env/venv && env/venv/bin/pip install ...
+# 如果真正的 conda 环境存在，优先使用 conda 环境。
+if [ ! -x "$CONDA_PREFIX/bin/python" ] && [ -x "$PROJECT_ROOT/env/venv/bin/python" ]; then
+    export CONDA_PREFIX="$PROJECT_ROOT/env/venv"
+fi
+
 # 沙箱内 $HOME 只读：把 HOME 与各缓存重定向到项目目录
 export HOME="$PROJECT_ROOT/env/home"
 export XDG_CACHE_HOME="$PROJECT_ROOT/env/cache"

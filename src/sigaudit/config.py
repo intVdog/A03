@@ -30,6 +30,12 @@ class DetectorConfig:
     sahi_min_side: int = 6000       # auto 模式下启用切片的最长边阈值
     fallback_below: float = 0.5     # 整图置信度低于此值时补一次切片推理
     enhance_below: float = 0.75     # 原始置信度低于此值时再试灰度/最大通道（手写拍照兜底）
+    # 彩色图完全零检测时的兜底：红色/彩色笔迹在灰度通道下往往更明显。
+    # 为避免空白单据误检，只有最高分达到 empty_top，或至少 2 个框达到
+    # empty_two 时才采纳灰度结果。
+    empty_fallback: bool = True
+    empty_top: float = 0.60
+    empty_two: float = 0.50
     calibration: str | None = "configs/detector_calibration.json"  # Platt 置信度校准
     slice_wh: list[int] | None = field(default_factory=lambda: [512, 512])
     overlap: float = 0.35

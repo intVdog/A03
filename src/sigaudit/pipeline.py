@@ -25,6 +25,7 @@ from .decision import DecisionMaker, derive_category
 from .detector import SignatureDetector, _load_image
 from .position import PositionValidator
 from .llm import LLMReviewer
+from .multisign import MultiSignValidator, select_multi_template
 from .provenance import ProvenanceChecker
 from .schema import AuditResult
 from .utils import annotate, imread_unicode, imwrite_unicode, summarize, write_csv
@@ -78,6 +79,9 @@ class SignatureAuditPipeline:
                 sahi_min_side=d.sahi_min_side,
                 fallback_below=d.fallback_below,
                 enhance_below=d.enhance_below,
+                empty_fallback=d.empty_fallback,
+                empty_top=d.empty_top,
+                empty_two=d.empty_two,
                 calibration=d.calibration,
                 slice_wh=tuple(d.slice_wh) if d.slice_wh else None,  # type: ignore[arg-type]
                 overlap=d.overlap,
@@ -213,6 +217,24 @@ class SignatureAuditPipeline:
 
         # ---- 阶段2：位置校验 ----
         position = self._position_for(position_method)
+        requested_template = template or self.cfg.position.template
+        resolved_template = requested_template
+        # auto 模式：若检测到多个签名且能填满某个多栏模板的全部必填栏，
+        # 优先选多栏模板；否则按原逻辑只选单栏模板，避免旧单签流程被误判缺签。
+        if position.method == "template" and resolved_template == "auto":
+            store = position.template_checker.store
+            multi_template = select_multi_template(
+                store,
+                result.stage1.detections,
+                (h, w),
+                margin=self.cfg.position.margin,
+                min_overlap=self.cfg.position.min_overlap,
+                require_center=self.cfg.position.require_center,
+            )
+            if multi_template:
+                resolved_template = multi_template
+            else:
+                resolved_template = position._auto_template(img)
         if result.stage1.best is None:
             result.stage2.status = "fail"
             result.stage2.reason = "未检测到签名，无法做位置校验"
@@ -220,7 +242,7 @@ class SignatureAuditPipeline:
         else:
             result.stage2 = position.check(
                 result.stage1.best,
-                template=template or self.cfg.position.template,
+                template=resolved_template,
                 shape=(h, w),
                 img=img,
             )
@@ -233,9 +255,23 @@ class SignatureAuditPipeline:
         else:
             result.stage3 = self.grader.grade_box(img, result.stage1.best.box)
 
+        # ---- 可选：多方会签（显式选择多栏模板时才启用）----
+        if position.method == "template" and resolved_template:
+            store = position.template_checker.store
+            if store.is_multi(resolved_template):
+                validator = MultiSignValidator(
+                    store,
+                    margin=self.cfg.position.margin,
+                    min_overlap=self.cfg.position.min_overlap,
+                    require_center=self.cfg.position.require_center,
+                )
+                result.multisign = validator.run(
+                    img, result.stage1.detections, resolved_template, (h, w), self.grader
+                )
+
         # ---- 决策层 ----
         result.decision = self._decision.decide(result.stage1, result.stage2, result.stage3,
-                                                result.provenance)
+                                                result.provenance, multisign=result.multisign)
         result.verdict = result.decision.verdict
         result.reasons = list(result.decision.reasons)
         result.category, result.category_detail = derive_category(

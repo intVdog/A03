@@ -78,7 +78,13 @@
       const sel = $('#templateSel');
       if (!sel) return;
       sel.innerHTML = '';
-      const labels = { auto: '模板：自动', default: '模板：default' };
+      const labels = {
+        auto: '模板：自动', default: '模板：default',
+        standard_bottom_dual: '模板：标准版双签（客户+司机）',
+        wide_table_dual: '模板：宽表双签（客户+司机）',
+        compact_dual: '模板：紧凑版双签（客户+司机）',
+        dual_sign: '模板：双人签收',
+      };
       (j.templates || ['auto']).forEach((t) => {
         const o = document.createElement('option');
         o.value = t;
@@ -227,6 +233,7 @@
     renderGt(p);
     renderFlow(p);
     renderQuality(p);
+    renderMultisign(p);
     renderMetrics(p);
     renderJson(p);
     renderOverlay();
@@ -320,6 +327,20 @@
       `${methodText}${slot.template ? ' · 模板 ' + slot.template : ''} · 重叠 ${(Number(slot.overlap || 0) * 100).toFixed(0)}%${slot.reason ? ' · ' + slot.reason : ''}`,
       t.position));
 
+    // 阶段2.5：多方会签（显式选择多栏模板时）
+    if (p.multisign && p.multisign.enabled) {
+      const ms = p.multisign;
+      let mStatus = 'pass';
+      if ((ms.missing_roles && ms.missing_roles.length) ||
+          (ms.quality_fail_roles && ms.quality_fail_roles.length)) mStatus = 'fail';
+      else if (ms.quality_uncertain_roles && ms.quality_uncertain_roles.length) mStatus = 'manual';
+      const desc = (ms.slots || []).map((s) => {
+        const state = s.signed ? '已签' : '未签';
+        return `${s.role_label || s.role}：${state}`;
+      }).join(' · ') + ((ms.missing_roles || []).length ? ` · 缺少必填栏：${ms.missing_roles.map(roleLabel).join('/')}` : '');
+      list.appendChild(flowItem(next(), '多方会签', mStatus, desc, null));
+    }
+
     // 阶段3
     let qStatus = 'pass';
     if (q.clarity === 'fail' || q.completeness === 'fail') qStatus = 'fail';
@@ -374,6 +395,69 @@
       pc != null ? `P(清晰) = ${pct(pc)}%` : ''));
     box.appendChild(qualityItem('完整性', q.completeness || 'skipped', q.completeness_conf,
       pk != null ? `P(完整) = ${pct(pk)}%` : ''));
+  }
+
+  function roleLabel(role) {
+    return ({ customer: '客户签收', driver: '司机签字', signature: '签名' })[role] || role;
+  }
+
+  function renderMultisign(p) {
+    const ms = p.multisign || {};
+    const card = $('#multisignCard');
+    if (!card) return;
+    if (!ms.enabled) {
+      card.hidden = true;
+      return;
+    }
+    card.hidden = false;
+    $('#multisignHint').textContent = ms.template ? ('模板 ' + ms.template) : '';
+    const box = $('#multisignList');
+    box.innerHTML = '';
+    for (const s of (ms.slots || [])) {
+      const item = document.createElement('div');
+      item.className = 'q-item';
+      const head = document.createElement('div');
+      head.className = 'q-head';
+      const name = document.createElement('span');
+      name.className = 'q-name';
+      name.textContent = `${s.role_label || roleLabel(s.role)}${s.required ? '（必填）' : ''}`;
+      const val = document.createElement('span');
+      val.className = 'q-val';
+      if (!s.signed) {
+        val.textContent = '未签';
+      } else {
+        const qState = (s.clarity === 'fail' || s.completeness === 'fail')
+          ? '不合格'
+          : (s.clarity === 'uncertain' || s.completeness === 'uncertain' ? '待人工' : '合格');
+        val.textContent = `已签 · ${qState} · 清晰度 ${STATUS_TEXT[s.clarity] || s.clarity} / 完整性 ${STATUS_TEXT[s.completeness] || s.completeness}`;
+      }
+      head.append(name, val);
+      item.appendChild(head);
+      if (s.signed) {
+        const bar = document.createElement('div');
+        bar.className = 'bar ' + (s.clarity === 'fail' || s.completeness === 'fail' ? 'fail' : 'pass');
+        const fill = document.createElement('i');
+        fill.style.width = pct(Math.min(Number(s.clarity_conf || 0), Number(s.completeness_conf || 0))) + '%';
+        bar.appendChild(fill);
+        item.appendChild(bar);
+      }
+      box.appendChild(item);
+    }
+    for (const e of (ms.extras || [])) {
+      const item = document.createElement('div');
+      item.className = 'q-item';
+      const head = document.createElement('div');
+      head.className = 'q-head';
+      const name = document.createElement('span');
+      name.className = 'q-name';
+      name.textContent = e.kind === 'duplicate' ? '重复签名' : '签名栏外签名';
+      const val = document.createElement('span');
+      val.className = 'q-val';
+      val.textContent = e.reason || '';
+      head.append(name, val);
+      item.appendChild(head);
+      box.appendChild(item);
+    }
   }
 
   function renderMetrics(p) {

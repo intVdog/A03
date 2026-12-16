@@ -16,6 +16,11 @@ detector:
   fallback_below: 0.5
   # 原始分数低于此值时再试灰度/最大通道（真实手写拍照兜底）
   enhance_below: 0.75
+  # 彩色图完全零检测时的灰度兜底（红色/彩色签名常只在灰度下可见）
+  # 仅当最高分 >= empty_top，或至少 2 个框 >= empty_two 时采纳，避免空白单据误检
+  empty_fallback: true
+  empty_top: 0.60
+  empty_two: 0.50
   # Platt 置信度校准（tools/fit_calibration.py 在验证集上拟合；换权重后需重跑）
   calibration: configs/detector_calibration.json
   slice_wh: [512, 512]      # 切片尺寸（仅推理期生效）

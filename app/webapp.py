@@ -5,6 +5,7 @@
 
 用法:
     python app/webapp.py --config configs/default.yaml --port 7860
+    python app/webapp.py --port 7860 --no-provenance   # 课程演示：关闭防伪码门控
     浏览器打开 http://127.0.0.1:7860
 
 接口:
@@ -247,6 +248,44 @@ def build_payload(res, img: np.ndarray, *, name: str, image_url: str | None = No
                 "noise": _r(m.noise, 2),
             },
         },
+        "multisign": {
+            "enabled": res.multisign.enabled,
+            "template": res.multisign.template,
+            "n_required": res.multisign.n_required,
+            "n_signed_required": res.multisign.n_signed_required,
+            "missing_roles": list(res.multisign.missing_roles),
+            "quality_fail_roles": list(res.multisign.quality_fail_roles),
+            "quality_uncertain_roles": list(res.multisign.quality_uncertain_roles),
+            "slots": [
+                {
+                    "index": s.index,
+                    "role": s.role,
+                    "role_label": s.role_label,
+                    "required": s.required,
+                    "signed": s.signed,
+                    "rect": [_r(v, 1) for v in s.rect] if s.rect else None,
+                    "box": [_r(v, 1) for v in s.box] if s.box else None,
+                    "det_score": _r(s.det_score),
+                    "clarity": s.quality.clarity,
+                    "completeness": s.quality.completeness,
+                    "clarity_conf": _r(s.quality.clarity_conf),
+                    "completeness_conf": _r(s.quality.completeness_conf),
+                    "grader": s.quality.grader,
+                    "reason": s.reason,
+                }
+                for s in res.multisign.slots
+            ],
+            "extras": [
+                {
+                    "box": [_r(v, 1) for v in e.box] if e.box else None,
+                    "score": _r(e.score),
+                    "kind": e.kind,
+                    "slot_index": e.slot_index,
+                    "reason": e.reason,
+                }
+                for e in res.multisign.extras
+            ],
+        },
         "timings": {
             "detect": _r(s1.elapsed_ms, 1),
             "position": _r(s2.elapsed_ms, 1),
@@ -474,9 +513,14 @@ def main() -> int:
     ap.add_argument("--config", default="configs/default.yaml")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=7860)
+    ap.add_argument("--no-provenance", action="store_true",
+                    help="关闭防伪码校验（仅课程演示/调试；默认开启）")
     args = ap.parse_args()
 
     CFG = PipelineConfig.from_yaml(args.config)
+    if args.no_provenance:
+        CFG.provenance.enabled = False
+        CFG.decision.require_provenance = False
     PIPE = SignatureAuditPipeline(CFG)
     _ = PIPE.detector  # 预热：提前加载检测权重
     _ = PIPE.grader    # 预热：提前加载质量分类器

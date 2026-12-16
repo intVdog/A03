@@ -40,7 +40,8 @@ python scripts/run_audit.py --input 回单.jpg --config configs/deploy_onnx.yaml
 
 环境说明：本机原本没有 conda，且 `$HOME` 在沙箱内只读，因此 conda 根前缀被重定向到
 `env/mamba`（micromamba 管理，环境名 `sigaudit`）。`scripts/env.sh` 已封装全部路径，
-`source` 一次即可，无需手工激活。
+`source` 一次即可，无需手工激活。若没有 micromamba 环境、但项目内已有
+`env/venv`（Python venv），`scripts/env.sh` 会自动回退到该 venv。
 
 > 仓库说明：`env/` 与 `data/raw/` 不提交到 Git（分别用 `scripts/setup_env.sh` 和
 > `tools/fetch_datasets.py` 重建/下载）；构建好的训练/评测数据在 `data/`，权重在
@@ -58,6 +59,7 @@ configs/
 src/sigaudit/
   detector.py           # 阶段1：YOLO + SAHI 切片（自实现 NMS 合并 / 可选 sahi 库后端）
   position.py           # 阶段2：模板规则 + 版面分析（霍夫直线 + 形态学单元格）
+  multisign.py          # 阶段2.5：多方会签栏位分配 + 分栏汇总
   quality.py            # 阶段3：传统指标（拉普拉斯方差/填充率/连通域/笔画宽度）
   classifier.py         # 阶段3：MobileNetV3-Small + 手工特征融合，双分类头
   decision.py           # 决策层：双阈值三分判决（合格/不合格/转人工）
@@ -71,8 +73,10 @@ tools/
   fix_lfs.py            # 修复 git clone 得到的 LFS 指针文件
   gen_synthetic_receipts.py  # 合成回单：表格/红章/签名栏 + 质量标签
   gen_handwriting_receipts.py  # 中英文手写签名回单（训练/评测，带质量与位置标签）
+  gen_multisign_receipts.py     # 多方会签回单（客户/司机栏，中文为主 + 英文少量）
   gen_cn_signature_set.py    # 纯中文楷体签名评测集（80 张）
   eval_handwriting.py        # 中英文手写评测：按文种拆分 检测/位置/质量/端到端
+  eval_multisign.py          # 多方会签评测：分栏检测/缺签/质量/端到端
   prepare_dataset.py    # 汇总为 YOLO 检测数据集
   train_detector.py     # 阶段1 微调（yolov8n/s，CPU 可跑）
   build_quality_dataset.py   # ROI 裁剪 + 传统指标预标注
@@ -98,6 +102,7 @@ scripts/
   camera_audit.py       # 实时摄像头：USB / 手机 IP Webcam / RTSP / 视频文件
 app/webapp.py           # 标准库 HTTP 服务（静态资源 + JSON API）
 app/static/             # 前端：index.html / style.css / app.js / camera.html / camera.js
+tests/                  # 单元测试（多方会签栏位分配/决策）
 environment.yml         # conda 环境定义
 weights/                # 权重（检测 + 质量分类器）
 data/                   # 数据集（raw / synthetic / detection / quality）
@@ -116,6 +121,8 @@ outputs/                # 评测结果 JSON / 打印测试单；大体积训练/
 | 合成中文签名回单（`data/cn_signature`） | 80 张，楷体中文姓名 | 纯中文评测集 |
 | 中英文手写签名回单（`data/handwriting`） | 800 张（中文 420 / 英文 289 / 无签名 91） | 检测 + 质量 + 位置 |
 | 中英文手写签名评测集（`data/handwriting_eval`） | 200 张（中文 99 / 英文 78 / 无签名 23） | 仅评测 |
+| 多方会签回单（`data/multisign`） | 800 张：客户/司机双栏，中文签名 851 / 英文 196 | 多签功能演示与后续检测微调 |
+| 多方会签评测集（`data/multisign_eval`） | 200 张：双签/单签/缺签/质量异常/栏外签名 | 多签评测（固定不参与训练） |
 
 合成回单刻意复现真实痛点：**红章与签名重叠**、细笔画、模糊、笔画断裂、签名签错位置。
 它同时输出三类真值标签（`data/synthetic/meta.jsonl`）：
@@ -148,6 +155,9 @@ outputs/                # 评测结果 JSON / 打印测试单；大体积训练/
   框几何取两次并集（切片框常只框住一条横画）；避免空白单据被切片误检。
 - **低置信增强**：原始分数 < `enhance_below`（默认 0.75）时再试灰度图 / BGR 最大通道，
   只有与原最佳框重叠且分数更高的候选才替换（真实手写拍照更稳；见 8.9）。
+- **零检测灰度兜底**：彩色图完全没有任何框时，用灰度图再试一次（红/彩笔签名在灰度下常更明显）；
+  仅当最高分 ≥ `empty_top`（默认 0.60），或至少 2 个框 ≥ `empty_two`（默认 0.50）时才采纳，
+  避免空白单据被误检。见 8.11。
 - **置信度校准**：`detector.calibration` 指向 Platt 参数文件；报告/决策使用校准后概率，
   原始 YOLO 分数保存在 `raw_score`。阈值仍按原始分数配置，流水线自动映射（见 8.9）。
 - **检测器可替换**：任何 ultralytics 权重或导出的 ONNX 都直接可用；换权重后重跑校准。
@@ -170,6 +180,47 @@ outputs/                # 评测结果 JSON / 打印测试单；大体积训练/
 
 任一不可用（未配置模板 / 版面分析失败）时降级为 `skipped`，即"不做位置校验，只输出
 检测和质量结果"，不会阻塞后续流程。
+
+### 阶段2.5 多方会签（`multisign.py`）
+
+面向"客户签收 + 司机签字"等多栏回单：从"检查一个签名"扩展为"检查一次签收是否齐全"。
+
+- **模板驱动**：`configs/templates.yaml` 的每个 slot 可写 `roles` / `required`。
+  新增 `standard_bottom_dual` / `wide_table_dual` / `compact_dual` 三种双签模板；
+  `auto` 模式在检测到多个签名且能填满某个多栏模板的全部必填栏时会自动选入多栏模板；
+  否则仍按原单签逻辑走，避免旧版式被误判缺签。
+- **一对一分配**：检测框中心落入/与栏位重叠才可匹配，贪心保证一个检测框只占一个栏位；
+  同一栏位多出的框判"重复签名"，栏外框判"签名不在签名栏内"。
+- **分栏质量**：每个已签栏位独立调用现有质量评分器（不重训），分别输出清晰度/完整性。
+- **汇总判决**：
+  - 必填栏缺签 → `missing_signature_customer` / `missing_signature_driver`，判不合格；
+  - 任一已签栏模糊/断裂 → 带角色的 `blur_*` / `broken_*`，判不合格；
+  - 重复签名、栏外签名 → 判不合格；
+  - 任一所签栏质量不确定 → `uncertain_quality` 转人工；
+  - 所有必填栏已签且质量合格 → 合格。
+- **数据**：`tools/gen_multisign_receipts.py` 复用现有回单底版、客户/司机栏坐标和字体，
+  生成中文为主的带真值多签数据；`slots` 字段记录每个角色的是否签名、清晰度、完整性和框。
+  不会覆盖原有 `data/synthetic`、`data/handwriting*`。
+- **不识别名字**：谁签的由模板栏位决定；本模块不做姓名 OCR，也不判断"是不是本人"。
+
+用法：
+
+```bash
+# 生成训练/评测数据
+python tools/gen_multisign_receipts.py --n 800 --out data/multisign --seed 101
+python tools/gen_multisign_receipts.py --n 200 --out data/multisign_eval --seed 202
+
+# 指定双签模板跑一张图（关闭防伪码仅用于演示）
+python scripts/run_audit.py --input data/multisign_eval/images/ms_00000.jpg \
+       --template wide_table_dual --no-provenance
+
+# 批量评测：分栏检测、缺签误放、质量、端到端
+python tools/eval_multisign.py --data data/multisign_eval \
+       --out outputs/eval_multisign.json
+
+# Web 演示：上传多签图片，工具栏选择对应双签模板
+python app/webapp.py --port 7860 --no-provenance
+```
 
 ### 阶段3 质量分级（`quality.py` + `classifier.py`）
 
@@ -201,6 +252,8 @@ python tools/fetch_datasets.py                 # 下载公开数据
 python tools/fix_lfs.py --root data/raw/libreyolo_signatures \
                        --repo datasets/LibreYOLO/signatures-xc8up
 python tools/gen_synthetic_receipts.py --n 1000
+python tools/gen_multisign_receipts.py --n 800 --out data/multisign --seed 101
+python tools/gen_multisign_receipts.py --n 200 --out data/multisign_eval --seed 202
 python tools/prepare_dataset.py                # -> data/detection（data.yaml）
 
 # 阶段1
@@ -215,6 +268,7 @@ python tools/calibrate_thresholds.py --write-ckpt --write-config
 # 评测
 python tools/evaluate.py detect --weights weights/signature_yolo_v2.pt
 python tools/evaluate.py audit  --config configs/default.yaml
+python tools/eval_multisign.py --data data/multisign_eval --out outputs/eval_multisign.json
 ```
 
 训练完成后把最优权重放到 `weights/signature_yolo_best.pt`（`configs/default.yaml` 的默认路径）。
@@ -263,6 +317,8 @@ python tools/evaluate.py audit  --config configs/default.yaml
 - **流水线**：每层显示状态（通过 / 不通过 / 跳过 / 待人工）与耗时；
   默认最前面有「防伪来源」行，关闭防伪码时少一行。
 - **质量分级**：清晰度、完整性的判定置信度进度条（tooltip 里是占位概率）。
+- **多方会签**：选择双签模板后显示「多方会签」卡片，逐栏列出客户/司机是否已签、
+  该栏清晰度/完整性；缺签原因会按角色显示（如 `missing_signature_driver`）。
 - **传统指标**：拉普拉斯方差、填充率、最大连通域占比、碎连通域数、笔画宽度、墨迹占比。
 - **真值对照**：示例库 18 张（含 2 张已签发）。默认开启防伪码校验后，未签发样本的
   真值按当前策略显示为「·无防伪码（应拒）」，界面直接显示「真值 vs 预测」是否一致。
@@ -285,7 +341,8 @@ python tools/evaluate.py audit  --config configs/default.yaml
 | GET | `/api/templates` | 模板列表（前端下拉用） |
 | POST | `/api/audit` | 审核：multipart `file=` 或 JSON `{"sample": "..."}`；`annotated=0` 跳过标注图，`position=layout` 切换签名栏特写位置校验 |
 
-返回同时包含扁平字段（兼容）与分层结构：`detections` / `slot` / `quality` / `timings` / `gt`。
+返回同时包含扁平字段（兼容）与分层结构：`detections` / `slot` / `quality` /
+`multisign` / `timings` / `gt`。
 
 **UI 自动化测试**（开发用，需要 `puppeteer-core` 与 chrome-headless-shell）
 
@@ -484,6 +541,60 @@ python tools/benchmark.py --n 30 --compare-sahi
 > 注意：`configs/detector_calibration.json` 是针对当前权重拟合的。更换检测权重后请重跑
 > `python tools/fit_calibration.py`；若找不到校准文件，系统会自动退回原始分数。
 
+### 8.10 多方会签（本轮新增）
+
+**数据**：`tools/gen_multisign_receipts.py` 用现有客户/司机栏位渲染中英文姓名，
+生成 800 张训练集（中文签名 851 / 英文 196）和 200 张固定评测集（中文 199 / 英文 48）；
+包含双签、只签客户、只签司机、都未签、模糊/断裂和少量栏外额外签名。每张图带
+`slots` 真值（角色、是否签名、清晰度、完整性、框）。
+
+**200 张评测集结果（复用现有检测/质量权重，未重训；`outputs/eval_multisign.json`）**：
+
+| 指标 | 结果 |
+| --- | --- |
+| 客户栏位检测召回 | 132 / 132 = 100% |
+| 司机栏位检测召回 | 115 / 115 = 100% |
+| 缺必填栏时自动放行（bad pass） | 0 / 153 个缺签栏位 = 0% |
+| 栏外额外签名识别 | 12 / 12 张带栏外签名样本全部识别 |
+| 自动判定准确率（pass/reject，排除转人工） | 193 / 194 = 99.48% |
+| 自动通过精确率 | 27 / 28 = 96.43% |
+| 转人工率 | 6 / 200 = 3% |
+| 客户栏质量准确率（清晰度 / 完整性） | 99.15% / 95.73% |
+| 司机栏质量准确率（清晰度 / 完整性） | 100% / 99.07% |
+| 稳态平均/P95 延迟 | 57.8 ms / 124.0 ms（CPU，不含首条模型加载） |
+
+逐栏检测与缺签判断达到目标；剩余 1 张误放来自原有质量模型把“司机栏断裂”判为完整
+（`ms_00185.jpg`），与多方逻辑无关，属于原有质量层误差。单签回归：
+`eval_handwriting.py` 在 `data/handwriting_eval` 上的结果与改动前一致
+（中文端到端 0.828 / 英文 0.910）。
+
+![多方会签示例：栏外签名 / 只签客户 / 质量不合格 / 只签司机 / 都未签 / 双签通过](docs/multisign-demo.jpg)
+
+### 8.11 彩色/红笔签名零检测兜底与 auto 多签
+
+**问题**：一张红笔双签回单（1133×1534）在前端显示
+“未检测到签名”。复现结果：彩色输入在 conf 0.01 下仍然是 **0 个框**；改为灰度图后能检出
+2 个签名框（原始分 0.578 / 0.506，校准后 0.768 / 0.631）。原 `enhance_below` 分支要求
+“已有候选框”才触发，因此彩色图零检测时不会尝试灰度；同时前端模板为“自动”，原 auto
+逻辑也不会选双签模板。
+
+**修复**：
+
+1. `SignatureDetector` 增加 `empty_fallback`（默认开启）：彩色图零检测时用灰度图重试，
+   仅在 `top ≥ 0.60` 或至少 2 个框 `≥ 0.50` 时采纳，避免空白单据误检；
+2. `auto` 模式在检测到多个签名且能填满某个多栏模板的全部必填栏时，自动选择多栏模板
+   （`select_multi_template`）；单签图片仍然走原 auto 单签逻辑。
+
+**验证**：
+
+- 原图使用 `--no-provenance` + `auto`：修复前 `未检测到签名`，修复后 **合格**，
+  客户/司机两栏均检测到且质量通过；
+- 278 张现有无签名负样本（合成 164、手写 91、手写评测 23）回归：修复后仍有
+  **0 张**出现检测框；
+- 多方会签 200 张评测集与单签 `eval_handwriting` 回归结果不变。
+
+![原图修复后：auto 自动识别为双签，客户/司机两栏均通过](docs/red-ink-multisign-fixed.jpg)
+
 ## 9. 防伪码校验（默认开启：无有效码即不合格）
 
 > 默认配置 `provenance.enabled=true`、`decision.require_provenance=true`、
@@ -657,3 +768,5 @@ python scripts/camera_audit.py --source 0 --no-provenance
 - 手写检测的**原始 YOLO 分数**仍低于合成字（中文约 0.82、公开真实手写约 0.60~0.84）；
   当前界面显示的是校准后的概率。若要让原始模型分数本身更高，需要用真实手写签收单
   微调检测器（现有 800 张渲染手写数据只能覆盖到一定程度）。
+- 多方会签的“客户/司机”角色由模板栏位决定，**不识别签名人姓名，也不判断是否本人/代签**；
+  多签数据是本地字体渲染的课程演示集，真实回单需按实际版式补模板和真实样本。
