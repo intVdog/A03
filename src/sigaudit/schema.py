@@ -303,7 +303,6 @@ class AuditResult:
             "slot_mismatch_roles": ";".join(self.multisign.slot_mismatch_roles),
             "quality_fail_roles": ";".join(self.multisign.quality_fail_roles),
             "customer_name": self.sign_text.get("customer", ""),
-            "driver_name": self.sign_text.get("driver", ""),
             "info_match": self.info_match.get("status", ""),
             "position": self.stage2.status,
             "overlap": round(self.stage2.overlap, 4),

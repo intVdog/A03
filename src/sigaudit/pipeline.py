@@ -29,7 +29,8 @@ from .detector import SignatureDetector, _load_image
 from .enhance import LowLightEnhancer
 from .position import PositionValidator
 from .llm import LLMReviewer
-from .multisign import MultiSignValidator, select_multi_template
+from .multisign import (MultiSignValidator, filter_boxes_in_slots,
+                        select_multi_template)
 from .provenance import ProvenanceChecker, probe_qr
 from .schema import AuditResult, ProvenanceResult, Stage2Result
 from .utils import annotate, imread_unicode, imwrite_unicode, summarize, write_csv
@@ -303,13 +304,37 @@ class SignatureAuditPipeline:
             if multi_template:
                 resolved_template = multi_template
             else:
-                multi_template = None
-                if len(result.stage1.detections) >= 2:
-                    multi_template = position.auto_multi_template(work)
-                resolved_template = multi_template or position._auto_template(work)
+                # 即使只签了一栏，只要版面上能同时识别多签模板的印刷栏位，
+                # 仍使用多签模板，再由 active_roles 过滤掉不审核的角色。
+                layout_multi = position.layout_multi_template(work)
+                if layout_multi:
+                    resolved_template = layout_multi
+                else:
+                    multi_template = None
+                    if len(result.stage1.detections) >= 2:
+                        multi_template = position.auto_multi_template(work)
+                    resolved_template = multi_template or position._auto_template(work)
         multi_mode = bool(
             store is not None and resolved_template and store.is_multi(resolved_template)
         )
+        active_roles = [str(r) for r in (self.cfg.active_roles or [])]
+        active_set = set(active_roles)
+        prune_to_active = False
+        if multi_mode and store is not None:
+            _, slot_metas = store.get_slot_meta(
+                resolved_template, work.shape[1], work.shape[0])
+            inactive = [m["rect"] for m in slot_metas
+                        if active_set and m["role"] not in active_set]
+            prune_to_active = bool(inactive)
+            if inactive:
+                before = len(result.stage1.detections)
+                cleaned = filter_boxes_in_slots(
+                    result.stage1.detections, inactive, self.cfg.position.min_overlap)
+                if len(cleaned) != before:
+                    result.preprocess["inactive_roles_filtered"] = before - len(cleaned)
+                    result.stage1.detections = cleaned
+                    result.stage1.best = max(cleaned, key=lambda d: d.score) if cleaned else None
+                    result.stage1.has_signature = bool(cleaned)
         if multi_mode:
             result.stage2 = Stage2Result(
                 status="skipped",
@@ -350,8 +375,21 @@ class SignatureAuditPipeline:
             )
             result.multisign = validator.run(
                 work, result.stage1.detections, resolved_template,
-                (work.shape[0], work.shape[1]), self.grader
+                (work.shape[0], work.shape[1]), self.grader,
+                pad_ratios=self.cfg.quality.closeup_pad_ratios if closeup else None,
+                enhanced=result.stage1.enhanced,
+                active_roles=active_roles or None,
+                ignore_unmatched=prune_to_active,
             )
+
+        # 只保留启用角色栏位内且真正分配到的签名；额外/未启用角色签名不进入结果。
+        if result.multisign.enabled and prune_to_active:
+            assigned_boxes = {s.box for s in result.multisign.slots if s.box is not None}
+            kept = [d for d in result.stage1.detections if d.box in assigned_boxes]
+            result.stage1.detections = kept
+            result.stage1.best = max(kept, key=lambda d: d.score) if kept else None
+            result.stage1.has_signature = bool(kept)
+            result.multisign.extras = []
 
         # ---- 决策层 ----
         result.decision = self._decision.decide(result.stage1, result.stage2, result.stage3,

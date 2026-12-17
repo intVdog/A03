@@ -34,6 +34,24 @@ from .schema import (
 )
 
 
+def filter_boxes_in_slots(
+    detections: Sequence[Detection],
+    slots: Sequence[tuple[float, float, float, float]],
+    min_overlap: float = 0.5,
+) -> list[Detection]:
+    """移除落在指定签名栏内的检测框（用于屏蔽未启用角色，如司机栏）。"""
+    if not slots or not detections:
+        return list(detections)
+    return [
+        det for det in detections
+        if not any(
+            point_in_box(det.center, slot)
+            or box_overlap_ratio(det.box, slot) >= min_overlap
+            for slot in slots
+        )
+    ]
+
+
 class MultiSignValidator:
     """多签名栏核验器（模板驱动，复用现有质量评分器）。"""
 
@@ -132,6 +150,10 @@ class MultiSignValidator:
         template: str | None,
         shape: tuple[int, int],
         grader: Any,
+        pad_ratios=None,
+        enhanced: bool = False,
+        active_roles: Sequence[str] | None = None,
+        ignore_unmatched: bool = False,
     ) -> MultiSignResult:
         """执行多签核验。shape = (h, w)。"""
         t0 = time.perf_counter()
@@ -141,6 +163,17 @@ class MultiSignValidator:
             return MultiSignResult(
                 enabled=False, elapsed_ms=(time.perf_counter() - t0) * 1000.0
             )
+        allowed = set(active_roles) if active_roles else None
+        if allowed is not None:
+            inactive_rects = [m["rect"] for m in metas if m["role"] not in allowed]
+            metas = [m for m in metas if m["role"] in allowed]
+            if inactive_rects:
+                detections = filter_boxes_in_slots(
+                    detections, inactive_rects, self.min_overlap)
+            if not metas:
+                return MultiSignResult(
+                    enabled=False, elapsed_ms=(time.perf_counter() - t0) * 1000.0
+                )
 
         expanded = [_expand(m["rect"], self.margin, w, h) for m in metas]
         slot_to_det, slot_overlaps, unmatched = self._assign(
@@ -167,14 +200,15 @@ class MultiSignValidator:
                 slot.position_ok = slot.overlap >= self.min_overlap
                 slot.box = det.box
                 slot.det_score = float(det.score)
-                slot.quality = grader.grade_box(img, det.box)
+                slot.quality = grader.grade_box(
+                    img, det.box, pad_ratios=pad_ratios, enhanced=enhanced)
             else:
                 slot.signed = False
                 slot.reason = "缺签" if slot.required else "未签（非必填）"
             slots.append(slot)
 
         extras: list[ExtraSignature] = []
-        for det in unmatched:
+        for det in ([] if ignore_unmatched else unmatched):
             hit: tuple[int, float] | None = None
             for si, rect in enumerate(expanded):
                 if point_in_box(det.center, rect):
@@ -256,4 +290,4 @@ def select_multi_template(
     return best_name
 
 
-__all__ = ["MultiSignValidator", "select_multi_template"]
+__all__ = ["MultiSignValidator", "filter_boxes_in_slots", "select_multi_template"]

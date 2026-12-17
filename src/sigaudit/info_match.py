@@ -11,7 +11,6 @@ FIELD_LABELS = [
     ("company", "公司"),
     ("order_no", "单号"),
     ("order_time", "时间"),
-    ("driver_name", "司机名"),
     ("customer_name", "客户名"),
 ]
 
@@ -33,7 +32,7 @@ def _date_part(value: Any) -> str:
 
 
 def _same(key: str, a: Any, b: Any) -> bool:
-    if key in ("customer_name", "driver_name"):
+    if key == "customer_name":
         return _norm_name(a) == _norm_name(b)
     if key == "order_time":
         return _date_part(a) == _date_part(b) and bool(_date_part(a))
@@ -81,7 +80,7 @@ def _fetch_record(order_no: str, cfg: DatabaseConfig) -> dict[str, Any] | None:
             cursor.execute(
                 f"SELECT company, order_no, "
                 f"DATE_FORMAT(order_time, '%%Y-%%m-%%d %%H:%%i:%%s') AS order_time, "
-                f"driver_name, customer_name FROM `{table}` WHERE order_no=%s LIMIT 1",
+                f"customer_name FROM `{table}` WHERE order_no=%s LIMIT 1",
                 (order_no,),
             )
             return cursor.fetchone()

@@ -3,6 +3,9 @@
 级联架构的签名审核系统：**检测 → 位置 → 质量 → 决策**，每一层可独立验证、独立替换。
 面向物流回单场景，解决"有没有签名 / 签名在哪 / 签得好不好"三个递进问题。
 
+> **当前审核范围**：只审核客户签收和防伪码；司机签字不参与检测结果、必填判定、姓名识别、
+> 界面展示和物流库比对（`active_roles: [customer]`）。
+
 ```
 回单原图
   → 阶段1  SAHI 切片 + YOLO 签名检测         → 签名框 + 置信度
@@ -183,8 +186,9 @@ outputs/                # 评测结果 JSON / 打印测试单；大体积训练/
 
 3. **模板自动选择**（`position.template: auto`）：把版面分析的候选单元格与模板库逐个比
    IoU，≥0.9 才采用对应模板，否则回退 `default`。新版 A4 打印回单的客户签收栏模板是
-   `print_a4`（[0.379, 0.781, 0.710, 0.895]），旧合成版式仍用 `standard_bottom` /
-   `wide_table` / `compact`。Web 工具栏也有模板下拉，可手动指定。
+   `print_a4`（[0.379, 0.781, 0.710, 0.895]），双签版 `print_a4_dual` 的客户/司机栏位
+   用于版面识别和角色过滤；旧合成版式仍用 `standard_bottom` / `wide_table` / `compact`。
+   Web 工具栏也有模板下拉，可手动指定。
 
 任一不可用（未配置模板 / 版面分析失败）时降级为 `skipped`，即"不做位置校验，只输出
 检测和质量结果"，不会阻塞后续流程。
@@ -198,7 +202,7 @@ outputs/                # 评测结果 JSON / 打印测试单；大体积训练/
   **共享骨干的两个分类头**（清晰度 / 完整性）。一次前向同时给两路判断。
 - 拆成两个二分类而非"合格/不合格"四分类：类别边界模糊会导致标注一致性崩溃。
 - `RuleGrader` 与 `MobileNetGrader` 同接口，可随时互切（`quality.mode`）。
-- **签名栏特写质量 TTA**：实时特写对同一签名框按 `quality.closeup_pad_ratios`（默认
+- **客户签收栏特写质量 TTA**：实时特写对同一签名框按 `quality.closeup_pad_ratios`（默认
   `[0.05, 0.10, 0.20]`）做多 ROI 裁切，平均清晰度/完整性概率后再进双阈值。特写框常常
   刚好卡住笔画，单次裁切稍宽/稍窄就会翻转边界；多比例平均不靠放宽阈值，因此不会把模糊
   签名直接放成清晰。
@@ -311,9 +315,9 @@ python tools/evaluate.py audit  --config configs/default.yaml
 | GET | `/sample/<name>` | 示例图片 |
 | GET | `/camera` | 统一前端的实时摄像头视图（与 `/` 同一份页面） |
 | GET | `/api/templates` | 模板列表（前端下拉用） |
-| POST | `/api/precheck` | 实时签名栏特写预检：反光/阴影/空白、二维码、签名与是否可开始滚动采样；可选 `enhance=auto/always/off` |
-| POST | `/api/camera/frame` | 摄像头滚动窗口：每次上传 1 帧；服务端缓存逐帧结果、窗口始终滑动到最近连续 3 帧，返回综合结论（不足 3 帧返回 `sampling`）；实时窗口固定签名栏特写；可选 `enhance=auto/always/off` |
-| POST | `/api/audit` | 审核：multipart `file=` 或 JSON `{"sample": "..."}`；`annotated=0` 跳过标注图；`position=template/layout/none`；`closeup=1` 启用签名栏特写策略（跳过位置校验并用多裁切质量 TTA）；`rectify=1` 自动裁边校正 |
+| POST | `/api/precheck` | 实时客户签收栏特写预检：反光/阴影/空白、二维码、签名与是否可开始滚动采样；可选 `enhance=auto/always/off` |
+| POST | `/api/camera/frame` | 摄像头滚动窗口：每次上传 1 帧；服务端缓存逐帧结果、窗口始终滑动到最近连续 3 帧，返回综合结论（不足 3 帧返回 `sampling`）；实时窗口固定客户签收栏特写；可选 `enhance=auto/always/off` |
+| POST | `/api/audit` | 审核：multipart `file=` 或 JSON `{"sample": "..."}`；`annotated=0` 跳过标注图；`position=template/layout/none`；`closeup=1` 启用客户签收栏特写策略（跳过位置校验并用多裁切质量 TTA）；`rectify=1` 自动裁边校正 |
 | POST | `/api/audit_consensus` | 一次性上传 2~4 帧做多帧综合（离线队列/批处理/调试；摄像头在线实时模式走 `/api/camera/frame`） |
 | POST | `/api/jobs` | 提交图片/多页 PDF 异步批处理任务 |
 | GET | `/api/jobs/<id>` | 查询批处理进度与结果 |
@@ -686,7 +690,7 @@ python scripts/run_audit.py --input 照片.jpg --registry outputs/print/ledger.j
 1. 执行 `./start.sh`（或 `python app/webapp.py --port 7860`）；
 2. 打开 `http://127.0.0.1:7860`，点顶栏「实时摄像头」；也可直接打开 `http://127.0.0.1:7860/camera`
    （同一份前端，默认切到摄像头视图）；
-3. 点击「开启摄像头」并允许权限。实时检测**固定为签名栏特写**（不提供整张回单取景，
+3. 点击「开启摄像头」并允许权限。实时检测**固定为客户签收栏特写**（不提供整张回单取景，
    也不提供模板下拉）；请让签名栏和防伪码同时清晰入镜。实时模式采用**低分辨率预检 + 高清
    滚动窗口**两段式：预检检查反光/阴影/空白、二维码和签名，并按特写提示调整；预检就绪后，
    浏览器持续采集高清帧、每帧提交一次 `/api/camera/frame`，服务端把窗口滑动到**最近连续
@@ -727,7 +731,7 @@ python scripts/camera_audit.py --source http://192.168.1.23:8080/video
 # 网络摄像头 RTSP
 python scripts/camera_audit.py --source "rtsp://user:pass@192.168.1.64:554/Streaming/Channels/101"
 
-# 实时摄像头固定签名栏特写：把签名栏和防伪码同时贴近镜头
+# 实时摄像头固定客户签收栏特写：把签名栏和防伪码同时贴近镜头
 python scripts/camera_audit.py --source 0
 
 # 服务器/录制：不弹窗，逐帧写 JSONL，每 30 个结果存一张标注截图
@@ -738,7 +742,7 @@ python scripts/camera_audit.py --source 0 --no-provenance
 ```
 
 - 实时窗口：按 `q` / `ESC` 退出，按 `s` 保存当前帧（标注 jpg + 结果 json）；
-  检测权重同样可换 ONNX。实时模式固定为签名栏特写，位置校验跳过；`--closeup` 仅为兼容旧命令保留。
+  检测权重同样可换 ONNX。实时模式固定为客户签收栏特写，位置校验跳过；`--closeup` 仅为兼容旧命令保留。
 - 实时性能：视画面分辨率与内容约 2~5 帧/秒。默认会请求高分辨率
   （`--width 1920 --height 1080`，摄像头不支持则自动取最接近的；需要更高分辨率可手动加大）；
   脚本会打印实际采集尺寸。
@@ -746,7 +750,7 @@ python scripts/camera_audit.py --source 0 --no-provenance
   浏览器摄像头页中实现。
 - 手机方案：把 `IP Webcam` 的 HTTP(MJPEG) 地址填到 `--source`；RTSP 摄像头直接填 URL。
   脚本通过 OpenCV 直接取流，不需要浏览器摄像头权限。
-- **实时特写 vs 整页上传**：实时摄像头/脚本固定拍签名栏特写，不再要求整张回单；批量上传和
+- **实时特写 vs 整页上传**：实时摄像头/脚本固定拍客户签收栏特写，不再要求整张回单；批量上传和
   `/api/audit` 仍可处理整页图。若整页图片在 1080p 下防伪码只有约 2 像素/模块，需要更高分辨率
   （≥2560×1440 或 4K）、原生变焦，或使用实时特写让签名和防伪码贴近镜头。
 
@@ -779,7 +783,7 @@ python scripts/camera_audit.py --source 0 --no-provenance
 - 位置模块的模板坐标需要针对实际回单版式重新标注（`templates.yaml` 当前含合成版式、
   新版 A4 打印单模板 `print_a4` 与一个通用默认模板）。
 - 摄像头实时模式受 CPU 推理速度和采集分辨率限制；浏览器摄像头仅在 localhost/HTTPS 下可用，
-  局域网手机摄像头请用 `camera_audit.py` 或配置 HTTPS。实时摄像头固定签名栏特写；整页图
+  局域网手机摄像头请用 `camera_audit.py` 或配置 HTTPS。实时摄像头固定客户签收栏特写；整页图
   防伪码物理像素不足时，需要更高的摄像头分辨率或原生变焦。
 - 手写检测的**原始 YOLO 分数**仍低于合成字（中文约 0.82、公开真实手写约 0.60~0.84）；
   当前界面显示的是校准后的概率。若要让原始模型分数本身更高，需要用真实手写签收单
@@ -798,7 +802,7 @@ python scripts/camera_audit.py --source 0 --no-provenance
   调整光线”的提示，不替代最终阶段3质量分级。
 - **二维码优先与自动放大**：预检先快速查二维码；低分辨率解不出时裁剪二维码区域放大重试；
   仍失败提示靠近/特写。空白帧和无码帧直接跳过重型签名检测，不反复跑完整流水线。
-- **仅签名栏特写 + 最新 3 帧滚动窗口**：浏览器摄像头固定签名栏特写（无整页/模板模式），
+- **仅客户签收栏特写 + 最新 3 帧滚动窗口**：浏览器摄像头固定客户签收栏特写（无整页/模板模式），
   预检就绪后持续提交高清帧；服务端窗口始终只保留最近连续 3 帧，逐帧完整审核后**取最佳帧**
   出结论（防伪码有效 > 有签名 > 合格 > 质量 > 置信度），不做三帧平均；保留签名多数保护
   （少数帧有签名时合格降为待人工，但不会清空签名框）；不足 3 帧返回 `sampling`。特写跳过
@@ -867,10 +871,12 @@ ultralytics 8.4.239 + opencv 4.10.0 + numpy 1.26.4。
 
 - **回单抬头/单号识别**：`order_no.py` 识别公司、订单号、时间；Web 单张接口和批量任务都会带回
   `order_no / company / order_time`，示例库与批量列表优先展示单号。
-- **签名姓名识别**：`sign_text.py` 对多签模板逐栏识别客户/司机姓名；单签时识别唯一签名，
+- **签名姓名识别**：`sign_text.py` 只识别客户签收姓名（多签模板的客户栏或单签签名）；
   结果写入 `sign_text` 并在“识别信息”卡片展示。`/api/audit` 可传 `names=0` 关闭；
   摄像头帧不跑姓名 OCR，保持实时帧率。
-- **物流信息比对**：`info_match.py` 将单号/公司/时间/客户名/司机名与 MySQL 物流表比对，
+- **角色过滤**：`active_roles: [customer]`；多签模板里的司机签字在质检前被过滤，
+  不进入 `multisign` 输出、姓名 OCR、界面或决策。单签仍按客户签收展示。
+- **物流信息比对**：`info_match.py` 将单号/公司/时间/客户名与 MySQL 物流表比对，
   结果写入 `info_match` 并参与最终判决；`database.enabled` 默认关闭（本机演示不依赖 MySQL），
   需要时再打开：
 

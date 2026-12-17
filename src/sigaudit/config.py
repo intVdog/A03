@@ -126,6 +126,8 @@ class PipelineConfig:
     llm: LLMConfig = field(default_factory=LLMConfig)
     decision: DecisionPolicy = field(default_factory=DecisionPolicy)
     database: DatabaseConfig = field(default_factory=DatabaseConfig)
+    # 审核角色：当前产品只审核客户签收和防伪码，司机签字不输出/不参与判定。
+    active_roles: list[str] = field(default_factory=lambda: ["customer"])
     out_dir: str = "outputs"
 
     @classmethod
@@ -149,5 +151,6 @@ class PipelineConfig:
             llm=pick(LLMConfig, raw.get("llm")),
             decision=DecisionPolicy.from_dict(raw.get("decision")),
             database=pick(DatabaseConfig, raw.get("database")),
+            active_roles=list(raw.get("active_roles", ["customer"]) or []),
             out_dir=raw.get("out_dir", "outputs"),
         )

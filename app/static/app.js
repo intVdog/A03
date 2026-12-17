@@ -40,16 +40,12 @@
     invalid_provenance: '防伪码校验失败',
     missing_signature: '缺少必填签名栏',
     missing_signature_customer: '缺少客户签收',
-    missing_signature_driver: '缺少司机签字',
     slot_mismatch: '签名偏离签名栏',
     slot_mismatch_customer: '客户签名偏离签名栏',
-    slot_mismatch_driver: '司机签字偏离签名栏',
     duplicate_signature: '重复签名',
     extra_signature: '签名栏外签名',
     blur_customer: '客户签收模糊',
-    blur_driver: '司机签字模糊',
     broken_customer: '客户签收不完整',
-    broken_driver: '司机签字不完整',
     info_mismatch: '回单信息与数据库不匹配',
     info_not_found: '数据库未找到该单号',
     no_order_no: '未识别到单号',
@@ -415,7 +411,7 @@
   }
 
   function roleLabel(role) {
-    return ({ customer: '客户签收', driver: '司机签字', signature: '签名' })[role] || role;
+    return ({ customer: '客户签收', signature: '客户签收' })[role] || role;
   }
 
   function slotOutcome(slot) {
@@ -458,11 +454,9 @@
     const time = $('#infoTime');
     const company = $('#infoCompany');
     const orderNo = $('#infoOrderNo');
-    const driver = $('#infoDriver');
     const customer = $('#infoCustomer');
-    const driverState = $('#infoDriverState');
     const customerState = $('#infoCustomerState');
-    if (!time || !company || !orderNo || !driver || !customer) return;
+    if (!time || !company || !orderNo || !customer) return;
 
     const setState = (el, text) => {
       el.textContent = text;
@@ -472,9 +466,7 @@
       time.textContent = '—';
       company.textContent = '—';
       orderNo.textContent = '—';
-      driver.textContent = '—';
       customer.textContent = '—';
-      setState(driverState, '—');
       setState(customerState, '—');
       return;
     }
@@ -487,25 +479,19 @@
 
     const ms = p.multisign || {};
     let customerName = (p.sign_text && p.sign_text.customer) || '未识别';
-    let driverName = (p.sign_text && p.sign_text.driver) || '未识别';
     let customerLabel = '—';
-    let driverLabel = '—';
     if (ms.enabled) {
       const c = (ms.slots || []).find((s) => s.role === 'customer');
-      const d = (ms.slots || []).find((s) => s.role === 'driver');
       customerLabel = c ? slotOutcome(c) : '—';
-      driverLabel = d ? slotOutcome(d) : '—';
-      if (!d || !d.signed) driverName = '—';
+      if (c && c.text) customerName = c.text;
+      if (!c || !c.signed) customerName = '—';
     } else {
       const q = p.quality || {};
-      customerLabel = outcomeLabel(q.clarity, q.completeness);
-      driverName = '—';
+      customerLabel = (p.detections || []).length ? outcomeLabel(q.clarity, q.completeness) : '未签';
+      if (!p.detections || !p.detections.length) customerName = '未检测到签名';
     }
-    driver.textContent = driverName;
     customer.textContent = customerName;
-    driver.title = driverName;
     customer.title = customerName;
-    setState(driverState, driverLabel);
     setState(customerState, customerLabel);
   }
 
@@ -547,25 +533,20 @@
 
   function renderMetricsHover(p) {
     const customerEl = $('#customerMetrics');
-    const driverEl = $('#driverMetrics');
-    if (!customerEl || !driverEl) return;
+    if (!customerEl) return;
     if (!p) {
       paintMetricList(customerEl, null, '—');
-      paintMetricList(driverEl, null, '—');
       return;
     }
     const ms = p.multisign || {};
     if (ms.enabled) {
       const c = (ms.slots || []).find((s) => s.role === 'customer');
-      const d = (ms.slots || []).find((s) => s.role === 'driver');
       paintMetricList(customerEl, c && c.signed ? c.metrics : null, c && !c.signed ? '未签' : '—');
-      paintMetricList(driverEl, d && d.signed ? d.metrics : null, d && !d.signed ? '未签' : '—');
       return;
     }
     const q = p.quality || {};
     const signed = q.clarity !== 'skipped';
     paintMetricList(customerEl, signed ? q.metrics : null, signed ? '—' : '未签');
-    paintMetricList(driverEl, null, '未签');
   }
 
   function flowItem(idx, title, status, tip, ms) {
@@ -639,7 +620,7 @@
       }
       const parts = (ms.slots || []).map((s) => `${s.role_label || roleLabel(s.role)} ${slotOutcome(s)}`);
       if ((ms.extras || []).length) parts.push(`额外签名 ${ms.extras.length}`);
-      list.appendChild(flowItem(next(), '多方会签', mStatus, parts.join(' · '), ms.elapsed_ms));
+      list.appendChild(flowItem(next(), '客户签收栏位', mStatus, parts.join(' · '), ms.elapsed_ms));
     }
 
     const qStatus = qualityStatus(q);

@@ -144,10 +144,6 @@
             <div class="mh-title">客户签名指标</div>
             <div class="mh-list" id="customerMetrics"></div>
           </section>
-          <section class="mh-section">
-            <div class="mh-title">司机签名指标</div>
-            <div class="mh-list" id="driverMetrics"></div>
-          </section>
         </div>
       </div>
     </div>
@@ -174,11 +170,6 @@
           <span class="info-value" id="infoOrderNo">—</span>
         </div>
         <div class="info-row">
-          <span class="info-label">司机</span>
-          <span class="info-value" id="infoDriver">—</span>
-          <span class="sign-state" id="infoDriverState">—</span>
-        </div>
-        <div class="info-row">
           <span class="info-label">客户</span>
           <span class="info-value" id="infoCustomer">—</span>
           <span class="sign-state" id="infoCustomerState">—</span>
@@ -193,7 +184,7 @@
   <div class="cam-view-head">
     <div>
       <h2>实时摄像头</h2>
-      <span class="sub">签名栏特写 · 低分辨率预检 · 最新连续 3 帧综合</span>
+      <span class="sub">客户签收栏特写 · 低分辨率预检 · 最新连续 3 帧综合</span>
     </div>
     <span class="pill" id="camMetaPill">未连接</span>
   </div>
@@ -225,16 +216,16 @@
           <option value="off">关闭</option>
         </select>
       </label>
-      <span class="pill" title="实时检测固定为签名栏特写">取景：签名栏特写</span>
+      <span class="pill" title="实时检测固定为客户签收栏特写">取景：客户签收栏特写</span>
       <select class="chip-select" id="camDevice" title="选择摄像头"><option value="">选择摄像头</option></select>
       <label class="cam-check" id="camZoomWrap" hidden>变焦 <input type="range" id="camZoom" min="1" max="1" step="0.1"></label>
     </div>
     <p class="cam-note">
-      实时检测固定为「签名栏特写」：请让签名栏和防伪码同时清晰入镜，不需要拍整张回单。
+      实时检测固定为「客户签收栏特写」：请让客户签收栏和防伪码同时清晰入镜，不需要拍整张回单。
       系统先以低分辨率做快速预检（反光/阴影/二维码/签名），预检就绪后持续采集高清帧；
       服务端始终只保留并综合最近连续 3 帧：每来一帧窗口滑动一帧，而不是抓 3 帧后停下等下一批。
       特写模式下位置校验跳过，避免局部取景被误判为“签名不在签名栏”。
-      画面按 1080p（1920×1080）采集，特写只需让签名栏与防伪码清晰占据画面，兼顾流畅度与识别。
+      画面按 1080p（1920×1080）采集，特写只需让客户签收栏与防伪码清晰占据画面，兼顾流畅度与识别。
       不要贴得过近：签名和防伪码要完整入镜并留一点边距，否则近距离失焦或裁切会造成逐帧漏检。手机/局域网无法使用浏览器权限时，
       改用本机脚本：<code>python scripts/camera_audit.py --source 0</code>（USB）或
       <code>--source http://手机IP:8080/video</code>（IP Webcam），详见 README。

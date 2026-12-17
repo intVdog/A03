@@ -1,6 +1,9 @@
 # 物流回单智能签名审核系统 —— 默认配置
 # 每一节对应级联的一层，可单独替换
 
+# 审核/识别角色：只保留客户签收和防伪码，司机签字不参与审核/识别/界面。
+active_roles: [customer]
+
 detector:
   # 检测器可替换：换成任意 ultralytics 权重或导出的 .onnx 即可
   weights: weights/signature_yolo_best.pt

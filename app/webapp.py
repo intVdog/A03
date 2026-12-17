@@ -343,16 +343,17 @@ def _sign_text_recognizer() -> SignatureTextRecognizer:
 
 
 def recognize_sign_names(image: np.ndarray, result) -> dict[str, str]:
-    names = {"customer": "", "driver": ""}
+    """只识别客户签收姓名；司机签字已移除。"""
+    names = {"customer": ""}
     try:
         recognizer = _sign_text_recognizer()
         if result.multisign.enabled:
             for slot in result.multisign.slots:
-                if slot.signed and slot.box:
-                    text = recognizer.recognize(image, slot.box)
-                    slot.text = text
-                    if slot.role in names:
-                        names[slot.role] = text
+                if slot.role != "customer" or not (slot.signed and slot.box):
+                    continue
+                text = recognizer.recognize(image, slot.box)
+                slot.text = text
+                names["customer"] = text
         elif result.stage1.best is not None:
             names["customer"] = recognizer.recognize(image, result.stage1.best.box)
     except Exception as exc:  # noqa: BLE001
@@ -386,12 +387,14 @@ def gt_of(m: dict) -> dict:
         prefix = "已签发·" + prefix
     slots = m.get("slots") or []
     if slots:
-        signed = [s for s in slots if s.get("signed")]
-        extras = m.get("extra_signatures") or []
-        if not signed and not extras:
+        # 只审核客户签收；司机栏位和栏外额外签名不参与。
+        active_slots = [s for s in slots
+                        if str(s.get("role") or "signature") in ("customer", "signature")]
+        signed = [s for s in active_slots if s.get("signed")]
+        if not signed:
             return {"verdict": "reject", "label": prefix + "未签名", "reasons": ["no_signature"]}
         reasons: list[str] = []
-        for slot in slots:
+        for slot in active_slots:
             role = str(slot.get("role") or "signature")
             if slot.get("required") and not slot.get("signed"):
                 reasons.append(f"missing_signature_{role}")
@@ -400,8 +403,6 @@ def gt_of(m: dict) -> dict:
                     reasons.append(f"blur_{role}")
                 if slot.get("completeness") == "broken":
                     reasons.append(f"broken_{role}")
-        if extras:
-            reasons.append("extra_signature")
         if reasons:
             return {"verdict": "reject", "label": prefix + "不合格", "reasons": reasons}
         return {"verdict": "pass", "label": prefix + "合格", "reasons": []}
@@ -980,7 +981,7 @@ class Handler(BaseHTTPRequestHandler):
         elif sample_name:
             header_fields["order_no"] = sample_order_no(sample_name)
 
-        sign_text = {"customer": "", "driver": ""}
+        sign_text = {"customer": ""}
         if with_names:
             sign_text = recognize_sign_names(image, res)
         res.sign_text = sign_text
@@ -991,7 +992,6 @@ class Handler(BaseHTTPRequestHandler):
                 "order_no": header_fields.get("order_no", ""),
                 "order_time": header_fields.get("order_time", ""),
                 "customer_name": sign_text.get("customer", ""),
-                "driver_name": sign_text.get("driver", ""),
             }, CFG.database)
             apply_info_match(res, info)
         else:

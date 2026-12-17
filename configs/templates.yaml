@@ -26,6 +26,14 @@ templates:
     slots:
       - [0.379, 0.781, 0.710, 0.895]
 
+  # 新版 A4 打印回单双签版（与 outputs/print 模板一致）：客户中间、司机左侧
+  print_a4_dual:
+    slots:
+      - [0.379, 0.781, 0.710, 0.895]
+      - [0.060, 0.781, 0.363, 0.895]
+    roles: [customer, driver]
+    required: [true, true]
+
   # 真实回单常见版式：右下角客户签收栏（含少许容差）
   default:
     slots:

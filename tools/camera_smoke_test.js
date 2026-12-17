@@ -77,11 +77,11 @@ function assert(cond, msg) {
   assert((await page.title()).includes('实时摄像头'), '打开摄像头页面');
   assert(await page.evaluate(() => !document.querySelector('#camMode')
       && !document.querySelector('#camTemplate') && !document.querySelector('#camShot')),
-    '仅签名栏特写（无整页/模板/单帧旧入口）');
+    '仅客户签收栏特写（无整页/模板/单帧旧入口）');
   assert(await page.$eval('#camEnhance', (el) => ['auto', 'always', 'off'].includes(el.value)),
     '存在图像增强模式选择');
   const pageText = await page.evaluate(() => document.body.innerText);
-  assert(pageText.includes('签名栏特写'), '界面标明签名栏特写');
+  assert(pageText.includes('客户签收栏特写'), '界面标明客户签收栏特写');
   await page.click('#camStart');
 
   await page.waitForFunction(() => {

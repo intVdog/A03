@@ -221,7 +221,7 @@ class LayoutPositionChecker:
         self.min_overlap = min_overlap
         self.lower_bias = lower_bias
 
-    def candidate_slots(self, img: np.ndarray) -> list[Box]:
+    def candidate_slots(self, img: np.ndarray, topk: int | None = None) -> list[Box]:
         h, w = img.shape[:2]
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
         # 自适应二值化，抗光照不均
@@ -264,7 +264,7 @@ class LayoutPositionChecker:
             cands.append((prior, (float(x), float(y), float(x + cw), float(y + ch))))
 
         cands.sort(key=lambda t: t[0], reverse=True)
-        slots = [b for _, b in cands[: self.topk]]
+        slots = [b for _, b in cands[: (self.topk if topk is None else int(topk))]]
         if not slots:
             # 兜底：整页下半部分
             slots = [(0.0, h * self.lower_bias, float(w), float(h))]
@@ -375,6 +375,63 @@ class PositionValidator:
                     if v > best:
                         best, best_name = v, name
         return best_name if best >= self.auto_min_iou else "default"
+
+    def layout_multi_template(
+        self,
+        img: np.ndarray | None,
+        min_iou: float = 0.75,
+        topk: int = 12,
+    ) -> str | None:
+        """根据印刷版面中的多个签名框选择多签模板。
+
+        与只看检测签名的 ``select_multi_template`` 不同：即使只签了一栏，只要
+        版面上能同时找到模板全部必填签名栏对应的印刷框，也能确定多签模板，
+        从而正确应用角色过滤（当前只审核客户签收）。
+        """
+        if img is None:
+            return None
+        h, w = img.shape[:2]
+        scale = min(1.0, 1100.0 / float(max(h, w)))
+        small = img if scale >= 1.0 else cv2.resize(
+            img, (max(1, int(w * scale)), max(1, int(h * scale))),
+            interpolation=cv2.INTER_AREA)
+        try:
+            cands = self.layout_checker.candidate_slots(small, topk=topk)
+        except Exception:  # noqa: BLE001
+            return None
+        if not cands:
+            return None
+        sh, sw = small.shape[:2]
+        cand_norm = [(c[0] / sw, c[1] / sh, c[2] / sw, c[3] / sh) for c in cands]
+        store = self.template_checker.store
+        best_name: str | None = None
+        best_score = 0.0
+        for name, slots in store.templates.items():
+            if not store.is_multi(name) or name == "dual_sign" or name.startswith("camera_"):
+                continue
+            required = [i for i, ok in enumerate(store.required.get(name, [])) if ok]
+            if not required:
+                continue
+            edges: list[tuple[float, int, int]] = []
+            for si in required:
+                for ci, cand in enumerate(cand_norm):
+                    iou = _iou(slots[si], cand)
+                    if iou >= min_iou:
+                        edges.append((iou, si, ci))
+            edges.sort(key=lambda x: x[0], reverse=True)
+            assigned: dict[int, float] = {}
+            used_cands: set[int] = set()
+            for iou, si, ci in edges:
+                if si in assigned or ci in used_cands:
+                    continue
+                assigned[si] = iou
+                used_cands.add(ci)
+            if len(assigned) != len(required):
+                continue
+            score = sum(assigned.values())
+            if score > best_score:
+                best_name, best_score = name, score
+        return best_name
 
     def auto_multi_template(
         self,
