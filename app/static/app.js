@@ -316,9 +316,10 @@
     renderQuality(p);
     renderMultisign(p);
     renderMetrics(p);
+    renderInfoCard(p);
     renderJson(p);
     renderOverlay();
-    for (const id of ['#flowCard', '#qualityCard', '#metricsCard', '#jsonCard']) $(id).hidden = false;
+    for (const id of ['#flowCard', '#qualityCard', '#metricsCard', '#infoCard', '#jsonCard']) $(id).hidden = false;
     $('#zoomBtn').disabled = !p.annotated;
     $('#downloadBtn').disabled = !p.annotated;
   }
@@ -397,7 +398,7 @@
     const detStatus = dets.length ? 'pass' : 'fail';
     list.appendChild(flowItem(next(), '签名检测', detStatus,
       dets.length
-        ? `${dets.length} 个框 · 最高（校准） ${Number(p.best_score || 0).toFixed(2)} · ${p.model && p.model.sliced ? 'SAHI 切片' : '整图推理'}${p.model && p.model.enhanced ? ' · 曝光增强' : ''}`
+        ? `${dets.length} 个框 · 最高（校准） ${Number(p.best_score || 0).toFixed(2)} · ${p.model && p.model.sliced ? 'SAHI 切片' : '整图推理'}${p.model && p.model.enhanced ? ' · 图像增强' : ''}`
         : '未检测到签名',
       t.detect));
 
@@ -436,6 +437,12 @@
     list.appendChild(flowItem(next(), '质量分级', qStatus,
       `清晰度 ${STATUS_TEXT[q.clarity] || q.clarity || '—'} · 完整性 ${STATUS_TEXT[q.completeness] || q.completeness || '—'} · ${q.grader || ''}`,
       t.quality));
+
+    // 信息比对
+    if (p.info_match && p.info_match.status) {
+      list.appendChild(flowItem(next(), '信息比对', infoStatus(p.info_match),
+        infoTip(p.info_match), p.info_match.elapsed_ms));
+    }
 
     // 阶段4
     list.appendChild(flowItem(next(), '审核决策', p.verdict === 'pass' ? 'pass' : p.verdict === 'reject' ? 'fail' : 'manual',
@@ -487,6 +494,119 @@
 
   function roleLabel(role) {
     return ({ customer: '客户签收', driver: '司机签字', signature: '签名' })[role] || role;
+  }
+
+  function qualityOutcome(q) {
+    if (!q || q.clarity === 'skipped') return '—';
+    if (q.clarity === 'fail' || q.completeness === 'fail') return '不合格';
+    if (q.clarity === 'uncertain' || q.completeness === 'uncertain') return '待人工';
+    return '合格';
+  }
+
+  function slotOutcome(s) {
+    if (!s || !s.signed) return '未签';
+    if (s.position_ok === false) return '不合格';
+    return qualityOutcome({ clarity: s.clarity, completeness: s.completeness });
+  }
+
+  function outcomeClass(text) {
+    if (text === '合格' || text === '通过') return 'pass';
+    if (text === '不合格' || text === '未签') return 'fail';
+    if (text === '待人工') return 'manual';
+    return '';
+  }
+
+  function infoStatus(info) {
+    if (!info || !info.status || info.status === 'disabled') return 'skipped';
+    if (info.status === 'match') return 'pass';
+    if (info.status === 'mismatch' || info.status === 'not_found') return 'fail';
+    return 'manual';
+  }
+
+  function infoTip(info) {
+    if (!info || !info.status) return '';
+    if (info.status === 'disabled') return '信息比对未启用';
+    if (info.status === 'not_found') return '数据库未找到该单号';
+    if (info.status === 'no_order_no') return '未识别到单号';
+    if (info.status === 'db_error') return '数据库连接失败';
+    if (info.status === 'partial') {
+      const names = info.unverified || [];
+      return names.length ? '无法比对：' + names.join('、') : (info.summary || '部分信息无法比对');
+    }
+    if (info.status === 'match') {
+      const labels = (info.fields || []).filter((f) => f.status === 'match').map((f) => f.label);
+      return labels.length ? labels.join('、') + '一致' : (info.summary || '信息一致');
+    }
+    if (info.status === 'mismatch') {
+      const bad = (info.fields || []).filter((f) => f.status === 'mismatch');
+      if (bad.length === 1) {
+        const f = bad[0];
+        return `${f.label}不一致：识别 ${f.recognized || '—'} / 库 ${f.database || '—'}`;
+      }
+      return bad.length ? bad.map((f) => f.label).join('、') + '不一致' : (info.summary || '信息不一致');
+    }
+    return info.summary || '';
+  }
+
+  function renderInfoCard(p) {
+    const time = $('#infoTime');
+    const company = $('#infoCompany');
+    const orderNo = $('#infoOrderNo');
+    const driver = $('#infoDriver');
+    const customer = $('#infoCustomer');
+    const driverState = $('#infoDriverState');
+    const customerState = $('#infoCustomerState');
+    const hint = $('#infoHint');
+    if (!time || !company || !orderNo || !driver || !customer) return;
+
+    const setState = (el, text) => {
+      el.textContent = text;
+      el.className = 'sign-state ' + outcomeClass(text);
+    };
+    if (!p) {
+      time.textContent = '—';
+      company.textContent = '—';
+      orderNo.textContent = '—';
+      driver.textContent = '—';
+      customer.textContent = '—';
+      setState(driverState, '—');
+      setState(customerState, '—');
+      if (hint) hint.textContent = '';
+      return;
+    }
+
+    time.textContent = p.order_time || '—';
+    company.textContent = p.company || '—';
+    orderNo.textContent = p.order_no || '—';
+    company.title = company.textContent;
+    orderNo.title = orderNo.textContent;
+    if (hint) hint.textContent = infoTip(p.info_match || {});
+
+    const ms = p.multisign || {};
+    let customerName = (p.sign_text && p.sign_text.customer) || '未识别';
+    let driverName = (p.sign_text && p.sign_text.driver) || '未识别';
+    let customerLabel = '—';
+    let driverLabel = '—';
+    if (ms.enabled) {
+      const c = (ms.slots || []).find((s) => s.role === 'customer');
+      const d = (ms.slots || []).find((s) => s.role === 'driver');
+      customerLabel = c ? slotOutcome(c) : '—';
+      driverLabel = d ? slotOutcome(d) : '—';
+      if (c && c.text) customerName = c.text;
+      if (d && d.text) driverName = d.text;
+      if (!d || !d.signed) driverName = '—';
+    } else {
+      const q = p.quality || {};
+      customerLabel = (p.detections || []).length ? qualityOutcome(q) : '未签';
+      driverName = '—';
+      if (!p.detections || !p.detections.length) customerName = '未检测到签名';
+    }
+    driver.textContent = driverName;
+    customer.textContent = customerName;
+    driver.title = driverName;
+    customer.title = customerName;
+    setState(driverState, driverLabel);
+    setState(customerState, customerLabel);
   }
 
   function renderMultisign(p) {

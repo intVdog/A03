@@ -138,6 +138,19 @@ class CameraConfig:
 
 
 @dataclass
+class DatabaseConfig:
+    """物流信息库配置；没有 MySQL 时默认关闭。"""
+    enabled: bool = False
+    host: str = "127.0.0.1"
+    port: int = 3306
+    user: str = "root"
+    password: str = "123456"
+    name: str = "logistics"
+    table: str = "logistics_info"
+    connect_timeout: int = 3
+
+
+@dataclass
 class PipelineConfig:
     detector: DetectorConfig = field(default_factory=DetectorConfig)
     enhance: EnhanceConfig = field(default_factory=EnhanceConfig)
@@ -147,6 +160,7 @@ class PipelineConfig:
     llm: LLMConfig = field(default_factory=LLMConfig)
     decision: DecisionPolicy = field(default_factory=DecisionPolicy)
     camera: CameraConfig = field(default_factory=CameraConfig)
+    database: DatabaseConfig = field(default_factory=DatabaseConfig)
     out_dir: str = "outputs"
 
     @classmethod
@@ -170,5 +184,6 @@ class PipelineConfig:
             llm=pick(LLMConfig, raw.get("llm")),
             decision=DecisionPolicy.from_dict(raw.get("decision")),
             camera=pick(CameraConfig, raw.get("camera")).resolved(),
+            database=pick(DatabaseConfig, raw.get("database")),
             out_dir=raw.get("out_dir", "outputs"),
         )

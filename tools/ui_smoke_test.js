@@ -65,9 +65,12 @@ function assert(cond, msg) {
   const verdict = await page.$eval('#verdictTitle', (el) => el.textContent.trim());
   const verdict2 = await page.$eval('#verdictTitle', (el) => el.textContent.trim());
   assert(['合格', '不合格', '转人工'].includes(verdict), `样本审核结论: ${verdict}`);
-  assert(await page.$('#flowList li') !== null, '四层流水线已渲染');
+  assert(await page.$('#flowList li') !== null, '审核流水线已渲染');
   const flowN = (await page.$$('#flowList li')).length;
-  assert(flowN === 4 || flowN === 5, `流水线阶段数 ${flowN}（防伪开启时为 5）`);
+  assert(flowN >= 5 && flowN <= 6, `流水线阶段数 ${flowN}（含信息比对）`);
+  assert(await page.$eval('#infoCard', (el) => !el.hidden), '识别信息卡可见');
+  const orderText = await page.$eval('#infoOrderNo', (el) => el.textContent.trim());
+  assert(orderText && orderText !== '—', `识别信息卡显示单号: ${orderText}`);
   assert(await page.$('.gt-row:not([hidden])') !== null, '真值对照行可见');
   assert(await page.$eval('#viewImg', (img) => img.naturalWidth > 0), '回单图片已加载');
   assert((await page.$$('.box')).length >= 1, '图像叠加层画出了检测框');

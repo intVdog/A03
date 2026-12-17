@@ -75,6 +75,12 @@ src/sigaudit/
   capture.py            # 采集预处理：纸张边缘/透视/反光/阴影/模糊、坐标映射
   consensus.py          # 同一回单 2~4 帧的一致性投票
   pdf.py                # 多页 PDF 按页栅格化（pdftoppm）
+  enhance.py            # 检测前低光/过曝增强（gamma、CLAHE、降噪、锐化）
+  camera_align.py       # 实时下半部分取景、参考框跟踪与坐标映射
+  order_no.py           # 单号、公司、日期 OCR 字段解析
+  sign_text.py          # 客户/司机签名姓名识别与去章
+  info_match.py         # 识别字段与物流数据库比对
+  ocr.py                # RapidOCR 共享封装
   llm.py                # 可选：转人工样本交给大模型复核（OpenAI 兼容接口）
   pipeline.py           # 级联编排，逐层计时、逐层可替换
   config.py schema.py utils.py
@@ -1047,3 +1053,43 @@ ultralytics 8.4.239 + opencv 4.10.0 + numpy 1.26.4。
   OpenCV 实现，主流程不受影响。升级到 Python 3.10+ 后可装 3.x。
 - `scripts\env.sh` 里的 `LD_LIBRARY_PATH`、`TMPDIR` 等是 Linux 专用；Windows 脚本只设置
   `PATH` / `PYTHONPATH` / `OMP_NUM_THREADS`，其余保持系统默认。
+
+---
+
+## 15. 单号识别与物流数据库比对
+
+单张 Web 审核会在检测之后识别回单抬头和签名姓名，并将结果与 MySQL 物流信息表比对。
+字段包括单号、公司、时间、司机名和客户名；识别结果在结果区的“识别信息”卡片中展示，
+信息比对状态也会显示在审核流水线中。摄像头实时链路和批量任务默认不启用这套 OCR 与
+数据库比对，避免逐帧调用 OCR 影响实时帧率。
+
+依赖与启动方式如下：
+
+```bash
+# 1. 安装 OCR 和 MySQL 客户端
+python -m pip install rapidocr_onnxruntime pymysql
+
+# 2. 启动项目内 MySQL 并建表
+source scripts/env.sh
+./scripts/mysql_start.sh
+./scripts/mysql.sh -uroot -p123456 < database/schema.sql
+
+# 3. 导入回单数据（默认数据不含日期，脚本会先用 OCR 补日期）
+python tools/import_logistics_db.py
+
+# 4. 打开配置中的数据库开关
+# configs/default.yaml
+# database:
+#   enabled: true
+```
+
+当前仓库的 `configs/default.yaml` 中 `database.enabled` 默认是 `false`。这样在没有
+MySQL 或 OCR 依赖的本地环境中，合并后的审核仍可照常运行；启用数据库比对后，数据库
+连接失败、单号不存在或字段不一致会按原有安全策略进入不合格或转人工。数据库连接参数、
+表名和超时时间在 `database` 配置节中，单号识别与签名姓名识别依赖
+`rapidocr_onnxruntime`，数据库访问依赖 `pymysql`。未安装 OCR 时，Web 服务会在启动时
+输出一次提示，并使用样本真值中的单号兜底。
+
+`/api/audit` 支持 `order_no=0` 和 `names=0` 关闭单号识别或姓名识别，适合只做检测和
+质量抽检的场景。`tools/make_pass_dataset.py` 可为多签评测集贴防伪码并生成 `data/pass`，
+示例库会自动纳入其中一部分带防伪码的双签样本。

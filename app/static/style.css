@@ -735,3 +735,26 @@ details pre {
   .cam-view-head { padding: 0 14px; margin-top: 14px; }
   #cameraView .cam-layout { padding-top: 10px; }
 }
+
+/* ------------------------------------------------------------ 单号与签名信息 */
+#infoCard { display: flex; flex-direction: column; min-height: 0; }
+#infoCard .card-head { flex: none; }
+.info-list { flex: 1; display: flex; flex-direction: column; justify-content: center; gap: 12px; min-height: 0; }
+.info-row { display: flex; align-items: center; gap: 8px; }
+.info-label { width: 40px; flex: none; color: var(--text-faint); font-size: 12px; }
+.info-value {
+  flex: 1; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px; font-weight: 600; color: var(--text);
+}
+.sign-state {
+  padding: 2px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 600;
+  color: var(--text-dim); background: var(--surface-2); white-space: nowrap;
+}
+.sign-state.pass { color: var(--pass); background: var(--pass-soft); }
+.sign-state.fail { color: var(--fail); background: var(--fail-soft); }
+.sign-state.manual { color: var(--manual); background: var(--manual-soft); }
+
+/* 40 个示例在侧栏内滚动，避免页面被样本列表拉长 */
+.sample-grid { max-height: 420px; overflow-y: auto; overscroll-behavior: contain; padding-right: 2px; }

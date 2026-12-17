@@ -16,6 +16,7 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ipynb_checkpoints/
+data/order_no_cache.json
 
 # 训练运行目录（Ultralytics 默认输出）
 runs/

@@ -24,7 +24,7 @@ class FakeDetector:
     def __init__(self, boxes):
         self.boxes = list(boxes)
 
-    def detect(self, image, closeup=False):
+    def detect(self, image, closeup=False, pre_enhanced=False):
         dets = [Detection(box=tuple(b), score=0.9) for b in self.boxes]
         s1 = Stage1Result(detections=dets, has_signature=bool(dets))
         s1.best = max(dets, key=lambda d: d.score) if dets else None
@@ -32,7 +32,7 @@ class FakeDetector:
 
 
 class FakeGrader:
-    def grade_box(self, img, box, pad_ratios=None):
+    def grade_box(self, img, box, pad_ratios=None, enhanced=False):
         return Stage3Result(clarity="pass", completeness="pass",
                             clarity_conf=0.95, completeness_conf=0.95)
 

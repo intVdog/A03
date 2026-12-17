@@ -24,7 +24,7 @@ class FakeGrader:
         self.customer_uncertain = customer_uncertain
         self.driver_uncertain = driver_uncertain
 
-    def grade_box(self, img, box):
+    def grade_box(self, img, box, **kwargs):
         is_customer = box[0] >= 500
         fail = self.customer_fail if is_customer else self.driver_fail
         uncertain = self.customer_uncertain if is_customer else self.driver_uncertain

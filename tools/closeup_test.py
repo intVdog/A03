@@ -98,10 +98,10 @@ def main() -> int:
     # 模拟“全图这一刻漏检、但预检刚有签名框”：提示裁剪应能复核当前帧。
     orig_detect = pipe.detector.detect
 
-    def _miss_full(img, closeup=False):
+    def _miss_full(img, closeup=False, pre_enhanced=False):
         if img.shape[:2] == (fh, fw):
             return Stage1Result(detections=[], has_signature=False, best=None, elapsed_ms=1.0)
-        return orig_detect(img, closeup=closeup)
+        return orig_detect(img, closeup=closeup, pre_enhanced=pre_enhanced)
 
     pipe.detector.detect = _miss_full
     try:

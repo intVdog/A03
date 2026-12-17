@@ -157,6 +157,7 @@ class SlotResult:
     det_score: float = 0.0
     quality: Stage3Result = field(default_factory=Stage3Result)
     reason: str = ""
+    text: str = ""
 
     @property
     def quality_pass(self) -> bool:
@@ -231,6 +232,11 @@ class DecisionResult:
             "slot_mismatch_driver": "司机签字偏离签名栏超过 50%",
             "duplicate_signature": "同一签名栏出现重复签名",
             "extra_signature": "检测到签名栏外的额外签名",
+            "info_mismatch": "回单信息与数据库不匹配",
+            "info_not_found": "数据库未找到该单号",
+            "no_order_no": "未识别到单号",
+            "db_error": "数据库比对失败",
+            "info_partial": "部分信息无法比对",
             "position": "签名位置异常（不在签名栏内）",
             "blur": "签名模糊、不清晰",
             "broken": "签名不完整、笔画断裂或缺失",
@@ -269,6 +275,8 @@ class AuditResult:
     decision: DecisionResult = field(default_factory=DecisionResult)
     preprocess: dict[str, Any] = field(default_factory=dict)  # 透视校正/裁剪等预处理信息
     consensus: dict[str, Any] = field(default_factory=dict)   # 多帧一致性投票信息
+    sign_text: dict[str, str] = field(default_factory=dict)
+    info_match: dict[str, Any] = field(default_factory=dict)
     total_ms: float = 0.0
     error: str = ""
 
@@ -297,6 +305,9 @@ class AuditResult:
             "slot_states": "|".join(
                 f"{s.role}:{'signed' if s.signed else 'unsigned'}" for s in self.multisign.slots
             ),
+            "customer_name": self.sign_text.get("customer", ""),
+            "driver_name": self.sign_text.get("driver", ""),
+            "info_match": self.info_match.get("status", ""),
             "position": self.stage2.status,
             "overlap": round(self.stage2.overlap, 4),
             "clarity": self.stage3.clarity,

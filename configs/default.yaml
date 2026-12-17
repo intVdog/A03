@@ -110,6 +110,10 @@ decision:
   require_provenance: true    # 与 provenance.enabled 一起开
   weights:
     no_signature: 1.0
+    missing_signature: 1.0
+    duplicate_signature: 0.7
+    extra_signature: 0.8
+    slot_mismatch: 0.8
     position: 0.8
     blur: 0.7
     broken: 0.7
@@ -131,5 +135,15 @@ camera:
   # 在实时页面点击“锁定签收框”后保存的参考画面（以及同名 .json 坐标）。
   # 后续帧用特征匹配跟踪这张回单，不再依赖纸张四角是否在画面内。
   reference_image: configs/camera_reference.jpg
+
+database:
+  enabled: false  # 本机没有 MySQL 时默认关闭；启动并导入物流库后改为 true
+  host: 127.0.0.1
+  port: 3306
+  user: root
+  password: "123456"
+  name: logistics
+  table: logistics_info
+  connect_timeout: 3
 
 out_dir: outputs

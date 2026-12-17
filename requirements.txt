@@ -22,6 +22,12 @@ tqdm>=4.66
 # 二维码识别（可选：opencv-contrib 缺失时更稳的备用解码器）
 zxing-cpp>=2.3
 
+# 单号识别（OCR）；已用 conda 安装 opencv 时可改用 --no-deps 安装 rapidocr_onnxruntime 并单独安装 pyclipper
+rapidocr_onnxruntime>=1.4
+
+# 物流信息库比对
+pymysql>=1.1
+
 # 模型导出 / ONNX 部署
 onnx>=1.15
 onnxruntime>=1.17
