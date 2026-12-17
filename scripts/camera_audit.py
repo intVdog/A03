@@ -78,6 +78,8 @@ def pipeline_from_args(args) -> SignatureAuditPipeline:
         cfg.decision.require_provenance = False
     if args.weights:
         cfg.detector.weights = args.weights
+    if getattr(args, "enhance", None):
+        cfg.enhance.mode = args.enhance
     if args.template:
         cfg.position.template = args.template
     # 实时摄像头固定为签名栏特写：局部取景没有整页版面，跳过位置校验
@@ -302,6 +304,8 @@ def main() -> int:
     ap.add_argument("--weights", default=None, help="覆盖检测权重（例如 ONNX）")
     ap.add_argument("--template", default=None, help="指定签名栏模板（默认按配置 auto）")
     ap.add_argument("--no-sahi", action="store_true", help="关闭 SAHI 切片")
+    ap.add_argument("--enhance", default=None, choices=["auto", "always", "off"],
+                    help="图像增强：auto/always/off（默认使用配置）")
     ap.add_argument("--no-provenance", action="store_true", help="关闭防伪码校验（仅调试）")
     ap.add_argument("--width", type=int, default=1920, help="请求的摄像头宽度（0=不设置；默认 1080p 特写，兼顾流畅度）")
     ap.add_argument("--height", type=int, default=1080, help="请求的摄像头高度（0=不设置）")

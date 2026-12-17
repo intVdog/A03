@@ -114,7 +114,8 @@ decision:
     invalid_provenance: 1.0
 
 database:
-  enabled: true
+  # 本地/演示环境默认关闭；启动 MySQL 并安装 pymysql 后改成 true 即可启用物流库比对
+  enabled: false
   host: 127.0.0.1
   port: 3306
   user: root

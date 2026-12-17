@@ -159,10 +159,13 @@ outputs/                # 评测结果 JSON / 打印测试单；大体积训练/
   框几何取两次并集（切片框常只框住一条横画）；避免空白单据被切片误检。
 - **低置信增强**：原始分数 < `enhance_below`（默认 0.75）时再试灰度图 / BGR 最大通道，
   只有与原最佳框重叠且分数更高的候选才替换（真实手写拍照更稳；见 8.9）。
-- **低光增强（检测前）**：`enhance.mode: auto` 时先判断亮度/对比度，偏暗或“偏暗+低对比”才执行
-  **gamma 校正 → CLAHE → 降噪 → 锐化**，全部只作用于 LAB 的亮度通道，不改尺寸与几何，
-  检测框坐标可直接沿用；正常光照（含白底回单）原图直通，白天指标不受影响。阈值与强度见
-  `configs/default.yaml` 的 `enhance` 节；`tools/bench_lowlight.py` 复现低光 A/B 对比。
+- **图像增强（检测前）**：`enhance.mode: auto` 时先判断亮度/对比度，偏暗或“偏暗+低对比”才执行
+  **gamma 校正 → CLAHE → 降噪 → 锐化**；过曝/高光溢出另走压暗+CLAHE 分支。全部只作用于 LAB
+  的亮度通道，不改尺寸与几何，检测框坐标可直接沿用；正常光照（含白底回单）原图直通。
+  增强只在流水线入口做一次，检测/位置/质量共用同一张图；实时预检与摄像头帧也共用该增强器，
+  可在摄像头控制栏选择 `auto/always/off`，接口参数为 `enhance=`。阈值与强度见
+  `configs/default.yaml` 的 `enhance` 节；`tools/bench_lowlight.py`、`tools/bench_overexposure.py`
+  复现 A/B 对比。
 - **置信度校准**：`detector.calibration` 指向 Platt 参数文件；报告/决策使用校准后概率，
   原始 YOLO 分数保存在 `raw_score`。阈值仍按原始分数配置，流水线自动映射（见 8.9）。
 - **检测器可替换**：任何 ultralytics 权重或导出的 ONNX 都直接可用；换权重后重跑校准。
@@ -308,8 +311,8 @@ python tools/evaluate.py audit  --config configs/default.yaml
 | GET | `/sample/<name>` | 示例图片 |
 | GET | `/camera` | 统一前端的实时摄像头视图（与 `/` 同一份页面） |
 | GET | `/api/templates` | 模板列表（前端下拉用） |
-| POST | `/api/precheck` | 实时签名栏特写预检：反光/阴影/空白、二维码、签名与是否可开始滚动采样 |
-| POST | `/api/camera/frame` | 摄像头滚动窗口：每次上传 1 帧；服务端缓存逐帧结果、窗口始终滑动到最近连续 3 帧，返回综合结论（不足 3 帧返回 `sampling`）；实时窗口固定签名栏特写 |
+| POST | `/api/precheck` | 实时签名栏特写预检：反光/阴影/空白、二维码、签名与是否可开始滚动采样；可选 `enhance=auto/always/off` |
+| POST | `/api/camera/frame` | 摄像头滚动窗口：每次上传 1 帧；服务端缓存逐帧结果、窗口始终滑动到最近连续 3 帧，返回综合结论（不足 3 帧返回 `sampling`）；实时窗口固定签名栏特写；可选 `enhance=auto/always/off` |
 | POST | `/api/audit` | 审核：multipart `file=` 或 JSON `{"sample": "..."}`；`annotated=0` 跳过标注图；`position=template/layout/none`；`closeup=1` 启用签名栏特写策略（跳过位置校验并用多裁切质量 TTA）；`rectify=1` 自动裁边校正 |
 | POST | `/api/audit_consensus` | 一次性上传 2~4 帧做多帧综合（离线队列/批处理/调试；摄像头在线实时模式走 `/api/camera/frame`） |
 | POST | `/api/jobs` | 提交图片/多页 PDF 异步批处理任务 |
@@ -690,6 +693,8 @@ python scripts/run_audit.py --input 照片.jpg --registry outputs/print/ledger.j
    3 帧**后逐帧审核、取判定最佳的一帧出结论，不做置信度/质量平均。每来一帧窗口就滑一帧，而不是抓 3 帧后停一段时间
    再抓下一批；不足 3 帧时页面显示「采样中 n/3」。页面实时叠加签名框和防伪码框，右侧显示
    结论/类别/原因/防伪状态；支持「停止」「自动实时」「自动采样」、切换摄像头。
+   控制栏「图像增强」提供自动/强制/关闭三档；预检和滚动帧共用该设置，增强生效时预检提示
+   和检测流水线会显示“图像增强”。
    特写模式不要求整页版面：**位置校验跳过**，避免局部画面被误判为“签名不在签名栏”；质量
    分级采用多裁切 ROI TTA（默认裁切已明确通过时提前跳过，减少耗时的三倍质量推理）；检测低置信
    时追加增强视图，低光下用 gamma/自动对比度多视图一致复核；滚动帧若偶发漏检，用预检刚给出的
@@ -853,3 +858,30 @@ ultralytics 8.4.239 + opencv 4.10.0 + numpy 1.26.4。
   OpenCV 实现，主流程不受影响。升级到 Python 3.10+ 后可装 3.x。
 - `scripts\env.sh` 里的 `LD_LIBRARY_PATH`、`TMPDIR` 等是 Linux 专用；Windows 脚本只设置
   `PATH` / `PYTHONPATH` / `OMP_NUM_THREADS`，其余保持系统默认。
+
+---
+
+## 15. 单号识别、签名姓名与物流数据库比对
+
+本次合并 Qunikin 分支后新增：
+
+- **回单抬头/单号识别**：`order_no.py` 识别公司、订单号、时间；Web 单张接口和批量任务都会带回
+  `order_no / company / order_time`，示例库与批量列表优先展示单号。
+- **签名姓名识别**：`sign_text.py` 对多签模板逐栏识别客户/司机姓名；单签时识别唯一签名，
+  结果写入 `sign_text` 并在“识别信息”卡片展示。`/api/audit` 可传 `names=0` 关闭；
+  摄像头帧不跑姓名 OCR，保持实时帧率。
+- **物流信息比对**：`info_match.py` 将单号/公司/时间/客户名/司机名与 MySQL 物流表比对，
+  结果写入 `info_match` 并参与最终判决；`database.enabled` 默认关闭（本机演示不依赖 MySQL），
+  需要时再打开：
+
+```bash
+python -m pip install pymysql
+source scripts/env.sh
+./scripts/mysql_start.sh
+./scripts/mysql.sh -uroot -p123456 < database/schema.sql
+python tools/import_logistics_db.py
+# 然后设置 configs/default.yaml 的 database.enabled: true
+```
+
+- 单号/姓名 OCR 依赖 `rapidocr_onnxruntime`；未安装时服务仍可启动，只是关闭相应文字识别。
+- 示例库启动时不逐张跑 OCR，单号先取缓存/元数据，真正审核时再识别并缓存，避免拖慢启动。

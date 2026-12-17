@@ -276,8 +276,9 @@
   function precheckGuideText(p) {
     const recs = (p.recommendations || []).filter((r) => r.code !== 'ready');
     const warn = recs.slice(0, 2).map((r) => r.text).join(' ');
-    if (p.ready) return warn ? '预检就绪（提醒）：' + warn : '预检就绪：自动连续采样，始终取最新连续 3 帧综合判定';
-    return warn ? '预检：' + warn : '预检：请调整取景';
+    const enh = p.enhance && p.enhance.applied ? '（图像增强已启用）' : '';
+    if (p.ready) return (warn ? '预检就绪（提醒）：' + warn : '预检就绪：自动连续采样，始终取最新连续 3 帧综合判定') + enh;
+    return (warn ? '预检：' + warn : '预检：请调整取景') + enh;
   }
 
   function renderPrecheck(p) {
@@ -368,6 +369,7 @@
       if (!blob) return;
       const fd = new FormData();
       fd.append('file', blob, 'precheck.jpg');
+      fd.append('enhance', $('#camEnhance').value || 'auto');
       const p = await postJson('/api/precheck', fd);
       if (!S.running || session !== S.sessionId) return;
       S.preReady = !!p.ready;
@@ -422,7 +424,8 @@
       await window.SigQueue.enqueue({
         kind: 'consensus',
         frames,
-        options: { closeup: true, annotated: false, source: 'camera' },
+        options: { closeup: true, annotated: false, source: 'camera',
+                   enhance: $('#camEnhance').value || 'auto' },
       });
       if (window.SigQueue.refreshBadge) window.SigQueue.refreshBadge();
     } catch (e) { /* 队列失败保留在页面提示 */ }
@@ -440,6 +443,7 @@
       fd.append('session', session);
       fd.append('annotated', '0');
       fd.append('source', 'camera');
+      fd.append('enhance', $('#camEnhance').value || 'auto');
       const hint = precheckHint();
       if (hint) fd.append('hint', hint);
       const p = await postJson('/api/camera/frame', fd);
@@ -559,7 +563,7 @@
     flow.innerHTML = '';
     const dets = p.detections || [];
     row(flow, '签名检测', dets.length
-      ? `${dets.length} 个框 · 最高分（校准） ${Number(p.best_score || 0).toFixed(2)}${p.model && p.model.enhanced ? ' · 曝光增强' : ''}`
+      ? `${dets.length} 个框 · 最高分（校准） ${Number(p.best_score || 0).toFixed(2)}${p.model && p.model.enhanced ? ' · 图像增强' : ''}`
       : '未检测到签名',
       dets.length ? 'ok' : 'bad');
     row(flow, '签名栏位置', '特写模式跳过', 'warn');
@@ -621,6 +625,10 @@
   }
 
   // ------------------------------------------------------------ 初始化
+  fetch('/api/health').then((r) => r.json()).then((j) => {
+    const sel = $('#camEnhance');
+    if (sel && j && ['auto', 'always', 'off'].includes(j.enhance)) sel.value = j.enhance;
+  }).catch(() => {});
   bindQueue();
   realtimeLoop();
   if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {

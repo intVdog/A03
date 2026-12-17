@@ -618,7 +618,7 @@
     const detStatus = dets.length ? 'pass' : 'fail';
     list.appendChild(flowItem(next(), '签名检测', detStatus,
       dets.length
-        ? `${dets.length} 个框 · 最高（校准） ${Number(p.best_score || 0).toFixed(2)} · ${p.model && p.model.sliced ? 'SAHI 切片' : '整图推理'}${p.model && p.model.enhanced ? ' · 曝光增强' : ''}`
+        ? `${dets.length} 个框 · 最高（校准） ${Number(p.best_score || 0).toFixed(2)} · ${p.model && p.model.sliced ? 'SAHI 切片' : '整图推理'}${p.model && p.model.enhanced ? ' · 图像增强' : ''}`
         : '未检测到签名',
       t.detect));
 

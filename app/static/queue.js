@@ -133,6 +133,7 @@
     if (o.position != null) fd.append('position', String(o.position));
     if (o.source != null) fd.append('source', String(o.source));
     if (o.closeup) fd.append('closeup', '1');
+    if (o.enhance != null) fd.append('enhance', String(o.enhance));
     fd.append('rectify', o.rectify ? '1' : '0');
     fd.append('annotated', o.annotated === false ? '0' : '1');
     return fd;

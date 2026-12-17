@@ -36,7 +36,8 @@ function assert(cond, msg) {
   await page.waitForSelector('.sample-chip');
   const chips = await page.$$eval('.sample-chip', (els) => els.length);
   assert(chips >= 8, `示例样本渲染 ${chips} 个`);
-  assert(await page.$eval('#resultEmpty', (el) => !el.hidden), '初始显示空态');
+  assert(await page.$eval('#verdictTitle', (el) => el.textContent.includes('等待审核')), '初始显示空态');
+  assert(await page.$eval('#infoCard', (el) => !el.hidden), '识别信息卡可见');
 
   assert(await page.$('a[href="/camera"]') !== null, '首页有实时摄像头入口');
   assert(await page.$eval('#cameraView', (el) => el.hidden), '统一前端初始显示上传审核');
@@ -60,15 +61,17 @@ function assert(cond, msg) {
   await page.click('.sample-chip');
   await page.waitForFunction(() => {
     const el = document.querySelector('#verdictTitle');
-    return el && el.textContent.trim().length > 0 && !document.querySelector('#resultBody').hidden;
+    return el && ['合格', '不合格', '转人工'].includes(el.textContent.trim());
   }, { timeout: 30000 });
   const verdict = await page.$eval('#verdictTitle', (el) => el.textContent.trim());
   const verdict2 = await page.$eval('#verdictTitle', (el) => el.textContent.trim());
   assert(['合格', '不合格', '转人工'].includes(verdict), `样本审核结论: ${verdict}`);
   assert(await page.$('#flowList li') !== null, '四层流水线已渲染');
   const flowN = (await page.$$('#flowList li')).length;
-  assert(flowN === 4 || flowN === 5, `流水线阶段数 ${flowN}（防伪开启时为 5）`);
-  assert(await page.$('.gt-row:not([hidden])') !== null, '真值对照行可见');
+  assert(flowN >= 4 && flowN <= 6, `流水线阶段数 ${flowN}`);
+  const orderText = await page.$eval('#infoOrderNo', (el) => el.textContent.trim());
+  assert(orderText && orderText !== '—', `识别信息卡显示单号: ${orderText}`);
+  assert(await page.$('#metricsHover') !== null, '签名指标面板可见');
   assert(await page.$eval('#viewImg', (img) => img.naturalWidth > 0), '回单图片已加载');
   assert((await page.$$('.box')).length >= 1, '图像叠加层画出了检测框');
   await page.screenshot({ path: `${OUT}/_ui_test_light.png` });

@@ -253,16 +253,18 @@ class SignatureDetector:
 
     # ------------------------------------------------------------ 推理入口
     def detect(self, image: str | Path | np.ndarray, closeup: bool = False,
-               pre_enhanced: bool = False) -> Stage1Result:
+               pre_enhanced: bool = False, auto_enhance: bool = True) -> Stage1Result:
         """检测签名。
 
         ``pre_enhanced=True`` 表示调用方已经做过低光/过曝增强（流水线统一入口），
-        这里不再重复处理，避免二次增强与额外耗时；``closeup`` 保留特写漏检救援。
+        这里不再重复处理，避免二次增强与额外耗时；流水线会传
+        ``auto_enhance=False``，由统一的增强模式决定是否增强。直接调用检测器
+        （脚本/评测）仍默认自动增强。``closeup`` 保留特写漏检救援。
         """
         t0 = time.perf_counter()
         img = _load_image(image)
         enhanced = bool(pre_enhanced)
-        if not pre_enhanced:
+        if not pre_enhanced and auto_enhance:
             img, einfo = self.enhancer(img)
             enhanced = bool(einfo.get("applied"))
         h, w = img.shape[:2]

@@ -197,7 +197,8 @@ def _run_job(job_id: str) -> None:
                 res = PIPE.run(img, template=opt.get("template") or None,
                                image_name=name, position_method=opt.get("position"),
                                rectify=bool(opt.get("rectify")),
-                               closeup=bool(opt.get("closeup")))
+                               closeup=bool(opt.get("closeup")),
+                               enhance_mode=opt.get("enhance"))
             payload = build_payload(res, img, name=name, with_annotated=bool(opt.get("annotated", True)))
             payload["source"] = opt.get("source") or ""
             with JOB_LOCK:
@@ -667,6 +668,7 @@ def build_payload(res, img: np.ndarray, *, name: str, image_url: str | None = No
         "order_no": order_no,
         "company": company,
         "order_time": order_time,
+        "enhance": res.preprocess.get("enhance", {}),
         "provenance": {
             "status": res.provenance.status,
             "reason": res.provenance.reason,
@@ -735,6 +737,7 @@ class Handler(BaseHTTPRequestHandler):
                     "detector": Path(CFG.detector.weights).stem if CFG else "",
                     "grader": PIPE.grader.backend if PIPE else "",
                     "sahi": str(CFG.detector.use_sahi) if CFG else "",
+                    "enhance": CFG.enhance.mode if CFG else "",
                     "samples": len(SAMPLES),
                     "jobs": len(JOBS),
                 })
@@ -817,6 +820,14 @@ class Handler(BaseHTTPRequestHandler):
             return default
         return str(value).lower() not in ("0", "false", "no", "off", "")
 
+    @staticmethod
+    def _enhance_mode(value: str | None = None) -> str | None:
+        """图像增强模式：auto / always / off；空值表示使用配置默认。"""
+        raw = str(value or "").strip().lower()
+        raw = {"1": "always", "true": "always", "yes": "always", "on": "always",
+               "0": "off", "false": "off", "no": "off"}.get(raw, raw)
+        return raw if raw in ("auto", "always", "off") else None
+
     def _img(self, data: bytes) -> np.ndarray:
         img = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
         if img is None:
@@ -855,6 +866,7 @@ class Handler(BaseHTTPRequestHandler):
             "source": get("source", "") or "",
             "annotated": Handler._flag(get("annotated"), True),
             "closeup": Handler._flag(get("closeup"), False),
+            "enhance": Handler._enhance_mode(get("enhance")),
         }
 
     @staticmethod
@@ -956,7 +968,8 @@ class Handler(BaseHTTPRequestHandler):
         with LOCK:
             res = PIPE.run(image, template=template, image_name=image_name,
                            position_method=position_method, rectify=opts["rectify"],
-                           closeup=bool(opts.get("closeup")))
+                           closeup=bool(opts.get("closeup")),
+                           enhance_mode=opts.get("enhance"))
 
         header_fields = {"order_no": "", "company": "", "order_time": ""}
         if with_order_no:
@@ -1011,7 +1024,7 @@ class Handler(BaseHTTPRequestHandler):
         if PIPE is None:
             raise ServiceUnavailable("模型尚未加载")
         with LOCK:
-            payload = PIPE.precheck(image)
+            payload = PIPE.precheck(image, enhance_mode=Handler._enhance_mode(form.getvalue("enhance")))
         self._json(payload)
 
     def _post_camera_frame(self) -> None:
@@ -1028,8 +1041,10 @@ class Handler(BaseHTTPRequestHandler):
             raise ServiceUnavailable("模型尚未加载")
         sid = str(form.getvalue("session") or "").strip()[:128] or uuid.uuid4().hex
         hint = self._hint_box(form.getvalue("hint"))
+        enhance_mode = Handler._enhance_mode(form.getvalue("enhance"))
         with LOCK:
-            res = PIPE.run(image, image_name=image_name, closeup=True, hint_box=hint)
+            res = PIPE.run(image, image_name=image_name, closeup=True, hint_box=hint,
+                           enhance_mode=enhance_mode)
         frames = append_camera_frame(sid, res)
         if len(frames) < CAMERA_WINDOW:
             self._json({"session_id": sid, "sampling": True,
@@ -1059,7 +1074,8 @@ class Handler(BaseHTTPRequestHandler):
         with LOCK:
             results = [PIPE.run(img, template=opts.get("template"), image_name=name,
                                 position_method=opts.get("position"), rectify=opts["rectify"],
-                                closeup=bool(opts.get("closeup")))
+                                closeup=bool(opts.get("closeup")),
+                                enhance_mode=opts.get("enhance"))
                        for (name, _), img in zip(files, frames)]
         best = combine_frames(results)
         selected_idx = int(best.consensus.get("selected_frame", 0))

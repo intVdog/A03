@@ -194,6 +194,20 @@ class SignatureAuditPipeline:
     def decision(self) -> DecisionMaker:
         return self._decision
 
+    @staticmethod
+    def _normalize_enhance_mode(value: str | None) -> str:
+        raw = str(value or "").strip().lower()
+        raw = {"1": "always", "true": "always", "yes": "always", "on": "always",
+               "0": "off", "false": "off", "no": "off"}.get(raw, raw)
+        return raw if raw in ("auto", "always", "off") else ""
+
+    def _enhancer_for_mode(self, mode: str | None):
+        wanted = self._normalize_enhance_mode(mode) or self._normalize_enhance_mode(
+            self.cfg.enhance.mode) or "auto"
+        if wanted == self._normalize_enhance_mode(self.cfg.enhance.mode):
+            return self._enhancer, wanted
+        return LowLightEnhancer(replace(self.cfg.enhance, mode=wanted)), wanted
+
     # -------------------------------------------------------------- 单张审核
     def run(
         self,
@@ -204,6 +218,7 @@ class SignatureAuditPipeline:
         rectify: bool = False,
         closeup: bool = False,
         hint_box: tuple[float, float, float, float] | None = None,
+        enhance_mode: str | None = None,
     ) -> AuditResult:
         t0 = time.perf_counter()
         if closeup:
@@ -219,7 +234,9 @@ class SignatureAuditPipeline:
             result.total_ms = (time.perf_counter() - t0) * 1000.0
             return result
 
-        img, enhance_info = self._enhancer(img)
+        enhancer, enhance_mode_used = self._enhancer_for_mode(enhance_mode)
+        img, enhance_info = enhancer(img)
+        enhance_info = {**enhance_info, "mode": enhance_mode_used}
         pre_enhanced = bool(enhance_info.get("applied"))
         h, w = img.shape[:2]
         work = img
@@ -244,6 +261,7 @@ class SignatureAuditPipeline:
                 preprocess = {"rectified": False,
                               "reason": "未找到有明显背景的纸张边缘，保持原图"}
         result.preprocess = preprocess
+        result.preprocess["enhance"] = enhance_info
 
         # ---- 阶段0：防伪来源校验（可选）----
         if self.cfg.provenance.enabled:
@@ -251,7 +269,8 @@ class SignatureAuditPipeline:
 
         # ---- 阶段1：签名检测 ----
         result.stage1 = self.detector.detect(work, closeup=closeup,
-                                             pre_enhanced=pre_enhanced)
+                                             pre_enhanced=pre_enhanced,
+                                             auto_enhance=False)
         if pre_enhanced:
             result.stage1.enhanced = True
         # 特写滚动帧若偶发漏检，用预检刚给出的签名位置做一次局部 ROI 复核；
@@ -371,7 +390,8 @@ class SignatureAuditPipeline:
         if gx2 - gx1 < 32 or gy2 - gy1 < 32:
             return None
         crop = work[gy1:gy2, gx1:gx2]
-        s1 = self.detector.detect(crop, closeup=True, pre_enhanced=pre_enhanced)
+        s1 = self.detector.detect(crop, closeup=True, pre_enhanced=pre_enhanced,
+                                  auto_enhance=False)
         if s1.best is None:
             return None
         for det in s1.detections:
@@ -380,7 +400,8 @@ class SignatureAuditPipeline:
         return s1
 
     # -------------------------------------------------------------- 拍照预检
-    def precheck(self, image: str | Path | np.ndarray) -> dict:
+    def precheck(self, image: str | Path | np.ndarray,
+                 enhance_mode: str | None = None) -> dict:
         """签名栏特写的低分辨率快速预检。
 
         只做实时特写需要的事：取景质量检查、二维码/签名是否存在、是否可开始采样。
@@ -397,11 +418,17 @@ class SignatureAuditPipeline:
             src, (max(1, int(w * scale)), max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
         sw, sh = work.shape[1], work.shape[0]
         checks = image_checks(work)
+        enhancer, enhance_mode_used = self._enhancer_for_mode(enhance_mode)
+        analysis, enhance_info = work, {"applied": False, "reason": "off", "steps": []}
+        if not checks.get("blank"):
+            analysis, enhance_info = enhancer(work)
+        enhance_info = {**enhance_info, "mode": enhance_mode_used}
+        enh_applied = bool(enhance_info.get("applied"))
         qr_required = bool(self.cfg.decision.require_provenance)
         prov = ProvenanceResult(status="skipped")
         qinfo: dict = {"present": False, "decoded": False, "regions": [], "bbox": None}
         if self.cfg.provenance.enabled and not checks.get("blank"):
-            prov, qinfo = probe_qr(work, self.provenance, try_regions=True, fast=False)
+            prov, qinfo = probe_qr(analysis, self.provenance, try_regions=True, fast=False)
 
         skip_reason = ""
         if checks.get("blank"):
@@ -412,11 +439,14 @@ class SignatureAuditPipeline:
         s1 = None
         s3 = None
         if not skip_reason:
-            s1 = self.detector.detect(work, closeup=True)
+            s1 = self.detector.detect(analysis, closeup=True, pre_enhanced=enh_applied,
+                                      auto_enhance=False)
             _filter_qr_detections(s1, prov.bbox)
             if s1.best is not None:
                 s3 = self.grader.grade_box(
-                    work, s1.best.box, pad_ratios=self.cfg.quality.closeup_pad_ratios)
+                    analysis, s1.best.box,
+                    pad_ratios=self.cfg.quality.closeup_pad_ratios,
+                    enhanced=s1.enhanced)
 
         dets = []
         best_box = None
@@ -483,6 +513,12 @@ class SignatureAuditPipeline:
             },
             "signature": {"box": best_box},
             "detections": dets,
+            "enhance": {
+                "mode": enhance_mode_used,
+                "applied": enh_applied,
+                "reason": enhance_info.get("reason", ""),
+                "steps": list(enhance_info.get("steps") or []),
+            },
             "recommendations": recs,
         }
 
@@ -553,4 +589,5 @@ class SignatureAuditPipeline:
                 "manual_below_score": self.cfg.decision.manual_below_score,
                 "position_fail_is_manual": self.cfg.decision.position_fail_is_manual,
             },
+            "enhance": {"mode": self.cfg.enhance.mode},
         }

@@ -218,6 +218,13 @@
       <button class="chip-btn" id="camStop" type="button" disabled>停止</button>
       <label class="cam-check"><input type="checkbox" id="camAuto" checked> 自动实时</label>
       <label class="cam-check"><input type="checkbox" id="camAutoShot" checked> 自动采样</label>
+      <label class="cam-check">图像增强
+        <select class="chip-select" id="camEnhance" title="实时预检和滚动帧的图像增强模式">
+          <option value="auto" selected>自动</option>
+          <option value="always">强制</option>
+          <option value="off">关闭</option>
+        </select>
+      </label>
       <span class="pill" title="实时检测固定为签名栏特写">取景：签名栏特写</span>
       <select class="chip-select" id="camDevice" title="选择摄像头"><option value="">选择摄像头</option></select>
       <label class="cam-check" id="camZoomWrap" hidden>变焦 <input type="range" id="camZoom" min="1" max="1" step="0.1"></label>
