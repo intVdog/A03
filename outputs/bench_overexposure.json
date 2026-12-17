@@ -1,0 +1,39 @@
+{
+  "n": 40,
+  "normal": {
+    "off": {
+      "n_images": 36,
+      "n_boxes": 38,
+      "box_recall": 1.0,
+      "image_recall": 1.0,
+      "mean_conf": 0.8093,
+      "enhanced_images": 0
+    },
+    "auto": {
+      "n_images": 36,
+      "n_boxes": 38,
+      "box_recall": 1.0,
+      "image_recall": 1.0,
+      "mean_conf": 0.8093,
+      "enhanced_images": 0
+    }
+  },
+  "simulated_overexposed": {
+    "off": {
+      "n_images": 36,
+      "n_boxes": 38,
+      "box_recall": 0.9211,
+      "image_recall": 0.9722,
+      "mean_conf": 0.7637,
+      "enhanced_images": 0
+    },
+    "auto": {
+      "n_images": 36,
+      "n_boxes": 38,
+      "box_recall": 0.9211,
+      "image_recall": 0.9722,
+      "mean_conf": 0.7756,
+      "enhanced_images": 36
+    }
+  }
+}

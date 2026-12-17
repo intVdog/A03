@@ -26,6 +26,7 @@ from .classifier import QualityGrader
 from .config import PipelineConfig
 from .decision import DecisionMaker, derive_category
 from .detector import SignatureDetector, _load_image
+from .enhance import LowLightEnhancer
 from .position import PositionValidator
 from .llm import LLMReviewer
 from .provenance import ProvenanceChecker, probe_qr
@@ -67,6 +68,8 @@ class SignatureAuditPipeline:
         decision: DecisionMaker | None = None,
     ) -> None:
         self.cfg = cfg or PipelineConfig()
+        # 低光增强只在这里做一次，检测/防伪/位置/质量共用同一视角，避免重复处理
+        self._enhancer = LowLightEnhancer(self.cfg.enhance)
         self._detector = detector
         self._position = position
         self._position_layout = None
@@ -110,6 +113,7 @@ class SignatureAuditPipeline:
                 max_det=d.max_det,
                 min_area=d.min_area,
                 backend=d.backend,
+                enhance=self.cfg.enhance,
             )
         return self._detector
 
@@ -163,6 +167,7 @@ class SignatureAuditPipeline:
                 rule_thresholds=q.rule,
                 device=q.device,
                 pad_ratio=q.pad_ratio,
+                enhanced_clarity_hi=q.enhanced_clarity_hi,
             )
         return self._grader
 
@@ -213,6 +218,8 @@ class SignatureAuditPipeline:
             result.total_ms = (time.perf_counter() - t0) * 1000.0
             return result
 
+        img, enhance_info = self._enhancer(img)
+        pre_enhanced = bool(enhance_info.get("applied"))
         h, w = img.shape[:2]
         work = img
         inv_h = None
@@ -242,11 +249,14 @@ class SignatureAuditPipeline:
             result.provenance = self.provenance.check(work)
 
         # ---- 阶段1：签名检测 ----
-        result.stage1 = self.detector.detect(work, closeup=closeup)
+        result.stage1 = self.detector.detect(work, closeup=closeup,
+                                             pre_enhanced=pre_enhanced)
+        if pre_enhanced:
+            result.stage1.enhanced = True
         # 特写滚动帧若偶发漏检，用预检刚给出的签名位置做一次局部 ROI 复核；
         # 只在全图完全没有候选时触发，不会用旧框伪造当前帧结果。
         if closeup and result.stage1.best is None and hint_box is not None:
-            recovered = self._recover_with_hint(work, hint_box)
+            recovered = self._recover_with_hint(work, hint_box, pre_enhanced=pre_enhanced)
             if recovered is not None:
                 recovered.elapsed_ms += result.stage1.elapsed_ms
                 result.stage1 = recovered
@@ -277,7 +287,8 @@ class SignatureAuditPipeline:
         else:
             result.stage3 = self.grader.grade_box(
                 work, result.stage1.best.box,
-                pad_ratios=self.cfg.quality.closeup_pad_ratios if closeup else None)
+                pad_ratios=self.cfg.quality.closeup_pad_ratios if closeup else None,
+                enhanced=result.stage1.enhanced)
 
         # ---- 决策层 ----
         result.decision = self._decision.decide(result.stage1, result.stage2, result.stage3,
@@ -301,7 +312,8 @@ class SignatureAuditPipeline:
         return result
 
     def _recover_with_hint(self, work: np.ndarray,
-                           hint_box: tuple[float, float, float, float]):
+                           hint_box: tuple[float, float, float, float],
+                           pre_enhanced: bool = False):
         """用归一化提示框裁出局部区域再检测一次，坐标全部映射回原图。"""
         x1n, y1n, x2n, y2n = [float(v) for v in hint_box]
         h, w = work.shape[:2]
@@ -315,7 +327,7 @@ class SignatureAuditPipeline:
         if gx2 - gx1 < 32 or gy2 - gy1 < 32:
             return None
         crop = work[gy1:gy2, gx1:gx2]
-        s1 = self.detector.detect(crop, closeup=True)
+        s1 = self.detector.detect(crop, closeup=True, pre_enhanced=pre_enhanced)
         if s1.best is None:
             return None
         for det in s1.detections:

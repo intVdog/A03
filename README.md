@@ -159,6 +159,10 @@ outputs/                # 评测结果 JSON / 打印测试单；大体积训练/
   框几何取两次并集（切片框常只框住一条横画）；避免空白单据被切片误检。
 - **低置信增强**：原始分数 < `enhance_below`（默认 0.75）时再试灰度图 / BGR 最大通道，
   只有与原最佳框重叠且分数更高的候选才替换（真实手写拍照更稳；见 8.9）。
+- **低光增强（检测前）**：`enhance.mode: auto` 时先判断亮度/对比度，偏暗或“偏暗+低对比”才执行
+  **gamma 校正 → CLAHE → 降噪 → 锐化**，全部只作用于 LAB 的亮度通道，不改尺寸与几何，
+  检测框坐标可直接沿用；正常光照（含白底回单）原图直通，白天指标不受影响。阈值与强度见
+  `configs/default.yaml` 的 `enhance` 节；`tools/bench_lowlight.py` 复现低光 A/B 对比。
 - **置信度校准**：`detector.calibration` 指向 Platt 参数文件；报告/决策使用校准后概率，
   原始 YOLO 分数保存在 `raw_score`。阈值仍按原始分数配置，流水线自动映射（见 8.9）。
 - **检测器可替换**：任何 ultralytics 权重或导出的 ONNX 都直接可用；换权重后重跑校准。
@@ -510,6 +514,76 @@ python tools/benchmark.py --n 30 --compare-sahi
 > 注意：`configs/detector_calibration.json` 是针对当前权重拟合的。更换检测权重后请重跑
 > `python tools/fit_calibration.py`；若找不到校准文件，系统会自动退回原始分数。
 
+### 8.10 低光增强（本轮）
+
+**问题**：手机在弱光下拍回单时，签名笔画暗、噪声大，检测器常直接漏检
+（真实样例 `data/samples/user_photo_1.png` 压暗后 top-1 为空）。
+
+**做法**（`src/sigaudit/enhance.py`，在图片进入 YOLO 前执行）：
+
+1. 亮度/对比度检测：平均亮度 < `dark_luma`（85），或“偏暗（<140）+ 低对比（p95-p5<65）”
+   才触发；正常白底回单整图对比度天然很低，靠亮度约束避免误启用。结果写入
+   `Stage1Result.enhanced`。
+2. 处理链：自适应 gamma（把均值抬到 `target_luma=120`）→ CLAHE（clip 2.0、8×8）
+   → fastNlMeans 降噪 → 非锐化掩模。只改 LAB 的亮度通道，不改尺寸/几何，向后兼容。
+3. 只在流水线入口做一次，检测/位置/质量共用同一张增强图；检测器收到
+   `pre_enhanced=True` 时跳过原有的灰度/最大通道兜底，避免重复处理。
+
+**结果**（`tools/bench_lowlight.py`，测试集 32 张/34 个签名框，模拟低光=亮度×0.26–0.44+噪声+模糊）：
+
+| 设置 | 框召回 | 图级召回 | 平均置信度 |
+| --- | --- | --- | --- |
+| 正常光照，不增强 | 100% | 100% | 0.806 |
+| 低光，不增强 | 70.6% | 75.0% | 0.692 |
+| 低光，auto 增强 | **88.2%**（+17.6pp） | **90.6%** | 0.713 |
+
+正常光照样本（21 张）强制增强 A/B：召回保持 100%，平均置信度 0.814→0.803，
+因此默认 `auto` 不改变白天行为。极暗照片即使检测恢复，质量层仍可能判“清晰度不合格”
+并给出重拍建议；需要端到端放行时可调 `enhance.mode: always` 或放宽质量阈值。
+
+**质量阈值重标定（低光图专用）**：质量模型没见过“增强后”的输入分布，同一张清晰
+签名在增强域的概率会整体下移（60 张低光样本：清晰类均值 0.761、5% 分位 0.079），
+导致检测恢复了却被判“模糊”。因此对增强图单独启用
+`quality.enhanced_clarity_hi: 0.70`（只覆盖 clarity 的 pass 阈值，low 不动）。
+在 59 张低光 ROI 上对比：0.85 时漏判清晰 28 张、模糊误放行 2 张；0.70 时漏判 24 张、
+误放行仍 2 张，故取 0.70。注意该阈值只能缓解“概率轻度下移”的情况；若增强后模型
+仍给出极低概率（<0.05，说明模型在增强域把清晰签名当成模糊），靠调阈值救不回来，
+需要重训质量模型或改进增强链。极端欠曝（均值 <45）即使增强也可能仍判 uncertain，
+属预期行为；需要可改走人工复核。
+
+### 8.11 过曝/强光增强（本轮）
+
+**问题**：逆光、闪光灯或白天强光直射时，回单整体被抬亮、高光截断，黑色签名被冲成
+浅灰，YOLO 在过曝图上召回下降（测试集模拟过曝：框召回 92.1%、图级 97.2%）。
+
+**做法**（`src/sigaudit/enhance.py`，与低光增强共用同一入口）：
+
+1. 触发条件：平均亮度 ≥ `bright_luma`（215）且暗像素（<100）占比 ≤ `bright_dark_ratio`
+   （0.001，即墨迹几乎被冲淡）。正常白底回单有大量深色文字/二维码，`dark_ratio` 不会
+   低于阈值，因此不会误触发；结果写入 `Stage1Result.enhanced`，`reason="overexposed"`。
+2. 处理链：LAB 亮度通道固定 gamma（1.6，压暗中间调）→ CLAHE（clip 3.0、8×8）→ 可选
+   锐化。不降噪（过曝噪声已被高光截断掩盖），不改几何。
+3. 只在流水线入口做一次，检测/位置/质量共用同一张增强图，规则与低光分支一致。
+
+**结果**（`tools/bench_overexposure.py`，测试集 36 张/38 个签名框，模拟过曝=×1.15–1.35
++100–130 亮度偏移+高光截断+轻微模糊）：
+
+| 设置 | 框召回 | 图级召回 | 平均置信度 | 触发增强图片 |
+| --- | --- | --- | --- | --- |
+| 正常光照，auto | 100% | 100% | 0.809 | 0/36 |
+| 过曝，不增强 | 92.1% | 97.2% | 0.764 | — |
+| 过曝，auto（当前参数） | **92.1%** | **97.2%** | **0.776** | 36/36 |
+
+参数扫描（7 组 gamma/clip/sharpen）显示：带锐化（0.35）会让框召回掉到 89.5%；
+`gamma=1.6 + clip=3.0 + sharpen=0` 召回与不增强持平、置信度略升，故采用该组默认值。
+单图冒烟：模拟过曝（均值 251.9、dark_ratio 0.0003）触发，对比度 8→27，耗时约 124ms；
+原图（均值 148.8）不触发。增强前后对比见 `outputs/overexposed_test.png`（由复跑脚本在本地生成，不入库）。
+
+**注意**：质量模型同样没见过“过曝增强后”的输入分布，过曝照片即使检测恢复，清晰度仍可能
+被判 uncertain/不合格；需要时按 8.10 的 `quality.enhanced_clarity_hi` 思路放宽，或走人工复核。
+参数全部可配：`enhance.bright_luma / bright_dark_ratio / bright_gamma / bright_clip_limit /
+bright_sharpen`。
+
 ## 9. 防伪码校验（默认开启：无有效码即不合格）
 
 > 默认配置 `provenance.enabled=true`、`decision.require_provenance=true`、
@@ -743,3 +817,39 @@ python scripts/camera_audit.py --source 0 --no-provenance
   `[好,好,好] → [好,好,空] → [好,空,空] → …` 的每次滑动后都只保留最近连续 3 帧；
   `tools/closeup_test.py` 验证 12 张特写帧在特写模式下
   全部通过，并对照旧整页位置校验的误拒数；同时检查低光漏检救援与“擦除签名+旧框提示”不误检。
+
+---
+
+## 14. Windows 环境（本机实测）
+
+原 `scripts/env.sh` / `setup_env.sh` 是 Linux 版（bash + micromamba）。Windows 上用等价的
+PowerShell 脚本，环境装在 `env\venv`，**复用本机 Anaconda 已有的 torch**（含 CUDA），
+避免重下 2GB+ 的 GPU 轮子：
+
+```powershell
+# 从零重建（幂等，可重复执行；缺 torch 时会直接报错提示）
+powershell -ExecutionPolicy Bypass -File scripts\setup_env.ps1
+
+# 每开一个新终端先激活（等价于 source scripts/env.sh）
+. .\scripts\env.ps1
+
+# 单张审核 / 批量 / Web 演示
+python scripts\run_audit.py --input data\samples\user_photo_1.png --no-provenance
+python scripts\run_audit.py --input data\synthetic\images --limit 100 --out outputs\batch --no-provenance
+python app\webapp.py --port 7860        # 打开 http://127.0.0.1:7860
+```
+
+不想敲命令：**双击项目根目录的 `启动演示.bat`** 即可——它会检测 7860 端口，未启动就拉起
+演示服务（新开一个 python 控制台窗口），就绪后自动打开浏览器；停止服务就是关掉那个窗口。
+只想用命令行时，也可以双击 `启动演示.bat` 后不关窗口，或在 PowerShell 里执行上面的命令。
+
+实测组合：Python 3.9.7（Anaconda）+ torch 2.7.1+cu118（RTX 4060 Laptop，CUDA 可用）+
+ultralytics 8.4.239 + opencv 4.10.0 + numpy 1.26.4。
+
+两个与 Linux 版不同、容易踩的点：
+
+- **zxing-cpp**：3.x 在 Python 3.9 上没有预编译轮子，直接 `pip install` 会触发 CMake 源码编译并失败。
+  `setup_env.ps1` 用 `--only-binary=:all:` 装到 2.2.0；它是可选依赖，缺失时二维码解码会自动退回
+  OpenCV 实现，主流程不受影响。升级到 Python 3.10+ 后可装 3.x。
+- `scripts\env.sh` 里的 `LD_LIBRARY_PATH`、`TMPDIR` 等是 Linux 专用；Windows 脚本只设置
+  `PATH` / `PYTHONPATH` / `OMP_NUM_THREADS`，其余保持系统默认。
