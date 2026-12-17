@@ -1554,6 +1554,7 @@
         url: raw || p.annotated || '',
         payload: p,
         status: p.verdict || 'manual',
+        order_no: String(p.order_no || (p.provenance && p.provenance.order_id) || '').trim(),
         annotatedPreview: !raw,
       };
     });

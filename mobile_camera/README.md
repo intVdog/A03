@@ -53,7 +53,8 @@ APK 内含检测模型和推理引擎，流程一至流程四全部在手机端�
 手机端只需要启动信息查询服务；`7861` 只返回物流记录，不做识别核对。
 
 ```bash
-python3 app/mobile_info.py --host 0.0.0.0 --port 7861
+source scripts/env.sh
+python app/mobile_info.py --host 0.0.0.0 --port 7861
 ```
 
 或者用根目录脚本同时启动桌面审核服务（`7860`）和手机信息查询服务（`7861`）：

@@ -25,6 +25,7 @@
 
 ```bash
 # 仅启动手机信息查询服务（只返回物流记录，不做核对）
+source scripts/env.sh
 python app/mobile_info.py --host 0.0.0.0 --port 7861
 
 # 或同时启动桌面 7860 与手机 7861
@@ -58,9 +59,9 @@ python scripts/run_audit.py --input data/synthetic/images --limit 100 --out outp
 # 3b) 多页 PDF / 多进程（扫描仪、高拍仪导出的 PDF 按页拆分）
 python scripts/run_audit.py --input 回单扫描.pdf --workers 4 --out outputs/batch
 
-# 4) 一键启动统一前端（上传审核 + 实时摄像头在同一个页面；默认验防伪码）
+# 4) 一键启动统一前端（上传审核 + 实时检测同页）与手机信息查询服务（7860 + 7861；默认验防伪码）
 ./start.sh                           # 打开 http://127.0.0.1:7860
-# 也可以手工启动（等价；可通过 --port 改端口）
+# 也可以手工启动 7860 主服务（手机 7861 需另起 app/mobile_info.py；可通过 --port 改端口）
 python app/webapp.py --port 7860
 
 # 5) ONNX 部署（先导出，再用 ONNX 配置跑）
@@ -83,7 +84,7 @@ python scripts/run_audit.py --input 回单.jpg --config configs/deploy_onnx.yaml
 ## 2. 目录结构
 
 ```
-start.sh                # 一键启动统一前端（激活环境 + 启动 Web 服务）
+start.sh                # 一键启动 7860 主服务 + 7861 手机信息查询服务
 configs/
   default.yaml          # 四层参数（检测/位置/质量/决策）
   templates.yaml        # 签名栏模板库（归一化坐标）
@@ -100,6 +101,12 @@ src/sigaudit/
   pdf.py                # 多页 PDF 按页栅格化（pdftoppm）
   llm.py                # 可选：转人工样本交给大模型复核（OpenAI 兼容接口）
   pipeline.py           # 级联编排，逐层计时、逐层可替换
+  logistics.py          # 物流库读写、地址补齐、自动单号、查询
+  info_match.py         # 识别字段与物流库比对
+  multisign.py          # 多签模板与角色过滤
+  ocr.py order_no.py sign_text.py qwen_ocr.py  # 抬头/单号/姓名识别与云端兜底
+  receipt_generator.py  # 防伪回单 PDF 生成
+  enhance.py            # 低光/低对比/过曝增强
   config.py schema.py utils.py
 tools/
   fetch_datasets.py     # 下载开源签名数据集（HF 镜像，带 429 退避）
@@ -115,6 +122,8 @@ tools/
   calibrate_thresholds.py    # 双阈值标定 + 规则阈值分位标定
   evaluate.py           # 检测层 mAP / 端到端审核准确率
   eval_position.py      # 阶段2 独立验证（真值框隔离检测噪声）
+  import_logistics_db.py  # 汇总本地/MySQL 物流库
+  make_print_pair.py  # 生成带码/无码打印测试对
   issue_receipt.py      # 签发：贴带签名防伪二维码 + 写登记表
   verify_provenance.py  # 批量验防伪码（解二维码 -> 验签 -> 查登记表）
   provenance_demo.py    # 防伪演示：签发真回单 + 四类伪造 + 端到端判决
@@ -132,8 +141,11 @@ scripts/
   env.sh                # 环境激活（source 一次）
   run_audit.py          # 批量审核 CLI
   camera_audit.py       # 实时摄像头：USB / 手机 IP Webcam / RTSP / 视频文件
-app/webapp.py           # 标准库 HTTP 服务（静态资源 + JSON API）
-app/static/             # 前端：index.html / style.css / app.js / camera.js / queue.js（单页切换上传审核/摄像头）
+app/webapp.py           # 标准库 HTTP 服务（静态资源 + 审核/批处理/物流 API）
+app/mobile_info.py      # 手机端 7861 只读信息查询服务（只返回物流记录，不做核对）
+app/static/             # 前端：index.html / style.css / app.js / queue.js / generator.* / logistics.*
+mobile_camera/          # Android 本机推理工程、模型/ORT 资源和 APK 构建脚本
+docs/                   # 文档与当前界面预览图（ui-*.png）
 environment.yml         # conda 环境定义
 weights/                # 权重（检测 + 质量分类器）
 data/                   # 数据集（raw / synthetic / detection / quality）
@@ -188,7 +200,7 @@ outputs/                # 评测结果 JSON / 打印测试单；大体积训练/
   **gamma 校正 → CLAHE → 降噪 → 锐化**；过曝/高光溢出另走压暗+CLAHE 分支。全部只作用于 LAB
   的亮度通道，不改尺寸与几何，检测框坐标可直接沿用；正常光照（含白底回单）原图直通。
   增强只在流水线入口做一次，检测/位置/质量共用同一张图；实时预检与摄像头帧也共用该增强器，
-  可在摄像头控制栏选择 `auto/always/off`，接口参数为 `enhance=`。阈值与强度见
+  当前页面实时模式固定 `auto`，接口支持 `enhance=auto/always/off`。阈值与强度见
   `configs/default.yaml` 的 `enhance` 节；`tools/bench_lowlight.py`、`tools/bench_overexposure.py`
   复现 A/B 对比。
 - **置信度校准**：`detector.calibration` 指向 Platt 参数文件；报告/决策使用校准后概率，
@@ -296,11 +308,15 @@ python tools/evaluate.py audit  --config configs/default.yaml
 
 ## 7. 前端界面
 
-浏览器打开 `http://127.0.0.1:7860`（推荐直接执行 `./start.sh`）。单页应用，原生 HTML/CSS/JS，
-无构建步骤、无 CDN 依赖；顶栏「实时摄像头 / 返回审核」在**同一个前端**内切换上传审核和实时摄像头，
-`/camera` 只是打开同一份前端并默认切到摄像头视图的直达地址。
+浏览器打开 `http://127.0.0.1:7860`（推荐执行 `./start.sh`）。单页应用，原生 HTML/CSS/JS，
+无构建步骤、无 CDN 依赖。顶栏提供：
 
-后端只负责静态资源与 JSON 接口。
+- **实时检测**：在当前查看器内切换实时摄像头检测；
+- **查询物流信息**：打开 `/logistics`；
+- **新建物流订单**：打开 `/generator`；
+- **主题按钮**：切换亮/暗主题。
+
+`/camera` 现在只作为兼容旧链接，仍返回同一主页面，不会自动开启摄像头。
 
 ![亮色主题](docs/ui-light.png)
 
@@ -309,62 +325,66 @@ python tools/evaluate.py audit  --config configs/default.yaml
 **功能**
 
 - **亮/暗双主题**：顶栏按钮或快捷键 `T` 切换，首次跟随系统 `prefers-color-scheme`，
-  选择写入 `localStorage`；`?theme=light|dark` 可强制指定。所有颜色走 CSS 变量，
-  切换有过渡。
-- **模板选择**：工具栏下拉可选"自动 / 各版式模板"，上传和示例审核都可指定。
-- **图像叠加层**：检测框与签名栏用 DOM 叠加在原图上（不是把框画死进图片），
-  可分别开关「检测框 / 签名栏」，随主题变色、随图片缩放对齐。
-- **流水线**：每层显示状态（通过 / 不通过 / 跳过 / 待人工）与耗时；
-  默认最前面有「防伪来源」行，关闭防伪码时少一行。
-- **质量分级**：清晰度、完整性的判定置信度进度条（tooltip 里是占位概率）。
+  选择写入 `localStorage`；`?theme=light|dark` 可强制指定。所有颜色走 CSS 变量，切换有过渡。
+- **模板选择**：工具栏下拉可选“自动 / 各版式模板”，用于上传和示例审核；实时检测模式隐藏模板下拉。
+- **图像叠加层**：检测框与签名栏用 DOM 叠加在原图上（不是把框画死进图片），可分别开关
+  「检测框 / 签名栏」，随主题变色、随图片缩放对齐。
+- **流水线**：右侧按「防伪来源 → 签名检测 → 签名栏位置/客户签收栏位 → 质量分级 → 信息比对」
+  展示逐层状态与耗时。
+- **识别信息 / 信息比对**：右侧两张卡片一次只展开一个；“识别信息”显示时间/公司/单号/客户，
+  “信息比对”展示识别值和物流库值。左侧识别值可直接编辑，修改后本地重新计算字段状态、
+  流水线与结论。
+- **质量分级**：清晰度、完整性的判定置信度进度条（悬浮指标卡显示占位概率）。
 - **传统指标**：拉普拉斯方差、填充率、最大连通域占比、碎连通域数、笔画宽度、墨迹占比。
-- **真值对照**：示例库 18 张（含 2 张已签发）。默认开启防伪码校验后，未签发样本的
-  真值按当前策略显示为「·无防伪码（应拒）」，界面直接显示「真值 vs 预测」是否一致。
-- **批量审核**：多选或拖入多张图片/多页 PDF → 后台异步任务队列逐页推理，左侧队列带结论徽标、
-  进度和结论分布条；断网时进入 IndexedDB 离线队列。
-- **放大 / 下载标注图**：标注图由后端 `annotate()` 生成，含中文结论条。
-- **深链**：`/?sample=syn_00895.jpg` 打开即审核；`?still=1` 关闭动效（截图/录屏用）。
-- **实时摄像头**：顶栏「实时摄像头」在同一个单页内切换到摄像头视图（`/camera` 直达也可），
-  低分辨率预检、最新 3 帧滚动采样、多帧综合审核、在线/离线队列与上传审核共用同一前端和接口；
-  详见第 10 节。
-- **二维码生成器**：顶栏「二维码生成器」打开 `/generator`，输入客户名、单号、日期后生成
-  与打印模板同版式的回单 PDF；二维码写入客户名、单号、日期和校验码，详见第 16 节。
+- **示例回单**：示例库共 40 张；卡片显示序号和单号，序号颜色按真值（合格/不合格）区分，
+  界面不再显示旧版真值标签。默认开启防伪码校验后，未签发样本实际显示“未检测到防伪码”。
+- **批量审核**：多选或拖入多张图片/多页 PDF → 后台异步任务队列逐页推理；左侧批量队列带
+  结论徽标、进度和结论分布条，完成后显示识别到的单号。
+- **放大 / 下载标注图**：标注图由后端 `annotate()` 生成，含中文结论条；按钮在查看器右下角。
+- **深链**：`/?sample=ms_00001.jpg` 打开即审核；`?still=1` 关闭动效（截图/录屏用）。
+- **实时检测**：顶栏「实时检测」在当前查看器内切换近距离摄像头检测（`/camera` 只是同一
+  页面的旧链接）；预检、最新连续 3 帧滚动窗口、叠加框、结论与信息比对同步刷新，详见第 10 节。
+- **查询物流信息**：顶栏「查询物流信息」打开 `/logistics`，按公司、客户、单号、发货地址、
+  收货地址和日期范围筛选，结果表格分页请求最新 200 条。
+- **新建物流订单**：顶栏「新建物流订单」打开 `/generator`，填写公司、客户、发货地址、
+  收货地址后自动生成单号、日期、防伪二维码和回单 PDF，并写入物流库与签发登记表；详见第 16 节。
+
+![批量队列](docs/ui-batch.png)
 
 **接口**
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/` | 前端页面 |
+| GET | `/` | 前端页面（上传审核 + 实时检测） |
 | GET | `/static/<file>` | 静态资源 |
+| GET | `/camera` | 兼容旧链接，返回同一主页面（不自动打开摄像头） |
+| GET | `/logistics` | 查询物流信息页面（别名 `/logistics/query`、`/logistics.html`） |
+| GET | `/generator` | 新建物流订单页面（别名 `/orders/new`、`/new-order`） |
 | GET | `/api/health` | 模型与流水线状态 |
-| GET | `/api/samples` | 示例回单（测试集，带真值） |
+| GET | `/api/samples` | 示例回单（40 张，带真值） |
 | GET | `/sample/<name>` | 示例图片 |
-| GET | `/camera` | 统一前端的实时摄像头视图（与 `/` 同一份页面） |
-| GET | `/generator` | 二维码回单生成器页面 |
 | GET | `/api/templates` | 模板列表（前端下拉用） |
 | POST | `/api/precheck` | 实时客户签收栏特写预检：反光/阴影/空白、二维码、签名与是否可开始滚动采样；可选 `enhance=auto/always/off` |
-| POST | `/api/camera/frame` | 摄像头滚动窗口：每次上传 1 帧；服务端缓存逐帧结果、窗口始终滑动到最近连续 3 帧，返回综合结论（不足 3 帧返回 `sampling`）；实时窗口固定客户签收栏特写；可选 `enhance=auto/always/off` |
-| POST | `/api/audit` | 审核：multipart `file=` 或 JSON `{"sample": "..."}`；`annotated=0` 跳过标注图；`position=template/layout/none`；`closeup=1` 启用客户签收栏特写策略（跳过位置校验并用多裁切质量 TTA）；`rectify=1` 自动裁边校正 |
-| POST | `/api/audit_consensus` | 一次性上传 2~4 帧做多帧综合（离线队列/批处理/调试；摄像头在线实时模式走 `/api/camera/frame`） |
+| POST | `/api/camera/frame` | 实时滚动窗口：每次上传 1 帧；服务端缓存逐帧结果、窗口始终滑动到最近连续 3 帧，返回综合结论（不足 3 帧返回 `sampling`）；固定客户签收栏特写；可选 `enhance=auto/always/off`、`info=0/1` |
+| POST | `/api/audit` | 审核：multipart `file=` 或 JSON `{"sample":"..."}`；支持 `annotated=0`、`position=template/layout/none`、`closeup=1`、`rectify=1`、`enhance=auto/always/off`；可按需传 `order_no=0`、`names=0`、`info=0` 关闭对应环节 |
+| POST | `/api/audit_consensus` | 一次性上传 2~4 帧做多帧综合（离线队列/批处理/调试） |
 | POST | `/api/jobs` | 提交图片/多页 PDF 异步批处理任务 |
 | GET | `/api/jobs/<id>` | 查询批处理进度与结果 |
-| POST | `/api/generate` | JSON `{"customer_name","order_no","date"}`，返回生成的 PDF、二维码和校验码（同时登记订单） |
+| GET | `/api/logistics/search` | 按公司/客户/单号/发货地址/收货地址/日期范围查询物流记录 |
+| GET | `/api/logistics/meta` | 物流库公司与总条数 |
+| POST | `/api/logistics/orders` | 新建物流订单：JSON `company/customer_name/sender_address/receiver_address`（可选 `order_no/date`），自动单号 + 回单 PDF + 写入物流库/签发登记表 |
+| POST | `/api/generate` | 兼容旧路径；功能同 `/api/logistics/orders`，可手填 `order_no/date` |
 
 返回同时包含扁平字段（兼容）与分层结构：`detections` / `slot` / `quality` / `timings` / `gt`。
 
-**UI 自动化测试**（开发用，需要 `puppeteer-core` 与 chrome-headless-shell）
+**当前预览与验证**
 
-```bash
-npm install --prefix env/node puppeteer-core
-node tools/ui_smoke_test.js http://127.0.0.1:7860
-node tools/camera_smoke_test.js http://127.0.0.1:7860
-```
-
-覆盖：示例渲染、点击审核、叠加层开关、放大弹层、主题切换（按钮 + 快捷键 T）、
-单张上传、批量队列、`?sample=` 深链、控制台无报错；摄像头测试用一张已签发回单替换
-`getUserMedia` 流，验证打开 → 实时审核 → 三类叠加框 → 防伪状态 → 停止清屏。
-本机实测主界面、摄像头、PDF/离线队列、摄像头离线抓拍四组冒烟测试全部通过
-（`docs/ui-batch.png` 是批量截图，`docs/ui-camera.png` 是统一前端的实时摄像头视图截图）。
+- `docs/ui-light.png` / `docs/ui-dark.png`：主页面审核 `ms_00001.jpg`（合格，展开“信息比对”）。
+- `docs/ui-batch.png`：批量队列 8 张（4 合格 / 4 不合格），为完整页面截图。
+- `docs/ui-provenance.png`：`hwr_00001.jpg` 无防伪码，显示“防伪来源不通过”。
+- `docs/ui-camera.png`：页面内实时检测（回单特写）。
+- 现有 `tools/ui_smoke_test.js` 与 `tools/camera_smoke_test.js` 仍按旧版独立摄像头页面编写，
+  运行前需按当前 DOM 更新断言；本次预览图已在无头 Chrome 下用当前页面重新截取。
 
 ---
 
@@ -677,7 +697,7 @@ python tools/issue_receipt.py --input data/handwriting_eval/images --limit 20 \
 python tools/verify_provenance.py --input data/issued/images --ledger data/issued/ledger.jsonl
 # 审核（默认即开启防伪校验；可指定登记表）
 python scripts/run_audit.py --input 你的回单.jpg --registry data/issued/ledger.jsonl
-# Web 演示（默认开启；示例库中未签发样本会显示"无防伪码（应拒）"）
+# Web 演示（默认开启；示例库中未签发样本会显示“未检测到防伪码”）
 python app/webapp.py --port 7860
 ```
 
@@ -725,43 +745,33 @@ python scripts/run_audit.py --input 照片.jpg --registry outputs/print/ledger.j
 
 ---
 
-## 10. 摄像头实时检测
+## 10. 实时检测（页面内摄像头与本地摄像头脚本）
 
 提供两种接入方式，识别逻辑与单张审核完全一致（防伪码 → 检测 → 位置 → 质量 → 决策）。
 
-### 10.1 浏览器摄像头（推荐，零安装）
+### 10.1 页面内实时检测（推荐，零安装）
 
 1. 执行 `./start.sh`（或 `python app/webapp.py --port 7860`）；
-2. 打开 `http://127.0.0.1:7860`，点顶栏「实时摄像头」；也可直接打开 `http://127.0.0.1:7860/camera`
-   （同一份前端，默认切到摄像头视图）；
-3. 点击「开启摄像头」并允许权限。实时检测**固定为客户签收栏特写**（不提供整张回单取景，
-   也不提供模板下拉）；请让签名栏和防伪码同时清晰入镜。实时模式采用**低分辨率预检 + 高清
-   滚动窗口**两段式：预检检查反光/阴影/空白、二维码和签名，并按特写提示调整；预检就绪后，
-   浏览器持续采集高清帧、每帧提交一次 `/api/camera/frame`，服务端把窗口滑动到**最近连续
-   3 帧**后逐帧审核、取判定最佳的一帧出结论，不做置信度/质量平均。每来一帧窗口就滑一帧，而不是抓 3 帧后停一段时间
-   再抓下一批；不足 3 帧时页面显示「采样中 n/3」。页面实时叠加签名框和防伪码框，右侧显示
-   结论/类别/原因/防伪状态；支持「停止」「自动实时」「自动采样」、切换摄像头。
-   控制栏「图像增强」提供自动/强制/关闭三档；预检和滚动帧共用该设置，增强生效时预检提示
-   和检测流水线会显示“图像增强”。
-   特写模式不要求整页版面：**位置校验跳过**，避免局部画面被误判为“签名不在签名栏”；质量
-   分级采用多裁切 ROI TTA（默认裁切已明确通过时提前跳过，减少耗时的三倍质量推理）；检测低置信
-   时追加增强视图，低光下用 gamma/自动对比度多视图一致复核；滚动帧若偶发漏检，用预检刚给出的
-   签名框对当前高清帧做局部 ROI 复核（旧框不会直接充当当前结果，擦除签名也不会被误补）。
-   页面按 1920×1080 采集，持续尝试连续自动对焦/曝光控制，滚动帧约每 0.5 秒提交一次（视服务端
-   推理速度而定），预检约每 0.45 秒一次；预检与滚动帧串行提交，避免并发导致旧预检覆盖新结论。
-   这些调整用于降低近距离特写时的帧间漏检和界面卡顿。
-   特写画面只需让签名栏与防伪码清晰占据画面；**不要贴得过近**，两项都要完整入镜并留一点边距，
-   否则近距离失焦或裁切会造成逐帧漏检。
-   断网时预检循环会把每约 8 秒的一组高清帧保存到 IndexedDB 离线队列，联网后自动补传
-   （页面右上角有队列计数）。
-   实时结论随滚动窗口持续刷新：回单移走、空白或二维码/签名不再就绪时，旧“合格”结论会先
-   失效为「未就绪」；画面恢复后丢弃旧窗口，从新的连续 3 帧重新采样。
-   特写精度回归：12 张“签名+防伪码”特写帧（含中文/英文手写签名）检测 12/12、二维码有效
-   12/12、预检就绪 12/12、合格 12/12；同样 12 张走旧整页位置校验只有 8/12 合格（见
-   `tools/closeup_test.py`）。
+2. 打开 `http://127.0.0.1:7860`，点击顶栏「实时检测」，并按浏览器提示允许摄像头权限；
+   再次点击顶栏「实时检测」退出实时模式；
+3. 实时检测固定为客户签收栏特写，请让签名栏和防伪码同时清晰入镜，不需要拍整张回单，
+   也不要贴得过近，以免近距失焦或裁切。
+
+![实时检测](docs/ui-camera.png)
+
+处理方式沿用特写模式：页面先以低分辨率调用 `/api/precheck`（约每 0.45 秒一次）检查
+反光/阴影/空白、二维码和签名；预检就绪后，采集高清帧并提交 `/api/camera/frame`
+（滚动帧约每 0.5 秒一次），服务端始终只保留并综合最近连续 3 帧：每来一帧窗口滑动一帧，
+不足 3 帧时返回 `sampling`；逐帧审核后取判定最佳的一帧出结论，不做平均值。特写模式跳过整页
+位置校验，并使用客户签收栏特写质量 TTA；当前页面实时预检与滚动帧固定使用自动图像增强。
+
+浏览器实时画面会叠加签名框、签名栏框和防伪码框，右侧同步显示结论、流水线、识别信息和
+信息比对；实时模式下查看器工具栏提供摄像头选择，模板下拉隐藏。回单移走、画面变空白，
+或二维码/签名不再就绪时，旧结论会失效为“未就绪”，恢复后从新的连续 3 帧重新采样。
 
 浏览器摄像头要求**安全上下文**：`http://127.0.0.1` / `localhost` 或 HTTPS。手机用局域网 IP
-访问 `http://192.168.x.x:7860` 时浏览器会禁用摄像头，这时请用 10.2 的手机 IP 摄像头方案。
+访问 `http://192.168.x.x:7860` 时浏览器会禁用摄像头；手机端请使用 `mobile_camera/` 的
+Android APK，电脑端局域网访问可改用 10.2 的本机脚本或配置 HTTPS。
 
 ### 10.2 USB / 手机 / RTSP 摄像头（本地脚本）
 
@@ -790,11 +800,11 @@ python scripts/camera_audit.py --source 0 --no-provenance
 - 实时性能：视画面分辨率与内容约 2~5 帧/秒。默认会请求高分辨率
   （`--width 1920 --height 1080`，摄像头不支持则自动取最接近的；需要更高分辨率可手动加大）；
   脚本会打印实际采集尺寸。
-  脚本仍然是逐帧完整审核路径；低分辨率预检、最新 3 帧滚动窗口、特写质量 TTA 和离线队列在
-  浏览器摄像头页中实现。
+  脚本仍然是逐帧完整审核路径；低分辨率预检、最新 3 帧滚动窗口和特写质量 TTA 在页面的
+  实时检测中实现。
 - 手机方案：把 `IP Webcam` 的 HTTP(MJPEG) 地址填到 `--source`；RTSP 摄像头直接填 URL。
   脚本通过 OpenCV 直接取流，不需要浏览器摄像头权限。
-- **实时特写 vs 整页上传**：实时摄像头/脚本固定拍客户签收栏特写，不再要求整张回单；批量上传和
+- **实时特写 vs 整页上传**：页面实时检测/本地脚本固定拍客户签收栏特写，不再要求整张回单；批量上传和
   `/api/audit` 仍可处理整页图。若整页图片在 1080p 下防伪码只有约 2 像素/模块，需要更高分辨率
   （≥2560×1440 或 4K）、原生变焦，或使用实时特写让签名和防伪码贴近镜头。
 
@@ -826,9 +836,10 @@ python scripts/camera_audit.py --source 0 --no-provenance
   （见 8.8）。
 - 位置模块的模板坐标需要针对实际回单版式重新标注（`templates.yaml` 当前含合成版式、
   新版 A4 打印单模板 `print_a4` 与一个通用默认模板）。
-- 摄像头实时模式受 CPU 推理速度和采集分辨率限制；浏览器摄像头仅在 localhost/HTTPS 下可用，
-  局域网手机摄像头请用 `camera_audit.py` 或配置 HTTPS。实时摄像头固定客户签收栏特写；整页图
-  防伪码物理像素不足时，需要更高的摄像头分辨率或原生变焦。
+- 页面实时检测受 CPU 推理速度和采集分辨率限制；浏览器摄像头仅在 localhost/HTTPS 下可用。
+  手机端请使用 `mobile_camera/` 的 Android APK（流程一至四在手机本地推理）；电脑端局域网
+  访问可改用 `camera_audit.py` 或配置 HTTPS。实时检测固定客户签收栏特写；整页图防伪码
+  物理像素不足时，需要更高的摄像头分辨率或原生变焦。
 - 手写检测的**原始 YOLO 分数**仍低于合成字（中文约 0.82、公开真实手写约 0.60~0.84）；
   当前界面显示的是校准后的概率。若要让原始模型分数本身更高，需要用真实手写签收单
   微调检测器（现有 800 张渲染手写数据只能覆盖到一定程度）。
@@ -838,38 +849,37 @@ python scripts/camera_audit.py --source 0 --no-provenance
 
 ## 13. 采集端、批处理与离线队列优化
 
-- **统一前端/启动**：上传审核、摄像头预检/抓拍、离线队列和批量队列都在 `index.html` 一个前端内，
-  顶栏切换；根目录 `./start.sh` 一条命令激活环境并启动服务。
+- **统一前端/启动**：上传审核、实时检测、离线队列和批量队列都在 `index.html` 一个前端内，
+  顶栏「实时检测」在当前查看器内切换取景；根目录 `./start.sh` 启动 7860 主服务和 7861 手机信息查询服务。
 - **拍照端预处理**：`capture.py` 自动定位有明显背景的纸张四边并做透视校正；对整页扫描件
   不误裁边。校正后的框、签名栏、二维码框通过逆单应矩阵映射回原图，叠加层坐标不变。
 - **现场质量提示**：空白、反光/高光、阴影/光照不均、对焦/清晰度；拍照直接给“靠近、避开反光、
   调整光线”的提示，不替代最终阶段3质量分级。
 - **二维码优先与自动放大**：预检先快速查二维码；低分辨率解不出时裁剪二维码区域放大重试；
   仍失败提示靠近/特写。空白帧和无码帧直接跳过重型签名检测，不反复跑完整流水线。
-- **仅客户签收栏特写 + 最新 3 帧滚动窗口**：浏览器摄像头固定客户签收栏特写（无整页/模板模式），
+- **仅客户签收栏特写 + 最新 3 帧滚动窗口**：页面实时检测固定客户签收栏特写（无整页/模板模式），
   预检就绪后持续提交高清帧；服务端窗口始终只保留最近连续 3 帧，逐帧完整审核后**取最佳帧**
   出结论（防伪码有效 > 有签名 > 合格 > 质量 > 置信度），不做三帧平均；保留签名多数保护
   （少数帧有签名时合格降为待人工，但不会清空签名框）；不足 3 帧返回 `sampling`。特写跳过
   位置校验和整页透视校正；质量分级使用多裁切 ROI TTA，检测低置信时追加增强视图，滚动帧
-  漏检时用预检签名框做当前帧 ROI 复核。实时采集 1080p、连续自动对焦，滚动帧约 0.5 秒一帧。
+  漏检时用预检签名框做当前帧 ROI 复核。预检帧按 1600 长边、滚动帧按 1920 长边采集，滚动帧约 0.5 秒一帧。
 - **批处理入口**：CLI `run_audit.py` 支持图片/目录/**多页 PDF**，`--workers` 多进程、`--rectify`
   透视校正；Web 首页支持多张图片/PDF、来源选择（手机/扫描仪/高拍仪/PDF）、自动裁边。
 - **异步任务队列**：Web `/api/jobs` 在后台上传、逐页审核、轮询进度；不阻塞 HTTP 请求；
   首页批量队列显示实时进度。
-- **离线队列**：IndexedDB 保存待审核文件/高清帧；任务保存 `job_id`，断网后继续轮询、
-  页面刷新后恢复，联网自动补传（`queue.js`）。摄像头在线时走逐帧滚动窗口；断网时退化为
-  约每 8 秒抓拍 3 帧并加入离线队列；恢复网络自动补传。
+- **离线队列**：IndexedDB 保存待审核文件/批处理任务；任务保存 `job_id`，断网后继续轮询、
+  页面刷新后恢复，联网自动补传（`queue.js`）。实时检测断网时会在界面提示预检/审核失败，
+  不进入离线队列。
 - **验收指标**：`benchmark.py` 与 `acceptance_report.py` 现在同时输出 **P95 延迟、吞吐量、
   单票成本**（CPU 成本可配）；P95 目标 ≤1000ms。当前回归基线要求业务指标不下降。
 - **模型更新回归**：换权重后执行 `python tools/regression_check.py --refit --with-detection`
   （或 `--quick` 复用现有结果），会重新拟合 Platt 校准并核对审核、手写、性能与 Brier 指标。
 - **测试**：`tools/input_offline_test.js` 覆盖多页 PDF 与离线队列补传；
-  `tools/camera_offline_test.js` 覆盖摄像头断网抓拍/补传；`tools/camera_smoke_test.js`
-  覆盖摄像头实时滚动窗口/旧结论失效/仅特写界面；`tools/consensus_test.py` 覆盖多帧最佳帧与
-  签名多数保护；`tools/rolling_window_test.py` 直接验证窗口在
-  `[好,好,好] → [好,好,空] → [好,空,空] → …` 的每次滑动后都只保留最近连续 3 帧；
-  `tools/closeup_test.py` 验证 12 张特写帧在特写模式下
-  全部通过，并对照旧整页位置校验的误拒数；同时检查低光漏检救援与“擦除签名+旧框提示”不误检。
+  `tools/consensus_test.py` 覆盖多帧最佳帧与签名多数保护；`tools/rolling_window_test.py`
+  直接验证窗口在 `[好,好,好] → [好,好,空] → [好,空,空] → …` 的每次滑动后都只保留
+  最近连续 3 帧；`tools/closeup_test.py` 验证 12 张特写帧在特写模式下全部通过，并对照
+  旧整页位置校验的误拒数。旧版独立摄像头页面的 `tools/camera_smoke_test.js`、
+  `tools/camera_offline_test.js` 尚未同步到当前内嵌实时检测。
 
 ---
 
@@ -917,7 +927,7 @@ ultralytics 8.4.239 + opencv 4.10.0 + numpy 1.26.4。
   `order_no / company / order_time`，示例库与批量列表优先展示单号。
 - **签名姓名识别**：`sign_text.py` 只识别客户签收姓名（多签模板的客户栏或单签签名）；
   结果写入 `sign_text` 并在“识别信息”卡片展示。`/api/audit` 可传 `names=0` 关闭；
-  摄像头帧不跑姓名 OCR，保持实时帧率。
+  `/api/camera/frame` 带 `info=1` 时会识别姓名并执行信息比对，实时帧可通过 `info=0` 关闭。
 - **角色过滤**：`active_roles: [customer]`；多签模板里的司机签字在质检前被过滤，
   不进入 `multisign` 输出、姓名 OCR、界面或决策。单签仍按客户签收展示。
 - **物流信息比对**：`info_match.py` 将单号/公司/时间/客户名与物流表比对，结果写入
@@ -935,9 +945,8 @@ python tools/import_logistics_db.py --ocr-dates --names ms_00001.jpg hwr_00001.j
 ```
 
 - 批量任务现在也执行抬头 OCR、客户姓名 OCR 与信息比对，结果字段与单张审核一致；
-  后台批处理按图逐页运行。二维码生成器在本地库模式下会把新订单同步进
-  `data/logistics_info.jsonl`（已存在的订单不覆盖）；若新式 SR2 签名 OCR 没有
-  读出客户名，会使用二维码里的已签客户名补位。
+  后台批处理按图逐页运行。新建物流订单页在本地库模式下会把新订单同步进
+  `data/logistics_info.jsonl`（已存在的订单不覆盖）；客户名只来自签名 OCR，不从二维码补位。
   如需 MySQL，安装 `pymysql` 并启动项目脚本，再切回 MySQL 后端：
 
 ```bash
@@ -954,43 +963,60 @@ python tools/import_logistics_db.py --ocr-dates
 
 ---
 
-## 16. 二维码回单生成器
+## 16. 新建物流订单与物流查询
 
-顶栏「二维码生成器」或 `/generator` 打开页面。输入客户名、单号、日期后生成与
-`outputs/print/receipt_with_qr.pdf` 同版式的 A4 回单（订单号、日期写进抬头，二维码
-贴在「防伪码」框内），可下载 PDF / 在新窗口预览，并显示二维码与回单预览。
+### 16.1 新建物流订单
 
-- **二维码内容**（扫码可读，使用新 `SR2` 格式）：
+顶栏「新建物流订单」或 `/generator`（别名 `/orders/new`）打开页面。填写 **公司、客户、
+发货地址、收货地址** 后点击“新建订单”：
+
+- **单号/日期**：单号自动按 `YD<YYYYMMDD><序号>` 生成，日期默认当天；API 仍支持可选
+  `order_no/date` 覆盖，便于历史单据迁移/测试。
+- **回单 PDF**：使用 `print_a4` 系列版式生成 A4 回单；公司、客户、单号、日期及收发地址
+  写入版式，二维码贴在“防伪码”框内。
+- **页面结果**：显示订单摘要、校验码和二维码；提供“下载 PDF”“在新窗口预览”两个入口，
+  页面不内嵌整张回单预览。
+- **物流库/登记表**：生成订单后写入物流库（本地 JSONL 或 MySQL）和签发登记表
+  `provenance.registry`（默认 `data/issued/ledger.jsonl`），后续审核可按单号查询/比对，
+  通过防伪校验的回单也可立即在审核端使用。
+- **二维码内容**（`SR2` 可读格式，示例）：
   ```
   SR2
   客户名: 张三
+  公司: 伟星集团物流有限公司
   单号: YD20261217001
   日期: 2026-12-17
   校验码: 04D1B97A899632E152D6B2F4
   ```
-  校验码是客户名/单号/日期的 HMAC-SHA256（截取 12 字节、24 位十六进制），密钥仍是
-  `provenance.key_path`。篡改任一字段都会使校验码不匹配。
+  校验码是 `客户名 / 公司 / 单号 / 日期` 的 HMAC-SHA256（截取 12 字节、24 位十六进制），
+  密钥来自 `provenance.key_path`；篡改任一字段都会使校验码不匹配。
 - **审核端兼容**：`verify_token` 同时支持原有 `SR1.<payload>.<sig>` 和新的 `SR2` 可读
-  格式；`SR2` 解出的 `id/customer_name/date` 会进入 `ProvenanceResult.payload`，仍按
-  签发登记表查订单号。旧模板的 SR1 二维码不受影响。
-- **登记表**：生成时自动把订单写入 `provenance.registry`（默认
-  `data/issued/ledger.jsonl`），并刷新审核进程内的登记表缓存，生成的 PDF 可立刻在
-  审核模式中通过防伪校验。
+  格式；`SR2` 解出的 `id / customer_name / company / date` 会进入 `ProvenanceResult.payload`，
+  并继续按签发登记表查订单号。旧模板的 SR1 二维码不受影响。
 - **API**：
   ```bash
-  curl -X POST http://127.0.0.1:7860/api/generate \
+  curl -X POST http://127.0.0.1:7860/api/logistics/orders \
     -H 'Content-Type: application/json' \
-    -d '{"customer_name":"张三","order_no":"YD20261217001","date":"2026-12-17"}'
+    -d '{"company":"伟星集团物流有限公司","customer_name":"张三","sender_address":"广东省广州市黄埔区开创大道189号","receiver_address":"山东省青岛市市南区解放路832号3栋"}'
   ```
-  返回包含 `pdf_base64` / `preview_png_base64` / `qr_png_base64`、`verification_code`、
-  `qr_content` 和 `filename` 的 JSON。
-- 客户名写入二维码和页面结果；PDF 的印刷版式仍严格沿用给定模板（模板本身没有客户名
-  印刷栏，客户名由二维码承载）。生成器不改变审核/摄像头等既有界面与流程；为让审核端
-  识别新二维码，`provenance.py` 增加了 SR2 兼容分支和登记表热刷新。
+  返回 `company / customer_name / order_no / date / sender_address / receiver_address`、
+  `auto_order_no`、`verification_code`、`qr_content`、`pdf_base64`、`preview_png_base64`、
+  `qr_png_base64` 等字段。`/api/generate` 作为旧路径保留，功能相同。
 - **打印模板照片的签名栏定位**：上传拍照回单时，若纸张外轮廓检测失败/被图片边缘截断，
   审核流水线会用回执上的防伪二维码四角反解页面单应，重新定位客户签收栏框，避免把
   签名栏叠加到错误位置；无二维码时仍回退到纸张透视/模板映射结果。
-- **安全注意**：生成器等价于签发端，能签发可通过防伪门控的回单。服务默认只监听
+- **安全注意**：新建订单接口等价于签发端，能签发可通过防伪门控的回单。服务默认只监听
   `127.0.0.1`；如果用 `--host 0.0.0.0` 暴露到局域网，请在外层做访问控制，不要直接把
-  `/generator` 和 `/api/generate` 暴露给不可信网络。接口要求
+  `/generator`、`/api/logistics/orders`、`/api/generate` 暴露给不可信网络。接口要求
   `Content-Type: application/json`（避免浏览器 simple-request CSRF），但没有内置登录。
+
+### 16.2 查询物流信息
+
+顶栏「查询物流信息」或 `/logistics`（别名 `/logistics/query`）打开页面。支持按公司、客户、
+单号、发货地址、收货地址以及日期范围筛选，表格显示单号、快递公司、客户名、时间、发货地址、
+收货地址。页面默认读取最新 200 条，筛选通过 `/api/logistics/search`，公司列表通过
+`/api/logistics/meta`；本地 JSONL 与 MySQL 后端均可使用。
+
+手机端需要字段核对时只读调用 7861 的 `/api/mobile/info?order_no=`，由手机端本地比对；
+7861 服务不执行核对，也不再接受旧的 `POST /api/mobile/verify`。手机端说明见
+[mobile_camera/README.md](mobile_camera/README.md)。
