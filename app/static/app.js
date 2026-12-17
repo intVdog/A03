@@ -720,7 +720,22 @@
     const W = img.naturalWidth;
     const H = img.naturalHeight;
 
-    if (S.showSlot && p.slot && p.slot.rect) {
+    const multiSlots = (p.multisign && p.multisign.enabled && p.multisign.slots) || [];
+    if (S.showSlot && multiSlots.length) {
+      multiSlots.forEach((s) => {
+        if (!s.rect) return;
+        const [x1, y1, x2, y2] = s.rect;
+        const box = document.createElement('div');
+        box.className = 'slot-box';
+        place(box, x1, y1, x2, y2, W, H);
+        const label = document.createElement('div');
+        label.className = 'box-label slot-label';
+        label.textContent = `签名栏 · ${roleLabel(s.role)}`;
+        label.style.left = pctPos(x1, W);
+        label.style.top = pctPos(y1, H);
+        ov.append(box, label);
+      });
+    } else if (S.showSlot && p.slot && p.slot.rect) {
       const [x1, y1, x2, y2] = p.slot.rect;
       const box = document.createElement('div');
       box.className = 'slot-box';

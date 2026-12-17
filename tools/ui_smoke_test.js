@@ -74,6 +74,7 @@ function assert(cond, msg) {
   assert(await page.$('#metricsHover') !== null, '签名指标面板可见');
   assert(await page.$eval('#viewImg', (img) => img.naturalWidth > 0), '回单图片已加载');
   assert((await page.$$('.box')).length >= 1, '图像叠加层画出了检测框');
+  assert(await page.$('.slot-box') !== null, '图像叠加层画出了客户签收栏模板框');
   await page.screenshot({ path: `${OUT}/_ui_test_light.png` });
 
   // ------------------------------------------------------ 2b. 叠加层/放大
