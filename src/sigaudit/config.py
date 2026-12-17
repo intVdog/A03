@@ -106,7 +106,11 @@ class ProvenanceConfig:
 
 @dataclass
 class DatabaseConfig:
+    """物流信息比对配置：本地 JSONL 或 MySQL。"""
+
     enabled: bool = True
+    backend: str = "local"
+    path: str = "data/logistics_info.jsonl"
     host: str = "127.0.0.1"
     port: int = 3306
     user: str = "root"
@@ -114,6 +118,10 @@ class DatabaseConfig:
     name: str = "logistics"
     table: str = "logistics_info"
     connect_timeout: int = 3
+
+    def resolved(self) -> "DatabaseConfig":
+        self.path = _expand(self.path)
+        return self
 
 
 @dataclass
@@ -150,7 +158,7 @@ class PipelineConfig:
             provenance=pick(ProvenanceConfig, raw.get("provenance")).resolved(),
             llm=pick(LLMConfig, raw.get("llm")),
             decision=DecisionPolicy.from_dict(raw.get("decision")),
-            database=pick(DatabaseConfig, raw.get("database")),
+            database=pick(DatabaseConfig, raw.get("database")).resolved(),
             active_roles=list(raw.get("active_roles", ["customer"]) or []),
             out_dir=raw.get("out_dir", "outputs"),
         )

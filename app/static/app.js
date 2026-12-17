@@ -357,6 +357,7 @@
 
     renderFlow(p);
     renderInfoCard(p);
+    renderInfoMatch(p);
     renderMetricsHover(p);
     renderOverlay();
     $('#zoomBtn').disabled = !p.annotated;
@@ -375,6 +376,7 @@
       list.appendChild(flowItem(i + 1, title, 'idle', '', null));
     });
     renderInfoCard(null);
+    renderInfoMatch(null);
     renderMetricsHover(null);
   }
 
@@ -448,6 +450,71 @@
       return bad.length ? bad.map((f) => f.label).join('、') + '不一致' : (info.summary || '信息不一致');
     }
     return info.summary || '';
+  }
+
+  function renderInfoMatch(p) {
+    const hint = $('#compareHint');
+    const summary = $('#compareSummary');
+    const list = $('#compareList');
+    if (!hint || !summary || !list) return;
+    list.innerHTML = '';
+    list.hidden = true;
+    const info = (p && p.info_match) || {};
+    if (!p || !info.status) {
+      hint.textContent = '等待审核';
+      summary.textContent = '审核后在此显示物流信息比对结果';
+      return;
+    }
+    const status = info.status;
+    const statusText = {
+      match: '一致', mismatch: '不一致', partial: '部分无法比对',
+      not_found: '未找到单号', no_order_no: '未识别到单号',
+      db_error: '数据库错误', disabled: '未启用',
+    }[status] || status;
+    const backend = info.backend === 'mysql' ? 'MySQL' : '本地物流库';
+    hint.textContent = `${backend} · ${statusText}`;
+    summary.textContent = info.summary || (status === 'disabled' ? '信息比对未启用' : info.reason || '');
+
+    const fields = Array.isArray(info.fields) ? info.fields : [];
+    if (!fields.length) return;
+    fields.forEach((field) => {
+      const row = document.createElement('div');
+      row.className = 'cmp-row';
+      const head = document.createElement('div');
+      head.className = 'cmp-head';
+      const label = document.createElement('span');
+      label.className = 'cmp-label';
+      label.textContent = field.label || field.key || '';
+      const state = document.createElement('span');
+      const fstatus = field.status || 'ignored';
+      const stateInfo = {
+        match: ['一致', 'pass'],
+        mismatch: ['不一致', 'fail'],
+        unverified: ['无法比对', 'manual'],
+        ignored: ['库中无值', ''],
+      }[fstatus] || [fstatus, ''];
+      state.className = 'sign-state ' + stateInfo[1];
+      state.textContent = stateInfo[0];
+      head.append(label, state);
+      const vals = document.createElement('div');
+      vals.className = 'cmp-vals';
+      const recognized = document.createElement('div');
+      recognized.className = 'cmp-val';
+      const rLabel = document.createElement('span'); rLabel.textContent = '识别';
+      const rValue = document.createElement('strong');
+      rValue.textContent = String(field.recognized || '').trim() || '未识别';
+      recognized.append(rLabel, rValue);
+      const database = document.createElement('div');
+      database.className = 'cmp-val';
+      const dLabel = document.createElement('span'); dLabel.textContent = '物流库';
+      const dValue = document.createElement('strong');
+      dValue.textContent = String(field.database || '').trim() || '库中无值';
+      database.append(dLabel, dValue);
+      vals.append(recognized, database);
+      row.append(head, vals);
+      list.appendChild(row);
+    });
+    list.hidden = false;
   }
 
   function renderInfoCard(p) {

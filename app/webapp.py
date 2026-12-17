@@ -56,7 +56,8 @@ sys.path.insert(0, str(ROOT / "src"))
 from sigaudit.config import PipelineConfig  # noqa: E402
 from sigaudit.consensus import combine as combine_frames  # noqa: E402
 from sigaudit.decision import REASON_TEXT, VERDICT_TEXT, explain  # noqa: E402
-from sigaudit.info_match import apply_info_match, match_info  # noqa: E402
+from sigaudit.info_match import (apply_info_match, ensure_local_record,
+                                 match_info)  # noqa: E402
 from sigaudit.order_no import OrderNoRecognizer  # noqa: E402
 from sigaudit.pdf import is_pdf, render_pdf_pages  # noqa: E402
 from sigaudit.pipeline import SignatureAuditPipeline  # noqa: E402
@@ -205,7 +206,32 @@ def _run_job(job_id: str) -> None:
                                rectify=bool(opt.get("rectify")),
                                closeup=bool(opt.get("closeup")),
                                enhance_mode=opt.get("enhance"))
-            payload = build_payload(res, img, name=name, with_annotated=bool(opt.get("annotated", True)))
+            header_fields = recognize_receipt_fields(img)
+            sign_text = recognize_sign_names(img, res)
+            sign_text = fill_customer_from_qr(res, sign_text)
+            res.sign_text = sign_text
+            if CFG is not None and CFG.database.enabled:
+                info = match_info({
+                    "company": header_fields.get("company", ""),
+                    "order_no": header_fields.get("order_no", ""),
+                    "order_time": header_fields.get("order_time", ""),
+                    "customer_name": sign_text.get("customer", ""),
+                }, CFG.database)
+                apply_info_match(res, info)
+            else:
+                info = {
+                    "enabled": bool(CFG and CFG.database.enabled),
+                    "status": "disabled",
+                    "summary": "信息比对未启用",
+                    "fields": [],
+                }
+            res.info_match = info
+            payload = build_payload(
+                res, img, name=name, with_annotated=bool(opt.get("annotated", True)),
+                order_no=header_fields.get("order_no", ""),
+                company=header_fields.get("company", ""),
+                order_time=header_fields.get("order_time", ""),
+            )
             payload["source"] = opt.get("source") or ""
             with JOB_LOCK:
                 job.results.append(payload)
@@ -365,6 +391,16 @@ def recognize_sign_names(image: np.ndarray, result) -> dict[str, str]:
     except Exception as exc:  # noqa: BLE001
         print(f"[webapp] 签名文字识别失败: {exc}", flush=True)
     return names
+
+
+def fill_customer_from_qr(res, sign_text: dict[str, str]) -> dict[str, str]:
+    """签名 OCR 没有得到客户名时，用 SR2 二维码里的已签客户名补位。"""
+    if not sign_text.get("customer"):
+        payload = getattr(getattr(res, "provenance", None), "payload", {}) or {}
+        qr_customer = str(payload.get("customer_name") or "").strip()
+        if qr_customer:
+            sign_text["customer"] = qr_customer
+    return sign_text
 
 
 def sample_order_no(name: str) -> str:
@@ -1013,6 +1049,7 @@ class Handler(BaseHTTPRequestHandler):
         sign_text = {"customer": ""}
         if with_names:
             sign_text = recognize_sign_names(image, res)
+        sign_text = fill_customer_from_qr(res, sign_text)
         res.sign_text = sign_text
 
         if with_order_no and CFG.database.enabled:
@@ -1147,6 +1184,16 @@ class Handler(BaseHTTPRequestHandler):
             "pdf_sha256": hashlib.sha256(result["pdf"]).hexdigest()[:16],
         }
         _append_issue_record(record)
+        # 本地物流库模式：生成回单的同时登记物流信息，后续信息比对可查到；
+        # 已存在订单不覆盖，避免改变真实物流库里的既有客户/日期。
+        if (CFG.database.enabled
+                and str(CFG.database.backend or "local").strip().lower() == "local"):
+            ensure_local_record({
+                "order_no": result["order_no"],
+                "company": result.get("company", ""),
+                "order_time": result["date"],
+                "customer_name": result["customer_name"],
+            }, CFG.database)
 
         safe_order = "".join(
             ch if (ch.isalnum() or ch in "-_.") else "_" for ch in result["order_no"]

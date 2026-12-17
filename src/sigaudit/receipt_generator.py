@@ -19,6 +19,7 @@ from .provenance import (make_receipt_token, receipt_verification_code,
                          render_qr)
 
 _ROOT = Path(__file__).resolve().parents[2]
+_COMPANY_NAME = "伟星集团物流有限公司"
 _GEN_LOCK = threading.Lock()
 _MODULE: Any = None
 
@@ -80,6 +81,7 @@ def build_receipt(customer_name: str, order_no: str, date: str,
     qr_img.save(qr_buf, "PNG")
 
     return {
+        "company": _COMPANY_NAME,
         "customer_name": customer_name,
         "order_no": order_no,
         "date": date,

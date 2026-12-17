@@ -369,7 +369,7 @@ html[data-theme="dark"] .icon-moon { display: none; }
 .col-right .flow-title { font-size: 14px; }
 .col-right .flow-ms { font-size: 12px; }
 .col-right .badge { font-size: 11.5px; padding: 3px 8px; }
-#infoCard { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+#infoCard { flex: none; display: flex; flex-direction: column; min-height: 0; }
 #infoCard .card-head { flex: none; }
 
 .viewer-head {
@@ -629,6 +629,17 @@ html[data-theme="dark"] .icon-moon { display: none; }
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 12.5px; font-weight: 600; color: var(--text);
 }
+
+.cmp-summary { font-size: 12px; color: var(--text-dim); line-height: 1.65; padding: 2px 0 4px; }
+.cmp-list { display: flex; flex-direction: column; gap: 10px; margin-top: 6px; }
+.cmp-row { padding-top: 9px; border-top: 1px dashed var(--border); }
+.cmp-row:first-child { padding-top: 0; border-top: 0; }
+.cmp-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
+.cmp-label { font-size: 12px; font-weight: 600; color: var(--text); }
+.cmp-vals { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.cmp-val { min-width: 0; font-size: 11.5px; line-height: 1.5; color: var(--text); overflow-wrap: anywhere; }
+.cmp-val span { display: block; color: var(--text-faint); font-size: 10.5px; margin-bottom: 1px; }
+.cmp-val strong { display: block; font-weight: 600; }
 
 .modal {
   position: fixed; inset: 0; z-index: 50;

@@ -880,17 +880,33 @@ ultralytics 8.4.239 + opencv 4.10.0 + numpy 1.26.4。
   摄像头帧不跑姓名 OCR，保持实时帧率。
 - **角色过滤**：`active_roles: [customer]`；多签模板里的司机签字在质检前被过滤，
   不进入 `multisign` 输出、姓名 OCR、界面或决策。单签仍按客户签收展示。
-- **物流信息比对**：`info_match.py` 将单号/公司/时间/客户名与 MySQL 物流表比对，
-  结果写入 `info_match` 并参与最终判决；`database.enabled` 默认关闭（本机演示不依赖 MySQL），
-  需要时再打开：
+- **物流信息比对**：`info_match.py` 将单号/公司/时间/客户名与物流表比对，结果写入
+  `info_match` 并参与最终判决；右侧新增“信息比对”卡片，逐字段展示识别值与库值。
+  默认已启用本地 JSONL 后端（`database.backend: local`，`data/logistics_info.jsonl`，
+  由仓库数据集 meta 生成），无需安装 MySQL；本地数据文件缺失或单号不存在会按未找到处理，
+  命令可随时补齐数据：
+
+```bash
+source scripts/env.sh
+# 从 meta 重新生成/合并本地物流库（不跑 OCR，快速）
+python tools/import_logistics_db.py
+# 对示例库等指定文件补跑日期 OCR
+python tools/import_logistics_db.py --ocr-dates --names ms_00001.jpg hwr_00001.jpg
+```
+
+- 批量任务现在也执行抬头 OCR、客户姓名 OCR 与信息比对，结果字段与单张审核一致；
+  后台批处理按图逐页运行。二维码生成器在本地库模式下会把新订单同步进
+  `data/logistics_info.jsonl`（已存在的订单不覆盖）；若新式 SR2 签名 OCR 没有
+  读出客户名，会使用二维码里的已签客户名补位。
+  如需 MySQL，安装 `pymysql` 并启动项目脚本，再切回 MySQL 后端：
 
 ```bash
 python -m pip install pymysql
 source scripts/env.sh
 ./scripts/mysql_start.sh
 ./scripts/mysql.sh -uroot -p123456 < database/schema.sql
-python tools/import_logistics_db.py
-# 然后设置 configs/default.yaml 的 database.enabled: true
+python tools/import_logistics_db.py --ocr-dates
+# 然后把 configs/default.yaml 的 database.backend 改为 mysql
 ```
 
 - 单号/姓名 OCR 依赖 `rapidocr_onnxruntime`；未安装时服务仍可启动，只是关闭相应文字识别。

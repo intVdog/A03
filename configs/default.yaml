@@ -117,8 +117,11 @@ decision:
     invalid_provenance: 1.0
 
 database:
-  # 本地/演示环境默认关闭；启动 MySQL 并安装 pymysql 后改成 true 即可启用物流库比对
-  enabled: false
+  # 信息比对默认使用本地物流库（data/logistics_info.jsonl），无外部依赖；
+  # 如需切换 MySQL，把 backend 改成 mysql，并按 README 第 15 节导入。
+  enabled: true
+  backend: local
+  path: data/logistics_info.jsonl
   host: 127.0.0.1
   port: 3306
   user: root
