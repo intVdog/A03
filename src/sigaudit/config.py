@@ -138,6 +138,21 @@ class CameraConfig:
 
 
 @dataclass
+class OCRConfig:
+    """文字识别配置；默认用 Qwen3-VL-Plus，缺少 API Key 时回退本地 RapidOCR。"""
+
+    provider: str = "qwen"                 # qwen | local
+    model: str = "qwen3-vl-plus"
+    base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    api_key: str = ""
+    timeout_s: float = 60.0
+    max_side: int = 1800
+    temperature: float = 0.01
+    max_tokens: int = 800
+    cache_size: int = 16
+
+
+@dataclass
 class DatabaseConfig:
     """物流信息库配置；没有 MySQL 时默认关闭。"""
     enabled: bool = False
@@ -161,6 +176,7 @@ class PipelineConfig:
     decision: DecisionPolicy = field(default_factory=DecisionPolicy)
     camera: CameraConfig = field(default_factory=CameraConfig)
     database: DatabaseConfig = field(default_factory=DatabaseConfig)
+    ocr: OCRConfig = field(default_factory=OCRConfig)
     out_dir: str = "outputs"
 
     @classmethod
@@ -185,5 +201,6 @@ class PipelineConfig:
             decision=DecisionPolicy.from_dict(raw.get("decision")),
             camera=pick(CameraConfig, raw.get("camera")).resolved(),
             database=pick(DatabaseConfig, raw.get("database")),
+            ocr=pick(OCRConfig, raw.get("ocr")),
             out_dir=raw.get("out_dir", "outputs"),
         )

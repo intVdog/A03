@@ -60,6 +60,7 @@ from sigaudit.info_match import apply_info_match, match_info  # noqa: E402
 from sigaudit.order_no import OrderNoRecognizer  # noqa: E402
 from sigaudit.pdf import is_pdf, render_pdf_pages  # noqa: E402
 from sigaudit.pipeline import SignatureAuditPipeline  # noqa: E402
+from sigaudit.qwen_ocr import QwenOCR  # noqa: E402
 from sigaudit.sign_text import SignatureTextRecognizer  # noqa: E402
 from sigaudit.utils import annotate  # noqa: E402
 
@@ -92,6 +93,7 @@ ORDER_CACHE: dict[str, str] = {}
 ORDER_RECOGNIZER: OrderNoRecognizer | None = None
 ORDER_LOCK = threading.Lock()
 SIGN_TEXT_RECOGNIZER: SignatureTextRecognizer | None = None
+QWEN_OCR: QwenOCR | None = None
 RECEIPT_FIELD_CACHE: dict[str, dict] = {}
 OCR_AVAILABLE = importlib.util.find_spec("rapidocr_onnxruntime") is not None
 
@@ -202,7 +204,33 @@ def _run_job(job_id: str) -> None:
                                image_name=name, position_method=opt.get("position"),
                                rectify=bool(opt.get("rectify")),
                                closeup=bool(opt.get("closeup")))
-            payload = build_payload(res, img, name=name, with_annotated=bool(opt.get("annotated", True)))
+            header_fields = recognize_receipt_fields(img)
+            sign_text = recognize_sign_names(img, res)
+            res.sign_text = sign_text
+            if CFG is not None and CFG.database.enabled:
+                info = match_info({
+                    "company": header_fields.get("company", ""),
+                    "order_no": header_fields.get("order_no", ""),
+                    "order_time": header_fields.get("order_time", ""),
+                    "customer_name": sign_text.get("customer", ""),
+                    "driver_name": sign_text.get("driver", ""),
+                }, CFG.database)
+                apply_info_match(res, info)
+            else:
+                info = {
+                    "enabled": bool(CFG is not None and CFG.database.enabled),
+                    "status": "disabled",
+                    "summary": "信息比对未启用",
+                    "fields": [],
+                }
+            res.info_match = info
+            payload = build_payload(
+                res, img, name=name,
+                with_annotated=bool(opt.get("annotated", True)),
+                order_no=header_fields.get("order_no", ""),
+                company=header_fields.get("company", ""),
+                order_time=header_fields.get("order_time", ""),
+            )
             payload["source"] = opt.get("source") or ""
             with JOB_LOCK:
                 job.results.append(payload)
@@ -298,6 +326,13 @@ def save_order_cache() -> None:
         pass
 
 
+def _qwen_ocr() -> QwenOCR | None:
+    global QWEN_OCR
+    if QWEN_OCR is None and CFG is not None:
+        QWEN_OCR = QwenOCR(CFG.ocr)
+    return QWEN_OCR
+
+
 def _order_recognizer() -> OrderNoRecognizer:
     global ORDER_RECOGNIZER
     if ORDER_RECOGNIZER is None:
@@ -317,7 +352,18 @@ def recognize_order_no(image: np.ndarray | None) -> str:
 
 
 def recognize_receipt_fields(image: np.ndarray | None) -> dict[str, str]:
-    if image is None or not OCR_AVAILABLE:
+    if image is None:
+        return {"order_no": "", "company": "", "order_time": ""}
+    qwen = _qwen_ocr()
+    if qwen is not None and qwen.ready:
+        fields = qwen.recognize(image)
+        if fields is not None:
+            return {
+                "order_no": fields.get("order_no", ""),
+                "company": fields.get("company", ""),
+                "order_time": fields.get("order_time", ""),
+            }
+    if not OCR_AVAILABLE:
         return {"order_no": "", "company": "", "order_time": ""}
     try:
         with ORDER_LOCK:
@@ -347,6 +393,18 @@ def _sign_text_recognizer() -> SignatureTextRecognizer:
 
 def recognize_sign_names(image: np.ndarray, result) -> dict[str, str]:
     names = {"customer": "", "driver": ""}
+    qwen = _qwen_ocr()
+    if qwen is not None and qwen.ready:
+        fields = qwen.recognize(image)
+        if fields is not None:
+            names["customer"] = fields.get("customer_name", "")
+            names["driver"] = fields.get("driver_name", "")
+            multisign = getattr(result, "multisign", None)
+            if multisign is not None and multisign.enabled:
+                for slot in multisign.slots:
+                    if slot.role in names:
+                        slot.text = names[slot.role]
+            return names
     if not OCR_AVAILABLE:
         return names
     try:
@@ -1183,7 +1241,12 @@ def main() -> int:
     _ = PIPE.detector  # 预热：提前加载检测权重
     _ = PIPE.grader    # 预热：提前加载质量分类器
     _ = PIPE.position  # 预热：模板库
-    if not OCR_AVAILABLE:
+    qwen = _qwen_ocr()
+    if qwen is not None and qwen.ready:
+        print(f"[webapp] 文字识别: Qwen {CFG.ocr.model}（单号/公司/日期/签名）", flush=True)
+    elif CFG.ocr.provider == "qwen":
+        print("[webapp] 文字识别: 未配置 ocr.api_key，回退本地 RapidOCR", flush=True)
+    if not OCR_AVAILABLE and not (qwen is not None and qwen.ready):
         print("[webapp] 未安装 rapidocr_onnxruntime：单号/签名文字识别暂不可用", flush=True)
     start_job_worker()
     META = load_meta()

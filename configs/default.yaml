@@ -136,6 +136,17 @@ camera:
   # 后续帧用特征匹配跟踪这张回单，不再依赖纸张四角是否在画面内。
   reference_image: configs/camera_reference.jpg
 
+ocr:
+  provider: qwen                    # qwen | local；缺少 API Key 时自动回退本地 RapidOCR
+  model: qwen3-vl-plus
+  base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+  api_key: "sk-89d767d58cf4443cafaba5078460eff2"
+  timeout_s: 60
+  max_side: 1800
+  temperature: 0.01
+  max_tokens: 800
+  cache_size: 16
+
 database:
   enabled: false  # 本机没有 MySQL 时默认关闭；启动并导入物流库后改为 true
   host: 127.0.0.1
