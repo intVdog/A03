@@ -24,12 +24,6 @@
   }
 
   // ------------------------------------------------------------ 表单
-  function localToday() {
-    const d = new Date();
-    const pad = (n) => String(n).padStart(2, '0');
-    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-  }
-
   function showError(message) {
     const el = $('#genError');
     if (!el) return;
@@ -41,10 +35,10 @@
     const submit = $('#genSubmit');
     if (!submit) return;
     submit.disabled = loading;
-    submit.textContent = loading ? '生成中…' : '生成 PDF';
+    submit.textContent = loading ? '新建中…' : '新建订单';
     if (loading) {
       const hint = $('#genHint');
-      if (hint) hint.textContent = '生成中…';
+      if (hint) hint.textContent = '新建中…';
     }
   }
 
@@ -89,13 +83,14 @@
     state.pdfUrl = URL.createObjectURL(pdfBlob);
     state.fileName = data.filename;
 
+    $('#genResCompany').textContent = data.company;
     $('#genResCustomer').textContent = data.customer_name;
     $('#genResOrder').textContent = data.order_no;
     $('#genResDate').textContent = data.date;
+    $('#genResSender').textContent = data.sender_address;
+    $('#genResReceiver').textContent = data.receiver_address;
     $('#genResCode').textContent = data.verification_code;
     $('#genQr').src = `data:image/png;base64,${data.qr_png_base64}`;
-    $('#genReceipt').src = `data:image/png;base64,${data.preview_png_base64}`;
-    $('#genQrText').textContent = data.qr_content;
 
     const download = $('#genDownload');
     download.href = state.pdfUrl;
@@ -105,7 +100,7 @@
 
     $('#genEmpty').hidden = true;
     $('#genResult').hidden = false;
-    $('#genHint').textContent = '已生成';
+    $('#genHint').textContent = '已创建';
     showError('');
     $('#genResult').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   }
@@ -121,11 +116,12 @@
     const seq = state.seq;
     clearDisplayedResult();
 
+    const company = $('#genCompany').value.trim();
     const customer = $('#genCustomer').value.trim();
-    const order = $('#genOrder').value.trim();
-    const date = $('#genDate').value;
-    if (!customer || !order || !date) {
-      showError('请填写客户名、单号和日期。');
+    const sender = $('#genSender').value.trim();
+    const receiver = $('#genReceiver').value.trim();
+    if (!company || !customer || !sender || !receiver) {
+      showError('请填写公司、客户、发货地址和收货地址。');
       const hint = $('#genHint');
       if (hint) hint.textContent = '等待输入';
       setLoading(false);
@@ -135,24 +131,29 @@
     const controller = new AbortController();
     state.controller = controller;
     try {
-      const response = await fetch('/api/generate', {
+      const response = await fetch('/api/logistics/orders', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ customer_name: customer, order_no: order, date }),
+        body: JSON.stringify({
+          company,
+          customer_name: customer,
+          sender_address: sender,
+          receiver_address: receiver,
+        }),
         signal: controller.signal,
       });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) {
-        throw new Error(data.error || `生成失败（HTTP ${response.status}）`);
+        throw new Error(data.error || `新建失败（HTTP ${response.status}）`);
       }
       if (seq !== state.seq) return;
       renderResult(data);
     } catch (err) {
       if (err && err.name === 'AbortError') return;
       if (seq !== state.seq) return;
-      showError(err && err.message ? err.message : '生成失败，请稍后重试。');
+      showError(err && err.message ? err.message : '新建失败，请稍后重试。');
       const hint = $('#genHint');
-      if (hint) hint.textContent = '生成失败';
+      if (hint) hint.textContent = '新建失败';
     } finally {
       if (seq === state.seq) {
         state.controller = null;
@@ -161,31 +162,45 @@
     }
   }
 
+  async function loadCompanyOptions() {
+    const list = $('#companyList');
+    if (!list) return;
+    try {
+      const response = await fetch('/api/logistics/meta');
+      if (!response.ok) return;
+      const data = await response.json();
+      list.innerHTML = '';
+      (data.companies || []).forEach((name) => {
+        const option = document.createElement('option');
+        option.value = name;
+        list.appendChild(option);
+      });
+    } catch (e) { /* 公司建议加载失败不影响手输 */ }
+  }
+
   function bind() {
     const themeBtn = $('#themeBtn');
     if (themeBtn) themeBtn.addEventListener('click', toggleTheme);
-    const date = $('#genDate');
-    if (date && !date.value) date.value = localToday();
     const form = $('#genForm');
     if (form) form.addEventListener('submit', generate);
     const reset = $('#genReset');
     if (reset) {
       reset.addEventListener('click', () => {
         if (form) form.reset();
-        if (date) date.value = localToday();
         resetResult();
         showError('');
-        const customer = $('#genCustomer');
-        if (customer) customer.focus();
+        const company = $('#genCompany');
+        if (company) company.focus();
       });
     }
-    ['genCustomer', 'genOrder', 'genDate'].forEach((id) => {
+    ['genCompany', 'genCustomer', 'genSender', 'genReceiver'].forEach((id) => {
       const el = document.getElementById(id);
       if (el) el.addEventListener('input', () => showError(''));
     });
   }
 
   initTheme();
+  loadCompanyOptions();
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', bind);
   } else {

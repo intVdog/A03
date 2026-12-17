@@ -37,36 +37,49 @@ def _tools_module():
     return _MODULE
 
 
-def _validate(customer_name: str, order_no: str, date: str) -> tuple[str, str, str]:
+def _validate(customer_name: str, order_no: str, date: str,
+              company: str = "", sender_address: str = "",
+              receiver_address: str = "") -> tuple[str, str, str, str, str, str]:
     customer_name = str(customer_name or "").strip()
     order_no = str(order_no or "").strip()
     date = str(date or "").strip()
+    company = str(company or "").strip() or _COMPANY_NAME
+    sender_address = str(sender_address or "").strip()
+    receiver_address = str(receiver_address or "").strip()
     if not customer_name or not order_no or not date:
         raise ValueError("客户名、单号、日期均不能为空")
-    if len(customer_name) > 40 or len(order_no) > 40:
-        raise ValueError("客户名和单号最长 40 个字符")
-    if any(ord(ch) < 32 for ch in customer_name + order_no + date):
+    if len(customer_name) > 40 or len(order_no) > 40 or len(company) > 64:
+        raise ValueError("客户名、单号最长 40 个字符，公司最长 64 个字符")
+    if len(sender_address) > 120 or len(receiver_address) > 120:
+        raise ValueError("发货地址和收货地址最长 120 个字符")
+    if any(ord(ch) < 32 for ch in customer_name + order_no + date + company
+           + sender_address + receiver_address):
         raise ValueError("字段不能包含控制字符")
     try:
         datetime.strptime(date, "%Y-%m-%d")
     except ValueError as exc:
         raise ValueError("日期格式应为 YYYY-MM-DD") from exc
-    return customer_name, order_no, date
+    return customer_name, order_no, date, company, sender_address, receiver_address
 
 
 def build_receipt(customer_name: str, order_no: str, date: str,
-                  key: bytes) -> dict[str, Any]:
+                  key: bytes, *, company: str = "",
+                  sender_address: str = "", receiver_address: str = "") -> dict[str, Any]:
     """生成带防伪二维码的回单，返回 PDF/PNG/二维码和已签字段。"""
-    customer_name, order_no, date = _validate(customer_name, order_no, date)
+    customer_name, order_no, date, company, sender_address, receiver_address = _validate(
+        customer_name, order_no, date, company, sender_address, receiver_address)
     token = make_receipt_token(customer_name, order_no, date, key,
-                               company=_COMPANY_NAME)
+                               company=company)
     code = receipt_verification_code(customer_name, order_no, date, key,
-                                     company=_COMPANY_NAME)
+                                     company=company)
 
     tools = _tools_module()
     with _GEN_LOCK:
         background = Image.new("RGB", (tools.W, tools.H), (252, 252, 250))
-        img, qr_box = tools.draw_form(order_no, date, background)
+        img, qr_box = tools.draw_form(order_no, date, background,
+                                      company=company, customer_name=customer_name,
+                                      sender_address=sender_address,
+                                      receiver_address=receiver_address)
         qx1, qy1, qx2, qy2 = qr_box
         qr_side = 300                    # 与打印模板中的二维码尺寸一致
         qx = qx1 + (qx2 - qx1 - qr_side) // 2
@@ -83,10 +96,12 @@ def build_receipt(customer_name: str, order_no: str, date: str,
     qr_img.save(qr_buf, "PNG")
 
     return {
-        "company": _COMPANY_NAME,
+        "company": company,
         "customer_name": customer_name,
         "order_no": order_no,
         "date": date,
+        "sender_address": sender_address,
+        "receiver_address": receiver_address,
         "verification_code": code,
         "qr_content": token,
         "qr_box": [int(qx), int(qy), int(qx + qr_side), int(qy + qr_side)],

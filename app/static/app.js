@@ -15,6 +15,23 @@
     previewAnnotated: false,
   };
 
+  const LIVE = {
+    active: false,
+    stream: null,
+    deviceId: '',
+    runId: 0,
+    sessionId: '',
+    preReady: false,
+    lastPre: null,
+    lastRollAt: 0,
+    unreadyStreak: 0,
+    hasFinal: false,
+    sampling: false,
+    overlay: null,
+    overlayKind: '',
+    backup: null,
+  };
+
   const isPdfName = (name) => /\.pdf$/i.test(name || '');
 
   const STATUS_TEXT = {
@@ -88,47 +105,6 @@
     const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
     applyTheme(next);
     try { localStorage.setItem('sigaudit.theme', next); } catch (e) { /* 忽略 */ }
-  }
-
-  // ------------------------------------------------------------ 视图切换（上传审核 / 实时摄像头）
-  function isCameraPath() {
-    return location.pathname === '/camera' || location.pathname === '/camera.html' || location.hash === '#camera';
-  }
-
-  function setView(view, push = false) {
-    const cam = view === 'camera';
-    const auditView = $('#auditView');
-    const cameraView = $('#cameraView');
-    if (!auditView || !cameraView) return;
-    auditView.hidden = cam;
-    cameraView.hidden = !cam;
-    const link = $('#viewSwitchLink');
-    if (link) {
-      link.textContent = cam ? '返回审核' : '实时摄像头';
-      link.href = cam ? '/' : '/camera';
-      link.title = cam ? '返回上传审核' : '切换浏览器实时摄像头';
-      link.classList.toggle('is-current', cam);
-    }
-    document.title = cam ? '实时摄像头检测 · 回单签名审核' : '回单签名审核';
-    document.body.dataset.view = view;
-    if (!cam) {
-      const stop = $('#camStop');
-      if (stop && !stop.disabled) stop.click();
-    }
-    if (push) history.pushState({ view }, '', cam ? '/camera' : '/');
-  }
-
-  function bindViewSwitch() {
-    const link = $('#viewSwitchLink');
-    if (link) {
-      link.addEventListener('click', (e) => {
-        if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
-        e.preventDefault();
-        const cameraView = $('#cameraView');
-        setView(cameraView && !cameraView.hidden ? 'audit' : 'camera', true);
-      });
-    }
-    window.addEventListener('popstate', () => setView(isCameraPath() ? 'camera' : 'audit', false));
   }
 
   async function loadTemplates() {
@@ -320,16 +296,11 @@
 
   function pct(v) { return (Math.max(0, Math.min(1, Number(v) || 0)) * 100).toFixed(1); }
 
-  function renderPayload(p) {
-    S.payload = p;
-    showLoading(false);
+  function renderVerdict(p) {
     document.body.dataset.verdict = p.verdict;
-    if (!p.image) return;
-    $('#fileDims').textContent = `${p.image.width} × ${p.image.height}`;
-    $('#fileName').textContent = p.order_no || '未识别单号';
-
     $('#verdictIcon').innerHTML = icon(p.verdict);
-    $('#verdictTitle').textContent = (p.info_match && p.info_match.status === 'not_found') ? '单号无效' : (p.verdict_text || p.verdict);
+    $('#verdictTitle').textContent = (p.info_match && p.info_match.status === 'not_found')
+      ? '单号无效' : (p.verdict_text || p.verdict);
     $('#verdictMs').textContent = `${Number(p.total_ms || 0).toFixed(0)} ms`;
 
     const chips = $('#reasonChips');
@@ -349,7 +320,15 @@
         chips.appendChild(c);
       });
     }
+  }
 
+  function renderPayload(p) {
+    S.payload = p;
+    showLoading(false);
+    renderVerdict(p);
+    if (!p.image) return;
+    $('#fileDims').textContent = `${p.image.width} × ${p.image.height}`;
+    $('#fileName').textContent = p.order_no || '未识别单号';
     renderFlow(p);
     renderInfoCard(p);
     renderInfoMatch(p);
@@ -376,6 +355,471 @@
     renderInfoMatch(null);
     setOpenPanel('infoCard');
     renderMetricsHover(null);
+  }
+
+  // ------------------------------------------------------------ 实时检测（内嵌主页面）
+  const liveSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const liveNewSession = () => (window.crypto && crypto.randomUUID)
+    ? crypto.randomUUID()
+    : `live_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+
+  function liveCapture(maxSide, quality) {
+    const video = $('#liveVideo');
+    if (!video || !video.videoWidth || !video.videoHeight) return Promise.resolve(null);
+    const scale = Math.min(1, maxSide / Math.max(video.videoWidth, video.videoHeight));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+    canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+    canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+    return new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', quality));
+  }
+
+  async function livePost(url, fd) {
+    const res = await fetch(url, { method: 'POST', body: fd });
+    const text = await res.text();
+    let data = {};
+    try { data = text ? JSON.parse(text) : {}; } catch (e) { data = {}; }
+    if (!res.ok) throw new Error(data.error || text || `HTTP ${res.status}`);
+    return data;
+  }
+
+  function liveErrorText(err) {
+    const name = err && err.name;
+    if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+      return '摄像头权限被拒绝，请在浏览器允许摄像头权限后重试。';
+    }
+    if (name === 'NotFoundError' || name === 'DevicesNotFoundError') return '未检测到可用摄像头。';
+    if (name === 'NotReadableError') return '摄像头被其它程序占用，请关闭占用后重试。';
+    if (name === 'SecurityError' || name === 'TypeError') {
+      return '当前页面不是安全上下文：请在电脑本机打开 ' + liveLocalUrl() + '，或使用 HTTPS。';
+    }
+    return '打开摄像头失败：' + (err && err.message ? err.message : String(err));
+  }
+
+  function liveLocalUrl() {
+    return `http://127.0.0.1:${location.port || '7860'}/`;
+  }
+
+  function liveSecurityHint() {
+    if (window.isSecureContext === false) {
+      let message = `当前页面不是安全上下文，浏览器禁止调用摄像头。请在电脑本机打开 ${liveLocalUrl()}，或使用 HTTPS。`;
+      if (window.top !== window.self) message += ' 当前页面位于嵌入窗口，也请在独立浏览器标签页中打开。';
+      return message;
+    }
+    return '';
+  }
+
+  function showLivePlaceholder(title, message, retry) {
+    const titleEl = $('#livePlaceholderTitle');
+    const textEl = $('#livePlaceholderText');
+    const el = $('#livePlaceholder');
+    const btn = $('#liveRetryBtn');
+    if (titleEl) titleEl.textContent = title || '';
+    if (textEl) textEl.textContent = message || '';
+    if (btn) btn.hidden = !retry;
+    if (el) el.hidden = false;
+  }
+
+  async function liveAcquireStream(deviceId) {
+    const attempts = [];
+    if (deviceId) {
+      attempts.push({ deviceId: { exact: deviceId } });
+      attempts.push({ deviceId: { ideal: deviceId }, width: { ideal: 1920 }, height: { ideal: 1080 } });
+    }
+    attempts.push({
+      facingMode: { ideal: 'environment' },
+      width: { ideal: 1920 },
+      height: { ideal: 1080 },
+      frameRate: { ideal: 30 },
+    });
+    attempts.push({ width: { ideal: 1920 }, height: { ideal: 1080 } });
+    attempts.push({});
+    let lastError = null;
+    for (const video of attempts) {
+      try {
+        return await navigator.mediaDevices.getUserMedia({ video, audio: false });
+      } catch (err) {
+        lastError = err;
+        const name = err && err.name;
+        if (name === 'NotAllowedError' || name === 'PermissionDeniedError'
+            || name === 'SecurityError') break;
+      }
+    }
+    throw lastError || new Error('无法开启摄像头');
+  }
+
+  function hideLivePlaceholder() {
+    const el = $('#livePlaceholder');
+    if (el) el.hidden = true;
+  }
+
+  function setLiveHint(text, warn = false) {
+    const el = $('#liveHint');
+    if (!el) return;
+    el.textContent = text || '';
+    el.hidden = !text;
+    el.classList.toggle('warn', !!(text && warn));
+  }
+
+  async function refreshLiveDevices() {
+    const sel = $('#camDevice');
+    if (!sel) return;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) {
+      sel.innerHTML = '<option value="">摄像头不可用</option>';
+      return;
+    }
+    try {
+      const all = await navigator.mediaDevices.enumerateDevices();
+      const cams = all.filter((d) => d.kind === 'videoinput');
+      const current = LIVE.deviceId || sel.value;
+      sel.innerHTML = '';
+      const first = document.createElement('option');
+      first.value = '';
+      first.textContent = cams.length ? '选择摄像头' : '未检测到摄像头';
+      sel.appendChild(first);
+      cams.forEach((d, i) => {
+        const o = document.createElement('option');
+        o.value = d.deviceId;
+        o.textContent = String(d.label || '').trim() || `摄像头 ${i + 1}`;
+        sel.appendChild(o);
+      });
+      if (current && Array.from(sel.options).some((o) => o.value === current)) sel.value = current;
+    } catch (e) {
+      sel.innerHTML = '<option value="">摄像头不可用</option>';
+    }
+  }
+
+  function liveVideoContentRect() {
+    const video = $('#liveVideo');
+    if (!video || !video.videoWidth || !video.videoHeight || !video.clientWidth || !video.clientHeight) return null;
+    const scale = Math.min(video.clientWidth / video.videoWidth, video.clientHeight / video.videoHeight);
+    const width = video.videoWidth * scale;
+    const height = video.videoHeight * scale;
+    return {
+      left: (video.clientWidth - width) / 2,
+      top: (video.clientHeight - height) / 2,
+      width,
+      height,
+    };
+  }
+
+  function clearLiveOverlay() {
+    const ov = $('#liveOverlay');
+    if (!ov) return;
+    ov.innerHTML = '';
+    ov.style.left = '';
+    ov.style.top = '';
+    ov.style.width = '';
+    ov.style.height = '';
+  }
+
+  function addLiveBox(ov, x1, y1, x2, y2, W, H, cls, label) {
+    const box = document.createElement('div');
+    box.className = cls;
+    place(box, x1, y1, x2, y2, W, H);
+    const tag = document.createElement('div');
+    tag.className = 'box-label';
+    tag.textContent = label;
+    tag.style.left = pctPos(x1, W);
+    tag.style.top = pctPos(y1, H);
+    ov.append(box, tag);
+  }
+
+  function drawLiveOverlay() {
+    const ov = $('#liveOverlay');
+    if (!ov) return;
+    ov.innerHTML = '';
+    const p = LIVE.overlay;
+    if (!LIVE.active || !p) return;
+    const W = p.image && p.image.width;
+    const H = p.image && p.image.height;
+    if (!W || !H) return;
+    const rect = liveVideoContentRect();
+    if (!rect) return;
+    ov.style.left = rect.left + 'px';
+    ov.style.top = rect.top + 'px';
+    ov.style.width = rect.width + 'px';
+    ov.style.height = rect.height + 'px';
+
+    const qrBox = (p.qr && p.qr.bbox) || (p.provenance && p.provenance.bbox);
+    if (qrBox) {
+      addLiveBox(ov, qrBox[0], qrBox[1], qrBox[2], qrBox[3], W, H, 'qr-box', '防伪码');
+    }
+    if (S.showBoxes) {
+      (p.detections || []).forEach((d, i) => {
+        const [x1, y1, x2, y2] = d.box;
+        addLiveBox(ov, x1, y1, x2, y2, W, H,
+          'box ' + (i === 0 ? 'primary' : 'secondary'),
+          `签名 ${Number(d.score || 0).toFixed(2)}`);
+      });
+    }
+    if (S.showSlot) {
+      const slots = (p.multisign && p.multisign.enabled && p.multisign.slots) || [];
+      if (slots.length) {
+        slots.forEach((slot) => {
+          if (!slot.rect) return;
+          const [x1, y1, x2, y2] = slot.rect;
+          addLiveBox(ov, x1, y1, x2, y2, W, H, 'slot-box',
+            `签名栏 · ${roleLabel(slot.role)}`);
+        });
+      } else if (p.slot && p.slot.rect) {
+        const [x1, y1, x2, y2] = p.slot.rect;
+        addLiveBox(ov, x1, y1, x2, y2, W, H, 'slot-box', '签名栏');
+      }
+    }
+  }
+
+  function livePrecheckHintParam() {
+    const p = LIVE.lastPre;
+    if (!p || !p.signature || !p.signature.box || !p.image) return '';
+    const [x1, y1, x2, y2] = p.signature.box;
+    return [x1, y1, x2, y2].map((v) => Number(v).toFixed(1)).join(',');
+  }
+
+  function invalidateLiveResult() {
+    if (!LIVE.hasFinal && !LIVE.sampling) return;
+    LIVE.hasFinal = false;
+    LIVE.sampling = false;
+    LIVE.unreadyStreak = 0;
+    LIVE.preReady = false;
+    LIVE.sessionId = liveNewSession();
+    LIVE.lastRollAt = 0;
+    LIVE.overlay = null;
+    clearLiveOverlay();
+    renderWaiting();
+    setLiveHint('当前画面未就绪：请把回单、客户签名和防伪码同时完整放入画面。', true);
+  }
+
+  function renderLiveResult(p) {
+    LIVE.hasFinal = true;
+    LIVE.sampling = false;
+    LIVE.overlay = p;
+    LIVE.overlayKind = 'result';
+    renderVerdict(p);
+    renderFlow(p);
+    renderInfoCard(p);
+    renderInfoMatch(p);
+    renderMetricsHover(p);
+    drawLiveOverlay();
+  }
+
+  async function livePrecheck(runId) {
+    const blob = await liveCapture(1600, 0.85);
+    if (!blob) return;
+    const fd = new FormData();
+    fd.append('file', blob, 'live-precheck.jpg');
+    fd.append('enhance', 'auto');
+    let p;
+    try {
+      p = await livePost('/api/precheck', fd);
+    } catch (err) {
+      if (runId !== LIVE.runId || !LIVE.active) return;
+      LIVE.preReady = false;
+      setLiveHint('预检失败：' + (err.message || err), true);
+      return;
+    }
+    if (runId !== LIVE.runId || !LIVE.active) return;
+    LIVE.lastPre = p;
+    LIVE.preReady = !!p.ready;
+    LIVE.overlay = p;
+    LIVE.overlayKind = 'precheck';
+    if (LIVE.preReady) {
+      LIVE.unreadyStreak = 0;
+      setLiveHint('');
+    } else {
+      LIVE.unreadyStreak += 1;
+      if (LIVE.unreadyStreak >= 2) invalidateLiveResult();
+      const recs = (p.recommendations || []).filter((r) => r.code !== 'ready');
+      setLiveHint(recs.length ? recs[0].text : '请调整取景，让签名栏和防伪码完整入镜。', true);
+    }
+    drawLiveOverlay();
+  }
+
+  async function liveRoll(runId) {
+    if (!LIVE.preReady || !LIVE.sessionId) return;
+    const blob = await liveCapture(1920, 0.9);
+    if (!blob) return;
+    const fd = new FormData();
+    fd.append('file', blob, 'live-rolling.jpg');
+    fd.append('session', LIVE.sessionId);
+    fd.append('annotated', '0');
+    fd.append('source', 'camera');
+    fd.append('enhance', 'auto');
+    fd.append('info', '1');
+    const hint = livePrecheckHintParam();
+    if (hint) fd.append('hint', hint);
+    let p;
+    try {
+      p = await livePost('/api/camera/frame', fd);
+    } catch (err) {
+      if (runId !== LIVE.runId || !LIVE.active) return;
+      LIVE.preReady = false;
+      setLiveHint('实时审核失败：' + (err.message || err), true);
+      return;
+    }
+    if (runId !== LIVE.runId || !LIVE.active) return;
+    if (p.sampling) {
+      LIVE.sampling = true;
+      LIVE.hasFinal = false;
+      setLiveHint('采样中…');
+      return;
+    }
+    LIVE.sampling = false;
+    setLiveHint('');
+    renderLiveResult(p);
+  }
+
+  async function liveLoop(runId) {
+    let lastPreAt = 0;
+    while (LIVE.active && runId === LIVE.runId) {
+      const now = performance.now();
+      if (now - lastPreAt >= 450) {
+        lastPreAt = now;
+        await livePrecheck(runId);
+      }
+      if (!LIVE.active || runId !== LIVE.runId) break;
+      if (LIVE.preReady && LIVE.sessionId) {
+        const now2 = performance.now();
+        if (now2 - LIVE.lastRollAt >= 500) {
+          LIVE.lastRollAt = now2;
+          await liveRoll(runId);
+        }
+      }
+      await liveSleep(100);
+    }
+  }
+
+  function stopLiveStream() {
+    LIVE.runId += 1;
+    if (LIVE.stream) {
+      LIVE.stream.getTracks().forEach((t) => t.stop());
+      LIVE.stream = null;
+    }
+    const video = $('#liveVideo');
+    if (video) video.srcObject = null;
+    LIVE.preReady = false;
+    LIVE.lastPre = null;
+    LIVE.sessionId = '';
+    LIVE.hasFinal = false;
+    LIVE.sampling = false;
+    LIVE.unreadyStreak = 0;
+    LIVE.lastRollAt = 0;
+    LIVE.overlay = null;
+    clearLiveOverlay();
+  }
+
+  async function startLiveCamera(deviceId) {
+    if (!LIVE.active) return;
+    stopLiveStream();
+    const runId = LIVE.runId;
+    LIVE.deviceId = deviceId || '';
+    hideLivePlaceholder();
+    showLivePlaceholder('等待摄像头', '正在请求摄像头权限…', false);
+    setLiveHint('');
+    const securityHint = liveSecurityHint();
+    if (securityHint) {
+      showLivePlaceholder('摄像头不可用', securityHint, false);
+      return;
+    }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      showLivePlaceholder('摄像头不可用', '当前浏览器/环境不支持摄像头，请使用 Chrome/Edge 或 Android 手机版。', false);
+      return;
+    }
+    try {
+      const stream = await liveAcquireStream(deviceId);
+      if (!LIVE.active || runId !== LIVE.runId) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      LIVE.stream = stream;
+      const el = $('#liveVideo');
+      el.srcObject = stream;
+      try { await el.play(); } catch (e) { /* 忽略自动播放限制 */ }
+      hideLivePlaceholder();
+      const track = stream.getVideoTracks()[0];
+      LIVE.deviceId = (track && track.getSettings && track.getSettings().deviceId) || LIVE.deviceId;
+      LIVE.preReady = false;
+      LIVE.lastPre = null;
+      LIVE.sessionId = liveNewSession();
+      LIVE.hasFinal = false;
+      LIVE.sampling = false;
+      LIVE.unreadyStreak = 0;
+      LIVE.lastRollAt = 0;
+      LIVE.overlay = null;
+      clearLiveOverlay();
+      await refreshLiveDevices();
+      liveLoop(runId);
+    } catch (err) {
+      if (!LIVE.active || runId !== LIVE.runId) return;
+      let message = liveErrorText(err);
+      if (window.top !== window.self) {
+        message += ' 当前页面位于嵌入窗口，请在独立浏览器标签页中打开后再试。';
+      }
+      showLivePlaceholder('无法开启摄像头', message, true);
+      console.warn('[live] 摄像头开启失败:', err && err.name, err && err.message);
+    }
+  }
+
+  function enterLiveMode() {
+    if (LIVE.active) return;
+    LIVE.active = true;
+    LIVE.backup = {
+      fileName: $('#fileName').textContent,
+      fileDims: $('#fileDims').textContent,
+      emptyHidden: $('#emptyState').hidden,
+      canvasHidden: $('#canvasWrap').hidden,
+      loadingHidden: $('#loadingMask').hidden,
+      panelId: $('#infoCard').classList.contains('is-open') ? 'infoCard' : 'compareCard',
+    };
+    $('#viewer').classList.add('is-live');
+    $('#liveView').hidden = false;
+    $('#emptyState').hidden = true;
+    $('#canvasWrap').hidden = true;
+    $('#loadingMask').hidden = true;
+    $('#viewerFabs').hidden = true;
+    $('#templateSel').hidden = true;
+    $('#camDevice').hidden = false;
+    $('#fileName').textContent = '实时检测中...';
+    $('#fileDims').textContent = '';
+    const btn = $('#liveToggle');
+    if (btn) {
+      btn.classList.add('is-active');
+      btn.setAttribute('aria-pressed', 'true');
+    }
+    setLiveHint('');
+    clearLiveOverlay();
+    renderWaiting();
+    const device = $('#camDevice') ? ($('#camDevice').value || '') : '';
+    startLiveCamera(device);
+  }
+
+  function exitLiveMode() {
+    if (!LIVE.active) return;
+    stopLiveStream();
+    LIVE.active = false;
+    $('#liveView').hidden = true;
+    hideLivePlaceholder();
+    $('#viewer').classList.remove('is-live');
+    $('#viewerFabs').hidden = false;
+    $('#templateSel').hidden = false;
+    $('#camDevice').hidden = true;
+    setLiveHint('');
+    clearLiveOverlay();
+    const btn = $('#liveToggle');
+    if (btn) {
+      btn.classList.remove('is-active');
+      btn.setAttribute('aria-pressed', 'false');
+    }
+    const b = LIVE.backup || {};
+    if (b.emptyHidden !== undefined) $('#emptyState').hidden = b.emptyHidden;
+    if (b.canvasHidden !== undefined) $('#canvasWrap').hidden = b.canvasHidden;
+    if (b.loadingHidden !== undefined) $('#loadingMask').hidden = b.loadingHidden;
+    if (S.payload) renderPayload(S.payload);
+    else renderWaiting();
+    if (b.panelId) setOpenPanel(b.panelId);
+    if (b.fileName !== undefined) $('#fileName').textContent = b.fileName;
+    if (b.fileDims !== undefined) $('#fileDims').textContent = b.fileDims;
+    LIVE.backup = null;
   }
 
   function stripParens(text) {
@@ -450,6 +894,127 @@
     return info.summary || '';
   }
 
+  const INFO_FIELD_IDS = {
+    company: '#infoCompany',
+    order_no: '#infoOrderNo',
+    order_time: '#infoTime',
+    customer_name: '#infoCustomer',
+  };
+  const INFO_REASON_CODES = new Set([
+    'info_mismatch', 'info_not_found', 'no_order_no', 'db_error', 'info_partial',
+  ]);
+  const INFO_MANUAL_REASONS = new Set([
+    'uncertain_quality', 'low_det_conf', 'position_unchecked', 'consensus_uncertain',
+    'info_partial', 'no_order_no', 'db_error',
+  ]);
+
+  function infoNormText(value) {
+    return String(value || '').replace(/[\s·.,，。()（）]/g, '').trim();
+  }
+
+  function infoNormName(value) {
+    return String(value || '').replace(/[^\w\u4e00-\u9fff]/g, '').toLowerCase();
+  }
+
+  function infoDatePart(value) {
+    const m = String(value || '').match(/(\d{4})-(\d{1,2})-(\d{1,2})/);
+    if (!m) return '';
+    return `${m[1].padStart(4, '0')}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
+  }
+
+  function infoSame(key, a, b) {
+    if (key === 'customer_name') return infoNormName(a) === infoNormName(b);
+    if (key === 'order_time') {
+      const da = infoDatePart(a);
+      return !!da && da === infoDatePart(b);
+    }
+    if (key === 'order_no') {
+      return infoNormText(a).toUpperCase() === infoNormText(b).toUpperCase();
+    }
+    return infoNormText(a) === infoNormText(b);
+  }
+
+  function infoFieldStatus(key, recognized, database) {
+    const rec = String(recognized || '').trim();
+    const db = String(database || '').trim();
+    if (!db) return rec ? 'mismatch' : 'ignored';
+    if (!rec) return 'unverified';
+    return infoSame(key, rec, db) ? 'match' : 'mismatch';
+  }
+
+  function infoFieldState(field) {
+    const status = field.status || 'ignored';
+    const label = field.label || field.key || '';
+    return {
+      match: ['一致', 'pass'],
+      mismatch: ['不匹配', 'fail'],
+      unverified: [`未检测到${label}`, 'manual'],
+      ignored: [`未检测到${label}`, ''],
+    }[status] || [status, ''];
+  }
+
+  function refreshInfoComparison(p) {
+    const info = p && p.info_match;
+    if (!info || !Array.isArray(info.fields) || !info.fields.length) return;
+    const fields = info.fields;
+    const mismatched = fields.filter((f) => f.status === 'mismatch').map((f) => f.label);
+    const unverified = fields.filter((f) => f.status === 'unverified').map((f) => f.label);
+    let status = 'match';
+    let summary = '信息一致';
+    if (mismatched.length) {
+      status = 'mismatch';
+      summary = mismatched.join('、') + '不匹配';
+    } else if (unverified.length) {
+      status = 'partial';
+      summary = '无法比对：' + unverified.join('、');
+    }
+    info.status = status;
+    info.mismatched = mismatched;
+    info.unverified = unverified;
+    info.summary = summary;
+
+    fields.forEach((f) => {
+      if (f.key === 'company') p.company = f.recognized;
+      if (f.key === 'order_no') p.order_no = f.recognized;
+      if (f.key === 'order_time') p.order_time = f.recognized;
+      if (f.key === 'customer_name') {
+        p.sign_text = p.sign_text || {};
+        p.sign_text.customer = f.recognized;
+      }
+      const el = $(INFO_FIELD_IDS[f.key]);
+      if (el) {
+        const value = String(f.recognized || '').trim();
+        if (value) el.textContent = value;
+        else el.textContent = f.key === 'customer_name' ? '未检测到客户名' : '—';
+      }
+    });
+    if (!LIVE.active) {
+      const nameEl = $('#fileName');
+      if (nameEl) nameEl.textContent = p.order_no || '未识别单号';
+    }
+
+    const textByCode = {};
+    (p.reasons || []).forEach((code, i) => {
+      textByCode[code] = (p.reasons_text || [])[i] || '';
+    });
+    let reasons = (p.reasons || []).filter((code) => !INFO_REASON_CODES.has(code));
+    if (status === 'mismatch') reasons.unshift('info_mismatch');
+    else if (status === 'partial') reasons.unshift('info_partial');
+    const hasReject = reasons.some((code) => !INFO_MANUAL_REASONS.has(code));
+    const hasManual = reasons.some((code) => INFO_MANUAL_REASONS.has(code));
+    const verdict = hasReject ? 'reject' : (hasManual ? 'manual' : 'pass');
+    textByCode.info_mismatch = textByCode.info_mismatch || '回单信息与数据库不匹配';
+    textByCode.info_partial = textByCode.info_partial || '部分信息无法比对';
+    p.verdict = verdict;
+    p.verdict_text = { pass: '合格', reject: '不合格', manual: '转人工' }[verdict] || verdict;
+    p.reasons = reasons;
+    p.reasons_text = reasons.map((code) => textByCode[code] || '');
+    p.category = verdict === 'pass' ? '合格' : (verdict === 'manual' ? '待人工' : '不合格');
+
+    renderVerdict(p);
+    renderFlow(p);
+  }
+
   function renderInfoMatch(p) {
     const list = $('#compareList');
     if (!list) return;
@@ -463,37 +1028,39 @@
     fields.forEach((field) => {
       const row = document.createElement('div');
       row.className = 'cmp-row';
-      const head = document.createElement('div');
-      head.className = 'cmp-head';
-      const label = document.createElement('span');
-      label.className = 'cmp-label';
-      label.textContent = field.label || field.key || '';
-      const state = document.createElement('span');
-      const fstatus = field.status || 'ignored';
-      const missingLabel = `未检测到${field.label || ''}`;
-      const stateInfo = {
-        match: ['一致', 'pass'],
-        mismatch: ['不匹配', 'fail'],
-        unverified: [missingLabel, 'manual'],
-        ignored: [missingLabel, ''],
-      }[fstatus] || [fstatus, ''];
-      state.className = 'sign-state ' + stateInfo[1];
-      state.textContent = stateInfo[0];
-      head.append(label, state);
       const vals = document.createElement('div');
       vals.className = 'cmp-vals';
+
       const recognized = document.createElement('div');
       recognized.className = 'cmp-val';
-      const rValue = document.createElement('strong');
-      rValue.textContent = String(field.recognized || '').trim() || '—';
-      recognized.appendChild(rValue);
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.className = 'cmp-input';
+      input.value = String(field.recognized || '').trim();
+      input.setAttribute('aria-label', field.label || field.key || '识别信息');
+      input.title = field.label || '';
+      input.addEventListener('input', () => {
+        field.recognized = input.value;
+        field.status = infoFieldStatus(field.key, field.recognized, field.database);
+        const state = infoFieldState(field);
+        badge.className = 'sign-state ' + state[1];
+        badge.textContent = state[0];
+        refreshInfoComparison(p);
+      });
+      recognized.appendChild(input);
+
       const database = document.createElement('div');
       database.className = 'cmp-val database';
       const dValue = document.createElement('strong');
       dValue.textContent = String(field.database || '').trim() || '—';
       database.appendChild(dValue);
+
       vals.append(recognized, database);
-      row.append(head, vals);
+      const state = infoFieldState(field);
+      const badge = document.createElement('span');
+      badge.className = 'sign-state ' + state[1];
+      badge.textContent = state[0];
+      row.append(vals, badge);
       list.appendChild(row);
     });
     list.hidden = false;
@@ -1017,11 +1584,34 @@
   function bind() {
     $('#themeBtn').addEventListener('click', toggleTheme);
 
+    const liveToggle = $('#liveToggle');
+    if (liveToggle) {
+      liveToggle.addEventListener('click', () => {
+        if (LIVE.active) exitLiveMode();
+        else enterLiveMode();
+      });
+    }
+    const camDevice = $('#camDevice');
+    if (camDevice) {
+      camDevice.addEventListener('change', () => {
+        if (LIVE.active) startLiveCamera(camDevice.value || '');
+      });
+    }
+    const liveRetryBtn = $('#liveRetryBtn');
+    if (liveRetryBtn) {
+      liveRetryBtn.addEventListener('click', () => {
+        if (!LIVE.active) return;
+        const sel = $('#camDevice');
+        startLiveCamera(sel ? (sel.value || '') : '');
+      });
+    }
+
     document.querySelectorAll('.card-toggle').forEach((head) => {
       const card = head.closest('.card');
       if (!card) return;
       const activate = () => {
-        if (!card.classList.contains('is-open')) setOpenPanel(card.id);
+        const other = card.id === 'infoCard' ? 'compareCard' : 'infoCard';
+        setOpenPanel(card.classList.contains('is-open') ? other : card.id);
       };
       head.addEventListener('click', activate);
       head.addEventListener('keydown', (e) => {
@@ -1074,11 +1664,13 @@
       S.showBoxes = !S.showBoxes;
       e.currentTarget.classList.toggle('is-active', S.showBoxes);
       renderOverlay();
+      if (LIVE.active) drawLiveOverlay();
     });
     $('#toggleSlot').addEventListener('click', (e) => {
       S.showSlot = !S.showSlot;
       e.currentTarget.classList.toggle('is-active', S.showSlot);
       renderOverlay();
+      if (LIVE.active) drawLiveOverlay();
     });
 
     $('#zoomBtn').addEventListener('click', () => {
@@ -1109,15 +1701,16 @@
       }
       if (e.key === 'Escape') $('#zoomModal').hidden = true;
     });
+    window.addEventListener('beforeunload', () => {
+      if (LIVE.stream) LIVE.stream.getTracks().forEach((t) => t.stop());
+    });
   }
 
   async function boot() {
     // ?still=1 关闭所有动效（用于截图/录屏，避免抓到过渡中间态）
     if (new URLSearchParams(location.search).has('still')) document.documentElement.classList.add('still');
     initTheme();
-    setView(isCameraPath() ? 'camera' : 'audit', false);
     bind();
-    bindViewSwitch();
     bindQueue();
     renderWaiting();
     window.addEventListener('resize', alignColumns);

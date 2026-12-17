@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>二维码生成器 · 回单签名审核</title>
+<title>新建物流订单 · 回单签名审核</title>
 <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
 <link rel="stylesheet" href="/static/style.css">
 <style>
@@ -32,8 +32,6 @@
   .gen-btn.secondary { background: transparent; color: var(--accent); }
   .gen-btn.ghost { background: transparent; color: var(--text-dim); border-color: var(--border-strong); }
   .gen-btn:disabled { opacity: .6; cursor: wait; }
-  .gen-note { margin: 0; font-size: 11.5px; line-height: 1.75; color: var(--text-faint); }
-  .gen-note code { font-size: 11px; background: var(--surface-2); padding: 1px 5px; border-radius: 4px; }
   .gen-error {
     margin: 0; padding: 9px 11px; border-radius: 10px; font-size: 12px;
     color: var(--fail); background: var(--fail-soft);
@@ -55,22 +53,6 @@
     image-rendering: pixelated;
   }
   .gen-qr-side { flex: 1; min-width: 200px; }
-  .gen-qr-side p { margin: 0 0 8px; font-size: 12px; color: var(--text-dim); line-height: 1.7; }
-  .gen-receipt-wrap {
-    margin-top: 14px; padding-top: 14px; border-top: 1px dashed var(--border);
-  }
-  .gen-receipt {
-    display: block; width: 100%; max-width: 720px; margin: 10px auto 0;
-    border: 1px solid var(--border); border-radius: 8px; background: #fff;
-    box-shadow: 0 14px 30px -20px rgba(0, 0, 0, .55);
-  }
-  .gen-details { margin-top: 12px; font-size: 12px; color: var(--text-dim); }
-  .gen-details summary { cursor: pointer; }
-  .gen-details pre {
-    margin: 8px 0 0; padding: 10px 12px; border-radius: 8px;
-    background: var(--surface-2); color: var(--text); white-space: pre-wrap;
-    overflow-wrap: anywhere; font-size: 12px; line-height: 1.65;
-  }
   @media (max-width: 1000px) {
     .gen-layout { grid-template-columns: 1fr; padding: 14px 14px 48px; }
   }
@@ -95,12 +77,12 @@
       </svg>
     </div>
     <div class="brand-text">
-      <h1>二维码生成器</h1>
+      <h1>新建物流订单</h1>
     </div>
   </div>
   <div class="topbar-right">
     <a class="pill pill-link" href="/" title="返回回单审核">返回审核</a>
-    <a class="pill pill-link" href="/camera" title="打开实时摄像头">实时摄像头</a>
+    <a class="pill pill-link" href="/logistics" title="查询物流信息">查询物流信息</a>
     <button class="icon-btn" id="themeBtn" type="button" aria-label="切换亮暗主题" title="切换主题">
       <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
         <circle cx="12" cy="12" r="4.2"/>
@@ -116,37 +98,37 @@
 <main class="gen-layout">
   <section class="card">
     <div class="card-head">
-      <h2>填写回单信息</h2>
-      <span class="hint">生成带防伪二维码的 A4 PDF</span>
+      <h2>填写物流订单</h2>
     </div>
     <form class="gen-form" id="genForm" novalidate>
       <label class="gen-field">
-        客户名
+        公司
+        <input id="genCompany" name="company" list="companyList" maxlength="64" autocomplete="off" placeholder="例如：伟星集团物流有限公司" required>
+      </label>
+      <datalist id="companyList"></datalist>
+      <label class="gen-field">
+        客户
         <input id="genCustomer" name="customer_name" maxlength="40" autocomplete="off" placeholder="例如：张三" required>
       </label>
       <label class="gen-field">
-        单号
-        <input id="genOrder" name="order_no" maxlength="40" autocomplete="off" placeholder="例如：YD20261217001" required>
+        发货地址
+        <input id="genSender" name="sender_address" maxlength="120" autocomplete="off" placeholder="省/市/区/街道/门牌号" required>
       </label>
       <label class="gen-field">
-        日期
-        <input id="genDate" name="date" type="date" required>
+        收货地址
+        <input id="genReceiver" name="receiver_address" maxlength="120" autocomplete="off" placeholder="省/市/区/街道/门牌号" required>
       </label>
       <div class="gen-actions">
-        <button class="gen-btn" id="genSubmit" type="submit">生成 PDF</button>
+        <button class="gen-btn" id="genSubmit" type="submit">新建订单</button>
         <button class="gen-btn ghost" id="genReset" type="button">清空</button>
       </div>
       <p class="gen-error" id="genError" hidden role="alert"></p>
-      <p class="gen-note">
-        二维码会写入客户名、单号、日期和 24 位校验码；校验码用防伪密钥生成，
-        审核模式可识别并验证。生成记录会自动写入签发登记表。
-      </p>
     </form>
   </section>
 
   <section class="card">
     <div class="card-head">
-      <h2>生成结果</h2>
+      <h2>订单与回单</h2>
       <span class="hint" id="genHint">等待输入</span>
     </div>
     <div class="gen-empty" id="genEmpty">
@@ -156,32 +138,25 @@
         <rect x="6" y="28" width="14" height="14" rx="2"/>
         <path d="M29 29h5M38 29h4M29 35h4M37 35h5M29 41h7M40 41h2" stroke-linecap="round"/>
       </svg>
-      <span>填写客户名、单号和日期后，生成带防伪二维码的回单 PDF。</span>
     </div>
     <div id="genResult" hidden>
       <div class="gen-kvs">
-        <div class="gen-kv"><span>客户名</span><strong id="genResCustomer">—</strong></div>
-        <div class="gen-kv"><span>单号</span><strong id="genResOrder">—</strong></div>
+        <div class="gen-kv"><span>公司</span><strong id="genResCompany">—</strong></div>
+        <div class="gen-kv"><span>客户</span><strong id="genResCustomer">—</strong></div>
+        <div class="gen-kv"><span>单号（自动生成）</span><strong id="genResOrder">—</strong></div>
         <div class="gen-kv"><span>日期</span><strong id="genResDate">—</strong></div>
+        <div class="gen-kv"><span>发货地址</span><strong id="genResSender">—</strong></div>
+        <div class="gen-kv"><span>收货地址</span><strong id="genResReceiver">—</strong></div>
         <div class="gen-kv"><span>校验码</span><strong id="genResCode" class="gen-code">—</strong></div>
       </div>
       <div class="gen-qr-row">
         <img class="gen-qr" id="genQr" alt="回单二维码预览">
         <div class="gen-qr-side">
-          <p>二维码已按输入字段生成，扫描可见客户名、单号、日期和校验码。</p>
           <div class="gen-actions">
             <a class="gen-btn" id="genDownload" href="#" download>下载 PDF</a>
             <a class="gen-btn secondary" id="genOpen" href="#" target="_blank" rel="noopener">在新窗口预览</a>
           </div>
         </div>
-      </div>
-      <details class="gen-details">
-        <summary>查看二维码文本内容</summary>
-        <pre id="genQrText"></pre>
-      </details>
-      <div class="gen-receipt-wrap">
-        <div class="hint">完整回单预览</div>
-        <img class="gen-receipt" id="genReceipt" alt="生成的回单 PDF 预览">
       </div>
     </div>
   </section>

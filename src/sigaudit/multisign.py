@@ -9,7 +9,7 @@
   1. 先按"中心落入扩展栏位/重叠度高"严格分配；没分到的签名再按
      到栏位边缘的距离补到最近的空栏（双签模式不做独立的位置阶段）；
   2. 一个检测框只能占一个栏位，中心落在已填栏位内的多余框按重复签名处理；
-  3. 签名框与所属栏位的交集不足 50% -> slot_mismatch_roles（偏离超过 50%）；
+  3. 签名框与所属栏位的交集不足阈值 -> slot_mismatch_roles；
      没分到任何栏位的检测框 -> extra；
   4. required=true 的栏位没有检测框 -> missing_roles。
 
@@ -129,7 +129,7 @@ class MultiSignValidator:
                     dy = max(slot[1] - det.center[1], 0.0, det.center[1] - slot[3])
                     dist = hypot(dx, dy)
                     # 不再用距离限制丢弃签名；先归到最近空栏，再用重叠率判断
-                    # 是否属于"偏离超过 50%"（见 run 中的 position_ok）。
+                    # 是否属于"偏离签名栏"（见 run 中的 position_ok）。
                     candidates.append((dist, di, si))
             candidates.sort(key=lambda x: (x[0], x[1], x[2]))
             for dist, di, si in candidates:
@@ -196,7 +196,7 @@ class MultiSignValidator:
                 slot.signed = True
                 slot.overlap = float(slot_overlaps.get(si, 0.0))
                 # 多签模式不再走独立的 stage2 位置阶段，但栏位匹配仍要求
-                # "签名框至少 50% 落在该栏位内"；不足 50% 视为不匹配。
+                # 签名框与栏位重叠不足阈值时视为不匹配。
                 slot.position_ok = slot.overlap >= self.min_overlap
                 slot.box = det.box
                 slot.det_score = float(det.score)

@@ -171,6 +171,7 @@ class SignatureAuditPipeline:
                 device=q.device,
                 pad_ratio=q.pad_ratio,
                 enhanced_clarity_hi=q.enhanced_clarity_hi,
+                model_thresholds=q.thresholds,
             )
         return self._grader
 

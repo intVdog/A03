@@ -1,0 +1,846 @@
+(() => {
+  'use strict';
+
+  const $ = (selector) => document.querySelector(selector);
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  const SETTINGS_KEY = 'sigaudit.mobile.settings.v1';
+  const DEFAULTS = { enhance: 'auto', showBoxes: true, verifyInfo: false, serverHost: '' };
+  const ENHANCE_VALUES = ['auto', 'always', 'off'];
+  const statusBar = $('#statusBar');
+  const statusText = $('#statusText');
+  const toastEl = $('#toast');
+  const video = $('#video');
+  const pickedImage = $('#pickedImage');
+  const overlay = $('#overlay');
+  const backBtn = $('#backBtn');
+  const settingsBtn = $('#settingsBtn');
+  const settingsOverlay = $('#settingsOverlay');
+  const bottomBar = $('#bottomBar');
+  const torchBtn = $('#torchBtn');
+  const shutterBtn = $('#shutterBtn');
+  const galleryBtn = $('#galleryBtn');
+  const fileInput = $('#fileInput');
+  const optEnhance = $('#optEnhance');
+  const optBoxes = $('#optBoxes');
+  const optVerify = $('#optVerify');
+  const optServer = $('#optServer');
+  const settingsClose = $('#settingsClose');
+  const settingsSave = $('#settingsSave');
+
+  const state = {
+    settings: { ...DEFAULTS },
+    stream: null,
+    track: null,
+    cameraReady: false,
+    torchOn: false,
+    mode: 'camera',
+    modeSeq: 0,
+    pickedUrl: '',
+    lastCameraPayload: null,
+    lastImagePayload: null,
+    liveActive: false,
+    livePaused: false,
+    liveGeneration: 0,
+    liveErrorShown: false,
+    statusResetTimer: 0,
+    statusResetSeq: 0,
+    toastTimer: 0,
+    lastSavedKey: '',
+    shutterTimer: 0,
+    shutterLongFired: false,
+    detecting: false,
+  };
+
+  let detectTail = Promise.resolve();
+  function withDetectLock(task) {
+    const run = detectTail.then(task, task);
+    detectTail = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  // ------------------------------------------------------------ 状态与设置
+  function setStatus(text, color) {
+    if (!statusBar || !statusText) return;
+    statusText.textContent = text || '';
+    statusBar.className = 'status ' + (color || 'gray');
+  }
+
+  function showToast(text) {
+    if (!toastEl || !text) return;
+    toastEl.textContent = text;
+    toastEl.hidden = false;
+    clearTimeout(state.toastTimer);
+    state.toastTimer = setTimeout(() => { toastEl.hidden = true; }, 2200);
+  }
+
+  function parseServerHost(raw) {
+    let value = String(raw || '').trim();
+    if (!value) return '';
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) value = 'http://' + value;
+    try {
+      const url = new URL(value);
+      return url.hostname || '';
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function loadSettings() {
+    let saved = {};
+    try { saved = JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}') || {}; } catch (e) { saved = {}; }
+    const merged = { ...DEFAULTS, ...saved };
+    if (!ENHANCE_VALUES.includes(merged.enhance)) merged.enhance = 'auto';
+    merged.showBoxes = !!merged.showBoxes;
+    merged.verifyInfo = !!merged.verifyInfo;
+    merged.serverHost = parseServerHost(merged.serverHost || '');
+    state.settings = merged;
+  }
+
+  function persistSettings() {
+    try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(state.settings)); } catch (e) { /* 忽略 */ }
+  }
+
+  function openSettings() {
+    if (state.liveActive) stopLiveDetection(false);
+    optEnhance.value = state.settings.enhance;
+    optBoxes.checked = state.settings.showBoxes;
+    optVerify.checked = state.settings.verifyInfo;
+    optServer.value = state.settings.serverHost || '';
+    settingsOverlay.hidden = false;
+  }
+
+  function closeSettings() {
+    settingsOverlay.hidden = true;
+  }
+
+  function saveSettings() {
+    const raw = optServer.value.trim();
+    const host = parseServerHost(raw);
+    if (raw && !host) {
+      showToast('服务器地址无效');
+      return;
+    }
+    state.settings = {
+      enhance: ENHANCE_VALUES.includes(optEnhance.value) ? optEnhance.value : 'auto',
+      showBoxes: !!optBoxes.checked,
+      verifyInfo: !!optVerify.checked,
+      serverHost: host,
+    };
+    persistSettings();
+    closeSettings();
+    if (state.mode === 'camera') {
+      if (!state.liveActive) setStatus(initialStatus(), initialColor());
+      redrawCurrentOverlay();
+    } else if (state.mode === 'image') {
+      redrawCurrentOverlay();
+    }
+  }
+
+  function initialStatus() {
+    if (!state.cameraReady) return '等待摄像头';
+    return state.settings.serverHost ? '等待检测' : '请设置服务器地址';
+  }
+
+  function initialColor() {
+    if (!state.cameraReady) return 'gray';
+    return state.settings.serverHost ? 'gray' : 'yellow';
+  }
+
+  function requireServer() {
+    if (state.settings.serverHost) return true;
+    setStatus('请设置服务器地址', 'yellow');
+    showToast('请先在设置中填写服务器地址');
+    openSettings();
+    return false;
+  }
+
+  function detectBase() {
+    return state.settings.serverHost ? `http://${state.settings.serverHost}:7860` : '';
+  }
+
+  function infoBase() {
+    return state.settings.serverHost ? `http://${state.settings.serverHost}:7861` : '';
+  }
+
+  // ------------------------------------------------------------ 摄像头
+  async function startCamera() {
+    if (state.stream) return;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setStatus('无法打开摄像头', 'red');
+      showToast('当前环境不支持摄像头');
+      return;
+    }
+    setStatus('等待摄像头', 'gray');
+    try {
+      let stream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: {
+            facingMode: { ideal: 'environment' },
+            width: { ideal: 1920 },
+            height: { ideal: 1080 },
+          },
+        });
+      } catch (firstError) {
+        const name = firstError && firstError.name;
+        if (name === 'NotAllowedError' || name === 'PermissionDeniedError') throw firstError;
+        stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: true });
+      }
+      state.stream = stream;
+      state.track = stream.getVideoTracks()[0] || null;
+      video.srcObject = stream;
+      try { await video.play(); } catch (e) { /* 忽略自动播放限制 */ }
+      state.cameraReady = true;
+      await applyTorchState();
+      updateTorchAvailability();
+      if (state.mode === 'camera' && !state.liveActive) {
+        setStatus(initialStatus(), initialColor());
+      }
+      if (!state.settings.serverHost) showToast('请先在设置中填写服务器地址');
+    } catch (error) {
+      state.cameraReady = false;
+      const denied = error && (error.name === 'NotAllowedError' || error.name === 'PermissionDeniedError');
+      const message = denied ? '相机权限被拒绝' : '无法打开摄像头';
+      setStatus(message, 'red');
+      showToast(message);
+    }
+  }
+
+  function updateTorchAvailability() {
+    if (!torchBtn) return;
+    let supported = false;
+    try {
+      if (state.track && state.track.getCapabilities) {
+        const caps = state.track.getCapabilities();
+        supported = !!(caps && caps.torch);
+      }
+    } catch (e) { supported = false; }
+    if (!supported) state.torchOn = false;
+    torchBtn.disabled = !supported;
+    torchBtn.classList.toggle('active', !!(supported && state.torchOn));
+  }
+
+  async function applyTorchState() {
+    if (!state.track || !state.track.getCapabilities) return;
+    let supported = false;
+    try {
+      const caps = state.track.getCapabilities();
+      supported = !!(caps && caps.torch);
+    } catch (e) { supported = false; }
+    if (!supported) {
+      state.torchOn = false;
+      return;
+    }
+    try {
+      await state.track.applyConstraints({ advanced: [{ torch: !!state.torchOn }] });
+    } catch (e) {
+      state.torchOn = false;
+    }
+  }
+
+  async function toggleTorch() {
+    if (!state.track) return;
+    let supported = false;
+    try {
+      const caps = state.track.getCapabilities ? state.track.getCapabilities() : {};
+      supported = !!(caps && caps.torch);
+    } catch (e) { supported = false; }
+    if (!supported) {
+      showToast('当前设备不支持手电筒');
+      return;
+    }
+    const next = !state.torchOn;
+    try {
+      await state.track.applyConstraints({ advanced: [{ torch: next }] });
+      state.torchOn = next;
+      torchBtn.classList.toggle('active', next);
+    } catch (e) {
+      showToast('手电筒切换失败');
+    }
+  }
+
+  function captureFrameBlob(maxSide, quality) {
+    const width = video.videoWidth;
+    const height = video.videoHeight;
+    if (!width || !height) return Promise.resolve(null);
+    const scale = Math.min(1, maxSide / Math.max(width, height));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(width * scale));
+    canvas.height = Math.max(1, Math.round(height * scale));
+    canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+    return new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', quality));
+  }
+
+  async function fetchWithTimeout(url, options, timeoutMs) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs || 15000);
+    try {
+      return await fetch(url, { ...(options || {}), signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function requestDetection(blob) {
+    if (!state.settings.serverHost) throw new Error('未配置服务器地址');
+    const form = new FormData();
+    form.append('file', blob, 'capture.jpg');
+    form.append('source', 'mobile');
+    form.append('annotated', '0');
+    form.append('rectify', '0');
+    form.append('closeup', '0');
+    form.append('enhance', state.settings.enhance || 'auto');
+    form.append('order_no', state.settings.verifyInfo ? '1' : '0');
+    form.append('names', state.settings.verifyInfo ? '1' : '0');
+    form.append('info', '0');
+    const response = await fetchWithTimeout(`${detectBase()}/api/audit`, {
+      method: 'POST',
+      body: form,
+    }, 30000);
+    let data = {};
+    try { data = await response.json(); } catch (e) { data = {}; }
+    if (!response.ok) throw new Error(data.error || `检测失败（HTTP ${response.status}）`);
+    return data;
+  }
+
+  async function requestVerify(payload) {
+    if (!state.settings.serverHost) throw new Error('未配置服务器地址');
+    const recognized = {
+      company: payload.company || '',
+      order_no: payload.order_no || (payload.provenance && payload.provenance.order_id) || '',
+      order_time: payload.order_time || '',
+      customer_name: (payload.sign_text && payload.sign_text.customer) || '',
+    };
+    const response = await fetchWithTimeout(`${infoBase()}/api/mobile/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(recognized),
+    }, 10000);
+    let data = {};
+    try { data = await response.json(); } catch (e) { data = {}; }
+    if (!response.ok) throw new Error(data.error || `信息查询失败（HTTP ${response.status}）`);
+    return data.info || null;
+  }
+
+  // ------------------------------------------------------------ 状态映射
+  function hasReasonPrefix(reasons, prefix) {
+    return reasons.some((reason) => reason === prefix || reason.startsWith(prefix + '_'));
+  }
+
+  function flowRejectText(payload) {
+    const reasons = Array.isArray(payload.reasons) ? payload.reasons : [];
+    if (hasReasonPrefix(reasons, 'no_signature')) return '未检测到签名';
+    if (hasReasonPrefix(reasons, 'missing_signature')) return '缺少签名栏';
+    if (hasReasonPrefix(reasons, 'broken')) return '字迹不完整';
+    if (hasReasonPrefix(reasons, 'blur')) return '字迹模糊';
+    if (hasReasonPrefix(reasons, 'slot_mismatch')) return '签名偏离签名栏';
+    if (reasons.includes('position')) return '签名位置异常';
+    if (reasons.includes('duplicate_signature')) return '重复签名';
+    if (reasons.includes('extra_signature')) return '发现额外签名';
+    if (reasons.includes('no_provenance')) return '未检测到防伪码';
+    if (reasons.includes('invalid_provenance')) return '防伪码校验失败';
+    if (reasons.includes('info_mismatch')) return '信息不匹配';
+    if (reasons.includes('info_not_found')) return '单号无效';
+    if (reasons.includes('no_order_no')) return '未识别到单号';
+    if (reasons.includes('db_error')) return '信息比对失败';
+    if (reasons.includes('info_partial')) return '部分信息无法比对';
+    return '检测不通过';
+  }
+
+  function flowManualText(payload) {
+    const reasons = Array.isArray(payload.reasons) ? payload.reasons : [];
+    if (reasons.includes('low_det_conf')) return '检测置信度偏低';
+    if (reasons.includes('position_unchecked')) return '位置未校验';
+    if (reasons.includes('consensus_uncertain')) return '待人工复核';
+    if (reasons.includes('info_partial')) return '部分信息无法比对';
+    if (reasons.includes('no_order_no')) return '未识别到单号';
+    if (reasons.includes('db_error')) return '信息比对不可用';
+    if (reasons.includes('uncertain_quality')) return '待人工复核';
+    return '待人工复核';
+  }
+
+  function flowStatus(payload) {
+    const verdict = payload && payload.verdict;
+    if (verdict === 'pass') return { verdict: 'pass', text: '检测通过', color: 'green' };
+    if (verdict === 'manual') return { verdict: 'manual', text: flowManualText(payload), color: 'yellow' };
+    return { verdict: 'reject', text: flowRejectText(payload), color: 'red' };
+  }
+
+  function combineStatus(payload, info) {
+    const flow = flowStatus(payload);
+    if (!state.settings.verifyInfo || !info) return flow;
+    if (flow.verdict === 'reject') return flow;
+    const status = info.status || '';
+    if (status === 'match') return flow;
+    if (status === 'mismatch') return { verdict: 'reject', text: '信息不匹配', color: 'red' };
+    if (status === 'not_found') return { verdict: 'reject', text: '单号无效', color: 'red' };
+    if (status === 'partial') return { verdict: 'manual', text: '部分信息无法比对', color: 'yellow' };
+    if (status === 'no_order_no') return { verdict: 'manual', text: '未识别到单号', color: 'yellow' };
+    if (status === 'db_error' || status === 'disabled') return { verdict: 'manual', text: '信息比对不可用', color: 'yellow' };
+    return { verdict: 'manual', text: '信息核对异常', color: 'yellow' };
+  }
+
+  function showResultStatus(result, live) {
+    clearTimeout(state.statusResetTimer);
+    const seq = ++state.statusResetSeq;
+    setStatus(result.text, result.color);
+    if (live) {
+      state.statusResetTimer = setTimeout(() => {
+        if (state.liveActive && seq === state.statusResetSeq) setStatus('实时检测中...', 'gray');
+      }, 1600);
+    }
+  }
+
+  // ------------------------------------------------------------ 叠加框
+  function resizeOverlay() {
+    const dpr = window.devicePixelRatio || 1;
+    const width = Math.max(1, Math.round(window.innerWidth * dpr));
+    const height = Math.max(1, Math.round(window.innerHeight * dpr));
+    overlay.width = width;
+    overlay.height = height;
+    redrawCurrentOverlay();
+  }
+
+  function clearOverlay() {
+    const ctx = overlay.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, overlay.width, overlay.height);
+  }
+
+  function redrawCurrentOverlay() {
+    if (state.mode === 'image') {
+      if (state.lastImagePayload) drawBoxes(state.lastImagePayload, 'image');
+      else clearOverlay();
+    } else {
+      if (state.lastCameraPayload) drawBoxes(state.lastCameraPayload, 'camera');
+      else clearOverlay();
+    }
+  }
+
+  function boxRect(ctx, box, mapX, mapY, mapW, mapH, color, dashed) {
+    if (!Array.isArray(box) || box.length < 4) return;
+    const x1 = mapX(box[0]);
+    const y1 = mapY(box[1]);
+    const x2 = mapX(box[2]);
+    const y2 = mapY(box[3]);
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2.2;
+    ctx.setLineDash(dashed ? [7, 5] : []);
+    ctx.shadowColor = 'rgba(0,0,0,.65)';
+    ctx.shadowBlur = 4;
+    ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+    ctx.restore();
+  }
+
+  function drawBoxes(payload, mode) {
+    const ctx = overlay.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, overlay.width, overlay.height);
+    if (!payload || !state.settings.showBoxes) return;
+    const iw = payload.image && payload.image.width;
+    const ih = payload.image && payload.image.height;
+    if (!iw || !ih) return;
+    const viewW = window.innerWidth;
+    const viewH = window.innerHeight;
+    const scale = mode === 'image' ? Math.min(viewW / iw, viewH / ih) : Math.max(viewW / iw, viewH / ih);
+    const offsetX = (viewW - iw * scale) / 2;
+    const offsetY = (viewH - ih * scale) / 2;
+    const dpr = window.devicePixelRatio || 1;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const mapX = (x) => offsetX + x * scale;
+    const mapY = (y) => offsetY + y * scale;
+
+    const provenance = payload.provenance || {};
+    if (Array.isArray(provenance.bbox)) {
+      boxRect(ctx, provenance.bbox, mapX, mapY, viewW, viewH, '#f59e0b', true);
+    }
+    const ms = payload.multisign || {};
+    if (ms.enabled && Array.isArray(ms.slots)) {
+      ms.slots.forEach((slot) => {
+        if (Array.isArray(slot.rect)) boxRect(ctx, slot.rect, mapX, mapY, viewW, viewH, '#38bdf8', true);
+      });
+    } else if (payload.slot && Array.isArray(payload.slot.rect)) {
+      boxRect(ctx, payload.slot.rect, mapX, mapY, viewW, viewH, '#38bdf8', true);
+    }
+    (payload.detections || []).forEach((det) => {
+      if (det && Array.isArray(det.box)) boxRect(ctx, det.box, mapX, mapY, viewW, viewH, '#22c55e', false);
+    });
+  }
+
+  // ------------------------------------------------------------ 保存图片
+  function blobToBase64(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const value = String(reader.result || '');
+        resolve(value.includes(',') ? value.split(',')[1] : value);
+      };
+      reader.onerror = () => reject(new Error('读取图片失败'));
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  function sanitizeName(value) {
+    return String(value || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 32);
+  }
+
+  async function saveBlob(blob, filename) {
+    try {
+      if (window.AndroidBridge && typeof window.AndroidBridge.saveImage === 'function') {
+        const base64 = await blobToBase64(blob);
+        const result = String(window.AndroidBridge.saveImage(base64, filename) || '');
+        if (result.startsWith('error')) {
+          showToast('保存失败：' + result.slice(6));
+          return false;
+        }
+        return true;
+      }
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      link.style.display = 'none';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 3000);
+      return true;
+    } catch (e) {
+      showToast('保存失败');
+      return false;
+    }
+  }
+
+  function infoKey(payload, info) {
+    const record = (info && info.record) || {};
+    const orderNo = String(payload.order_no || record.order_no
+      || (payload.provenance && payload.provenance.order_id) || '').trim();
+    if (orderNo) return 'order:' + orderNo;
+    const company = String(payload.company || record.company || '').trim();
+    const orderTime = String(payload.order_time || record.order_time || '').trim();
+    const customer = String((payload.sign_text && payload.sign_text.customer)
+      || record.customer_name || '').trim();
+    const parts = [company, orderTime, customer].filter(Boolean);
+    return parts.length ? parts.join('|') : 'unknown';
+  }
+
+  async function maybeAutoSave(blob, payload, info) {
+    const key = infoKey(payload, info);
+    if (state.lastSavedKey && key === state.lastSavedKey) return;
+    const orderNo = sanitizeName(payload.order_no || (info && info.record && info.record.order_no) || '');
+    const filename = `receipt_${orderNo || 'detected'}_${Date.now()}.jpg`;
+    const saved = await saveBlob(blob, filename);
+    if (saved) {
+      state.lastSavedKey = key;
+      showToast('检测通过，图片已保存');
+    }
+  }
+
+  // ------------------------------------------------------------ 检测流程
+  async function runStillDetection(blob, mode, autoSave, seq) {
+    const currentSeq = seq === undefined ? state.modeSeq : seq;
+    setStatus('检测中...', 'gray');
+    const payload = await requestDetection(blob);
+    if (state.mode !== mode || state.modeSeq !== currentSeq) return null;
+    let info = null;
+    if (state.settings.verifyInfo) {
+      try {
+        info = await requestVerify(payload);
+        if (state.mode !== mode || state.modeSeq !== currentSeq) return null;
+      } catch (verifyError) {
+        if (state.mode === mode && state.modeSeq === currentSeq) {
+          setStatus('信息查询失败', 'yellow');
+          showToast(verifyError && verifyError.message ? verifyError.message : '信息查询失败');
+          if (mode === 'camera') {
+            state.lastCameraPayload = payload;
+            drawBoxes(payload, 'camera');
+          } else {
+            state.lastImagePayload = payload;
+            drawBoxes(payload, 'image');
+          }
+        }
+        return null;
+      }
+    }
+    const result = combineStatus(payload, info);
+    if (state.mode !== mode || state.modeSeq !== currentSeq) return null;
+    if (mode === 'camera') state.lastCameraPayload = payload;
+    else state.lastImagePayload = payload;
+    drawBoxes(payload, mode);
+    showResultStatus(result, state.liveActive && mode === 'camera');
+    if (autoSave && result.verdict === 'pass') {
+      await maybeAutoSave(blob, payload, info);
+    }
+    return result;
+  }
+
+  async function captureStill() {
+    if (state.mode !== 'camera') return;
+    if (!state.cameraReady) { showToast('摄像头尚未就绪'); return; }
+    if (!requireServer()) return;
+    const live = state.liveActive;
+    if (live) state.livePaused = true;
+    try {
+      await withDetectLock(async () => {
+        const blob = await captureFrameBlob(1600, 0.88);
+        if (!blob) throw new Error('无法获取摄像头画面');
+        await runStillDetection(blob, 'camera', false, state.modeSeq);
+      });
+    } catch (error) {
+      setStatus('连接服务器失败', 'red');
+      if (!state.liveActive || live) showToast(error && error.message ? error.message : '检测失败');
+    } finally {
+      if (state.liveActive) state.livePaused = false;
+    }
+  }
+
+  async function liveLoop(generation) {
+    while (state.liveActive && generation === state.liveGeneration) {
+      if (state.mode !== 'camera') {
+        await sleep(120);
+        continue;
+      }
+      if (state.livePaused) {
+        await sleep(100);
+        continue;
+      }
+      try {
+        await withDetectLock(async () => {
+          if (!state.liveActive || generation !== state.liveGeneration
+              || state.livePaused || state.mode !== 'camera') return;
+          const blob = await captureFrameBlob(1600, 0.85);
+          if (!blob) return;
+          let payload;
+          try {
+            payload = await requestDetection(blob);
+          } catch (error) {
+            if (state.liveActive && generation === state.liveGeneration) {
+              setStatus('连接服务器失败', 'red');
+              if (!state.liveErrorShown) {
+                showToast(error && error.message ? error.message : '检测失败');
+                state.liveErrorShown = true;
+              }
+            }
+            return;
+          }
+          if (!state.liveActive || generation !== state.liveGeneration
+              || state.livePaused || state.mode !== 'camera') return;
+          state.liveErrorShown = false;
+          let info = null;
+          if (state.settings.verifyInfo) {
+            try {
+              info = await requestVerify(payload);
+            } catch (verifyError) {
+              if (state.liveActive && generation === state.liveGeneration) {
+                setStatus('信息查询失败', 'yellow');
+                if (!state.liveErrorShown) {
+                  showToast(verifyError && verifyError.message ? verifyError.message : '信息查询失败');
+                  state.liveErrorShown = true;
+                }
+              }
+              state.lastCameraPayload = payload;
+              drawBoxes(payload, 'camera');
+              return;
+            }
+          }
+          if (!state.liveActive || generation !== state.liveGeneration
+              || state.livePaused || state.mode !== 'camera') return;
+          const result = combineStatus(payload, info);
+          state.lastCameraPayload = payload;
+          drawBoxes(payload, 'camera');
+          showResultStatus(result, true);
+          if (result.verdict === 'pass') await maybeAutoSave(blob, payload, info);
+        });
+      } catch (error) {
+        if (state.liveActive && generation === state.liveGeneration) {
+          setStatus('连接服务器失败', 'red');
+        }
+      }
+      await sleep(600);
+    }
+  }
+
+  function startLiveDetection() {
+    if (state.mode !== 'camera') return;
+    if (!state.cameraReady) { showToast('摄像头尚未就绪'); return; }
+    if (!requireServer()) return;
+    if (state.liveActive) return;
+    state.liveActive = true;
+    state.livePaused = false;
+    state.liveErrorShown = false;
+    state.liveGeneration += 1;
+    const generation = state.liveGeneration;
+    shutterBtn.classList.add('is-live');
+    clearTimeout(state.statusResetTimer);
+    state.statusResetSeq += 1;
+    setStatus('实时检测中...', 'gray');
+    showToast('实时检测已开启，再次长按停止');
+    liveLoop(generation);
+  }
+
+  function stopLiveDetection(announce) {
+    if (!state.liveActive) return;
+    state.liveActive = false;
+    state.livePaused = false;
+    state.liveGeneration += 1;
+    shutterBtn.classList.remove('is-live');
+    clearTimeout(state.statusResetTimer);
+    state.statusResetSeq += 1;
+    if (announce) showToast('实时检测已停止');
+    if (state.mode === 'camera') setStatus(initialStatus(), initialColor());
+  }
+
+  // ------------------------------------------------------------ 图片选择
+  function loadImageElement(url) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error('无法读取图片'));
+      img.src = url;
+    });
+  }
+
+  async function normalizeImage(file, maxSide) {
+    let source;
+    let width;
+    let height;
+    let cleanup = () => {};
+    try {
+      source = await createImageBitmap(file, { imageOrientation: 'from-image' });
+      width = source.width;
+      height = source.height;
+    } catch (e) {
+      const url = URL.createObjectURL(file);
+      source = await loadImageElement(url);
+      width = source.naturalWidth;
+      height = source.naturalHeight;
+      cleanup = () => URL.revokeObjectURL(url);
+    }
+    const scale = Math.min(1, maxSide / Math.max(width, height));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(width * scale));
+    canvas.height = Math.max(1, Math.round(height * scale));
+    canvas.getContext('2d').drawImage(source, 0, 0, canvas.width, canvas.height);
+    cleanup();
+    if (source && typeof source.close === 'function') source.close();
+    const blob = await new Promise((resolve, reject) => {
+      canvas.toBlob((result) => result ? resolve(result) : reject(new Error('图片转换失败')), 'image/jpeg', 0.9);
+    });
+    return { blob, width: canvas.width, height: canvas.height };
+  }
+
+  async function onPickedFile() {
+    const file = fileInput.files && fileInput.files[0];
+    fileInput.value = '';
+    if (!file) return;
+    if (!requireServer()) return;
+    if (state.liveActive) stopLiveDetection(false);
+    state.modeSeq += 1;
+    const seq = state.modeSeq;
+    state.mode = 'image';
+    state.livePaused = false;
+    video.hidden = true;
+    bottomBar.hidden = true;
+    backBtn.hidden = false;
+    clearOverlay();
+    setStatus('检测中...', 'gray');
+    try {
+      const picked = await normalizeImage(file, 1600);
+      if (seq !== state.modeSeq || state.mode !== 'image') return;
+      if (state.pickedUrl) URL.revokeObjectURL(state.pickedUrl);
+      state.pickedUrl = URL.createObjectURL(picked.blob);
+      pickedImage.src = state.pickedUrl;
+      pickedImage.hidden = false;
+      await withDetectLock(async () => {
+        if (seq !== state.modeSeq || state.mode !== 'image') return;
+        await runStillDetection(picked.blob, 'image', false, seq);
+      });
+    } catch (error) {
+      if (seq === state.modeSeq && state.mode === 'image') {
+        setStatus('检测失败', 'red');
+        showToast(error && error.message ? error.message : '检测失败');
+      }
+    }
+  }
+
+  function backToCamera() {
+    state.modeSeq += 1;
+    state.mode = 'camera';
+    state.lastImagePayload = null;
+    pickedImage.hidden = true;
+    if (state.pickedUrl) {
+      URL.revokeObjectURL(state.pickedUrl);
+      state.pickedUrl = '';
+    }
+    video.hidden = false;
+    bottomBar.hidden = false;
+    backBtn.hidden = true;
+    clearOverlay();
+    if (video.paused) video.play().catch(() => {});
+    setStatus(initialStatus(), initialColor());
+  }
+
+  // ------------------------------------------------------------ 手势
+  function onShutterDown(event) {
+    if (event.pointerType === 'mouse' && event.button !== 0) return;
+    if (event.cancelable) event.preventDefault();
+    clearTimeout(state.shutterTimer);
+    state.shutterLongFired = false;
+    state.shutterTimer = setTimeout(() => {
+      state.shutterLongFired = true;
+      if (state.liveActive) stopLiveDetection(true);
+      else startLiveDetection();
+    }, 620);
+  }
+
+  function onShutterUp(event) {
+    if (event && event.cancelable) event.preventDefault();
+    clearTimeout(state.shutterTimer);
+    if (state.shutterLongFired) {
+      state.shutterLongFired = false;
+      return;
+    }
+    if (state.mode === 'camera') captureStill();
+  }
+
+  function onShutterCancel() {
+    clearTimeout(state.shutterTimer);
+    state.shutterLongFired = false;
+  }
+
+  function bind() {
+    settingsBtn.addEventListener('click', openSettings);
+    settingsClose.addEventListener('click', closeSettings);
+    settingsSave.addEventListener('click', saveSettings);
+    backBtn.addEventListener('click', backToCamera);
+    torchBtn.addEventListener('click', toggleTorch);
+    galleryBtn.addEventListener('click', () => {
+      if (!requireServer()) return;
+      if (state.liveActive) stopLiveDetection(false);
+      fileInput.click();
+    });
+    fileInput.addEventListener('change', onPickedFile);
+    shutterBtn.addEventListener('pointerdown', onShutterDown);
+    shutterBtn.addEventListener('pointerup', onShutterUp);
+    shutterBtn.addEventListener('pointercancel', onShutterCancel);
+    shutterBtn.addEventListener('contextmenu', (event) => event.preventDefault());
+    window.addEventListener('resize', resizeOverlay);
+    window.addEventListener('orientationchange', () => setTimeout(resizeOverlay, 120));
+    window.addEventListener('pagehide', () => {
+      if (state.stream) {
+        state.stream.getTracks().forEach((track) => track.stop());
+      }
+    });
+    if (window.AndroidBridge && typeof window.AndroidBridge.onPageReady === 'function') {
+      try { window.AndroidBridge.onPageReady(); } catch (e) { /* 忽略 */ }
+    }
+  }
+
+  loadSettings();
+  bind();
+  resizeOverlay();
+  startCamera();
+})();

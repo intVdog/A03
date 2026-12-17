@@ -81,20 +81,40 @@ def font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
     return _FONTS[key]
 
 
-def draw_form(order_id: str, date_str: str, background: Image.Image) -> tuple[Image.Image, tuple]:
+def _clip(text: str, limit: int) -> str:
+    text = str(text or "").strip()
+    return text if len(text) <= limit else text[:max(0, limit - 1)] + "…"
+
+
+def draw_form(order_id: str, date_str: str, background: Image.Image,
+              company: str = "", customer_name: str = "",
+              sender_address: str = "", receiver_address: str = "") -> tuple[Image.Image, tuple]:
     """在底图上画面板；返回 (图, 防伪码区域 (x1,y1,x2,y2))。"""
     img = background.copy()
     d = ImageDraw.Draw(img)
     ink = (32, 32, 38)
     line = (45, 45, 52)
+    company = str(company or "").strip() or "伟星集团物流有限公司"
 
     # 标题
     d.text((W // 2, 132), "货物运输回单", font=font(128, bold=True), fill=(22, 22, 28), anchor="ma")
 
     # 抬头
-    d.text((MARGIN, 330), "伟星集团物流有限公司", font=font(70), fill=ink, anchor="la")
+    d.text((MARGIN, 330), _clip(company, 18), font=font(70), fill=ink, anchor="la")
     d.text((W - MARGIN, 330), f"单号：{order_id}", font=font(46), fill=ink, anchor="ra")
     d.text((W - MARGIN, 398), f"日期：{date_str}", font=font(46), fill=ink, anchor="ra")
+
+    # 客户与收发货地址（新订单字段）
+    if customer_name or sender_address or receiver_address:
+        left = []
+        if customer_name:
+            left.append("客户：" + _clip(customer_name, 32))
+        if sender_address:
+            left.append("发货地址：" + _clip(sender_address, 52))
+        d.text((MARGIN, 464), "    ".join(left), font=font(30), fill=ink, anchor="la")
+        if receiver_address:
+            d.text((MARGIN, 506), "收货地址：" + _clip(receiver_address, 72),
+                   font=font(30), fill=ink, anchor="la")
 
     # 表格
     tx0, tx1 = MARGIN, W - MARGIN

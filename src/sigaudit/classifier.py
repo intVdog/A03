@@ -267,12 +267,18 @@ class QualityGrader:
         device: str = "cpu",
         pad_ratio: float = 0.10,
         enhanced_clarity_hi: float | None = None,
+        model_thresholds: dict[str, float] | None = None,
     ) -> None:
         self.mode = mode
         self.pad_ratio = pad_ratio
         # 增强图的清晰度概率整体下移（质量模型没见过增强域），
         # 用低光标定的 pass 阈值覆盖默认值；None = 不改。
         self.enhanced_clarity_hi = enhanced_clarity_hi
+        known = {"clarity_hi", "clarity_lo", "completeness_hi", "completeness_lo"}
+        self.model_thresholds = {
+            k: float(v) for k, v in (model_thresholds or {}).items()
+            if k in known and v is not None
+        }
         self.rule = RuleGrader(rule_thresholds or {})
         self.model: MobileNetGrader | None = None
         self.loaded_from = ""
@@ -293,13 +299,19 @@ class QualityGrader:
     def backend(self) -> str:
         return self.model.name if self.model else self.rule.name
 
+    def _base_thresholds(self) -> dict[str, float]:
+        thresholds = dict(self.model.thresholds) if self.model else {}
+        thresholds.update(self.model_thresholds)
+        return thresholds
+
     def _grade_model(self, roi, metrics, enhanced: bool = False) -> Stage3Result:
         """MobileNet 评分；低光/过曝增强图可用单独的清晰度阈值。"""
-        if enhanced and self.enhanced_clarity_hi is not None and self.model:
-            thresholds = dict(self.model.thresholds)
+        if self.model is None:
+            return self.rule.grade(roi, metrics)
+        thresholds = self._base_thresholds()
+        if enhanced and self.enhanced_clarity_hi is not None:
             thresholds["clarity_hi"] = float(self.enhanced_clarity_hi)
-            return self.model.grade(roi, metrics, thresholds=thresholds)
-        return self.model.grade(roi, metrics)  # type: ignore[union-attr]
+        return self.model.grade(roi, metrics, thresholds=thresholds)
 
     def grade_box(self, img: np.ndarray, box, pad_ratio: float | None = None,
                   pad_ratios=None, enhanced: bool = False) -> Stage3Result:
@@ -352,7 +364,7 @@ class QualityGrader:
             p_complete.append(float(k))
         c_avg = float(np.mean(p_clear))
         k_avg = float(np.mean(p_complete))
-        thresholds = dict(self.model.thresholds)  # type: ignore[union-attr]
+        thresholds = self._base_thresholds()
         if enhanced and self.enhanced_clarity_hi is not None:
             thresholds["clarity_hi"] = float(self.enhanced_clarity_hi)
         clarity, c_conf = self.model._map(c_avg, thresholds["clarity_hi"], thresholds["clarity_lo"])  # type: ignore[union-attr]

@@ -24,8 +24,9 @@
     </div>
   </div>
   <div class="topbar-right">
-    <a class="pill pill-link" id="viewSwitchLink" href="/camera" title="切换浏览器实时摄像头">实时摄像头</a>
-    <a class="pill pill-link" href="/generator" title="生成带防伪二维码的回单 PDF">二维码生成器</a>
+    <button class="pill pill-live" id="liveToggle" type="button" title="切换实时检测" aria-pressed="false">实时检测</button>
+    <a class="pill pill-link" href="/logistics" title="查询物流信息">查询物流信息</a>
+    <a class="pill pill-link" href="/generator" title="新建物流订单并生成防伪回单">新建物流订单</a>
     <span class="pill" id="queuePill" hidden>离线队列 0</span>
     <button class="icon-btn" id="themeBtn" type="button" aria-label="切换亮暗主题" title="切换主题（快捷键 T）">
       <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
@@ -91,11 +92,10 @@
           <span class="dim" id="fileDims"></span>
         </div>
         <div class="toolbar">
-          <select class="chip-select" id="templateSel" title="签名栏模板（自动或指定）"></select>
           <button class="chip-btn is-active" id="toggleBoxes" type="button">检测框</button>
           <button class="chip-btn is-active" id="toggleSlot" type="button">签名栏</button>
-          <button class="chip-btn" id="zoomBtn" type="button" disabled>放大</button>
-          <button class="chip-btn" id="downloadBtn" type="button" disabled>下载标注图</button>
+          <select class="chip-select" id="templateSel" title="签名栏模板（自动或指定）"></select>
+          <select class="chip-select" id="camDevice" title="选择摄像头" hidden><option value="">选择摄像头</option></select>
         </div>
       </div>
       <div class="viewer" id="viewer">
@@ -113,6 +113,28 @@
         <div class="loading-mask" id="loadingMask" hidden>
           <span class="spinner"></span>
           <span>推理中…</span>
+        </div>
+        <div class="viewer-fabs" id="viewerFabs">
+          <button class="viewer-icon-btn" id="zoomBtn" type="button" disabled title="放大" aria-label="放大">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="11" cy="11" r="6"/><path d="m20 20-3.2-3.2M11 8.5v5M8.5 11h5"/>
+            </svg>
+          </button>
+          <button class="viewer-icon-btn" id="downloadBtn" type="button" disabled title="下载标注图" aria-label="下载标注图">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 3v11M7.5 10.5 12 15l4.5-4.5M4.5 19.5h15"/>
+            </svg>
+          </button>
+        </div>
+        <div class="cam-live" id="liveView" hidden>
+          <video id="liveVideo" autoplay muted playsinline></video>
+          <div class="cam-live-overlay" id="liveOverlay"></div>
+          <div class="cam-live-placeholder" id="livePlaceholder">
+            <strong id="livePlaceholderTitle">等待摄像头</strong>
+            <span id="livePlaceholderText">正在请求摄像头权限…</span>
+            <button class="cam-live-retry" id="liveRetryBtn" type="button" hidden>重试摄像头</button>
+          </div>
+          <div class="cam-live-hint" id="liveHint" hidden></div>
         </div>
       </div>
     </div>
@@ -186,77 +208,6 @@
   </section>
 </main>
 
-<!-- 实时摄像头视图：与上传审核共用同一前端、同一队列/主题/模型服务 -->
-<div id="cameraView" hidden>
-  <div class="cam-view-head">
-    <div>
-      <h2>实时摄像头</h2>
-      <span class="sub">客户签收栏特写 · 低分辨率预检 · 最新连续 3 帧综合</span>
-    </div>
-    <span class="pill" id="camMetaPill">未连接</span>
-  </div>
-  <div class="cam-layout">
-
-  <section class="card">
-    <div class="card-head">
-      <h2>浏览器摄像头</h2>
-      <span class="hint" id="camStatus">未开启</span>
-    </div>
-    <div class="cam-stage">
-      <video id="camVideo" autoplay muted playsinline></video>
-      <div class="cam-placeholder" id="camPlaceholder">
-        <strong>摄像头未开启</strong>
-        <span>点击下方「开启摄像头」，并在浏览器中允许摄像头权限。<br>
-        请使用 http://127.0.0.1:7860（同一前端顶栏可切换）或 HTTPS 打开；局域网 IP 的 HTTP 页面会被浏览器禁用摄像头。</span>
-      </div>
-      <div class="cam-overlay" id="camOverlay"></div>
-    </div>
-    <div class="cam-controls">
-      <button class="chip-btn is-active" id="camStart" type="button">开启摄像头</button>
-      <button class="chip-btn" id="camStop" type="button" disabled>停止</button>
-      <label class="cam-check"><input type="checkbox" id="camAuto" checked> 自动实时</label>
-      <label class="cam-check"><input type="checkbox" id="camAutoShot" checked> 自动采样</label>
-      <label class="cam-check">图像增强
-        <select class="chip-select" id="camEnhance" title="实时预检和滚动帧的图像增强模式">
-          <option value="auto" selected>自动</option>
-          <option value="always">强制</option>
-          <option value="off">关闭</option>
-        </select>
-      </label>
-      <span class="pill" title="实时检测固定为客户签收栏特写">取景：客户签收栏特写</span>
-      <select class="chip-select" id="camDevice" title="选择摄像头"><option value="">选择摄像头</option></select>
-      <label class="cam-check" id="camZoomWrap" hidden>变焦 <input type="range" id="camZoom" min="1" max="1" step="0.1"></label>
-    </div>
-    <p class="cam-note">
-      实时检测固定为「客户签收栏特写」：请让客户签收栏和防伪码同时清晰入镜，不需要拍整张回单。
-      系统先以低分辨率做快速预检（反光/阴影/二维码/签名），预检就绪后持续采集高清帧；
-      服务端始终只保留并综合最近连续 3 帧：每来一帧窗口滑动一帧，而不是抓 3 帧后停下等下一批。
-      特写模式下位置校验跳过，避免局部取景被误判为“签名不在签名栏”。
-      画面按 1080p（1920×1080）采集，特写只需让客户签收栏与防伪码清晰占据画面，兼顾流畅度与识别。
-      不要贴得过近：签名和防伪码要完整入镜并留一点边距，否则近距离失焦或裁切会造成逐帧漏检。手机/局域网无法使用浏览器权限时，
-      改用本机脚本：<code>python scripts/camera_audit.py --source 0</code>（USB）或
-      <code>--source http://手机IP:8080/video</code>（IP Webcam），详见 README。
-      <br>最新连续 3 帧逐帧完整审核，取判定最佳的一帧出结论；回单移走、空白或扫码/签名不再就绪时，旧结论会自动失效为“未就绪”，恢复后从新的连续 3 帧重新采样。
-    </p>
-  </section>
-
-  <aside class="card">
-    <div class="card-head">
-      <h2>实时结论</h2>
-    </div>
-    <div class="cam-verdict" id="camVerdict">—</div>
-    <div class="cam-sub" id="camSub">等待摄像头画面…</div>
-    <div class="cam-guide" id="camGuide"></div>
-    <div class="cam-tip" id="camTip" hidden></div>
-    <div class="cam-chips" id="camReasons"></div>
-    <div class="cam-block" id="camProv"></div>
-    <div class="cam-block" id="camFlow"></div>
-    <div class="cam-block" id="camMetrics"></div>
-  </aside>
-
-  </div>
-</div>
-
 <div class="modal" id="zoomModal" hidden>
   <button class="modal-close" id="zoomClose" type="button" aria-label="关闭">✕</button>
   <img id="zoomImg" alt="标注图放大预览">
@@ -266,6 +217,5 @@
 
 <script src="/static/queue.js"></script>
 <script src="/static/app.js"></script>
-<script src="/static/camera.js"></script>
 </body>
 </html>

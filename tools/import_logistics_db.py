@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from sigaudit.config import PipelineConfig  # noqa: E402
+from sigaudit.logistics import fill_addresses  # noqa: E402
 from sigaudit.order_no import OrderNoRecognizer  # noqa: E402
 
 _WORKER: OrderNoRecognizer | None = None
@@ -71,20 +72,23 @@ def _collect(root: Path, limit: int | None, names: set[str] | None = None) -> li
         image_path = root / "images" / name
         date = str(meta.get("date") or meta.get("order_time") or "")
         customer, driver = _names(meta)
-        records.append({
+        record = {
             "company": company,
             "order_no": order_no,
             "order_time": date,
             "driver_name": driver or None,
             "customer_name": customer or None,
+            "sender_address": str(meta.get("sender_address") or "").strip(),
+            "receiver_address": str(meta.get("receiver_address") or "").strip(),
             "image_path": str(image_path) if image_path.is_file() else "",
-        })
+        }
+        records.append(fill_addresses(record))
         if limit and len(records) >= limit:
             break
     return records
 
 
-_REQUIRED_FIELDS = ("company", "order_no", "order_time", "customer_name")
+_REQUIRED_FIELDS = ("company", "order_no", "order_time", "customer_name", "sender_address", "receiver_address")
 
 
 def _record_complete(row: dict) -> bool:
@@ -117,13 +121,17 @@ def _write_local(path: Path, records: list[dict]) -> int:
             "company": r.get("company") or old.get("company") or "",
             "order_time": r.get("order_time") or old.get("order_time") or "",
             "customer_name": r.get("customer_name") or old.get("customer_name") or "",
+            "sender_address": r.get("sender_address") or old.get("sender_address") or "",
+            "receiver_address": r.get("receiver_address") or old.get("receiver_address") or "",
         }
+        row = fill_addresses(row)
         if not _record_complete(row):
             skipped += 1
             continue
         existing[key] = row
         changed += 1
-    # 用户要求物流库中每个字段都必须有值：历史缺字段记录也一并剔除。
+    # 用户要求物流库中每个字段都必须有值：历史缺字段记录也一并补齐/剔除。
+    existing = {k: fill_addresses(v) for k, v in existing.items()}
     existing = {k: v for k, v in existing.items() if _record_complete(v)}
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
@@ -190,9 +198,14 @@ def main() -> int:
         if not str(r.get("company") or "").strip() or not str(r.get("customer_name") or "").strip():
             skipped += 1
             continue
+        row = fill_addresses(r)
+        if not _record_complete(row):
+            skipped += 1
+            continue
         rows.append((
-            r["company"], r["order_no"], f"{date} 00:00:00",
-            r["driver_name"], r["customer_name"],
+            row["company"], row["order_no"], f"{date} 00:00:00",
+            row.get("driver_name"), row["customer_name"],
+            row["sender_address"], row["receiver_address"],
         ))
 
     table = re.sub(r"[^A-Za-z0-9_]", "", cfg.table)
@@ -204,11 +217,14 @@ def main() -> int:
         with connection.cursor() as cursor:
             cursor.executemany(
                 f"INSERT INTO `{table}` "
-                "(company, order_no, order_time, driver_name, customer_name) "
-                "VALUES (%s,%s,%s,%s,%s) "
+                "(company, order_no, order_time, driver_name, customer_name, "
+                "sender_address, receiver_address) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s) "
                 "ON DUPLICATE KEY UPDATE "
                 "company=VALUES(company), order_time=VALUES(order_time), "
-                "driver_name=VALUES(driver_name), customer_name=VALUES(customer_name)",
+                "driver_name=VALUES(driver_name), customer_name=VALUES(customer_name), "
+                "sender_address=VALUES(sender_address), "
+                "receiver_address=VALUES(receiver_address)",
                 rows,
             )
         connection.commit()

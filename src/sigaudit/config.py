@@ -70,6 +70,9 @@ class QualityConfig:
     device: str = "cpu"
     pad_ratio: float = 0.10
     closeup_pad_ratios: list[float] = field(default_factory=lambda: [0.05, 0.10, 0.20])  # 特写质量 TTA：多裁切比例融合
+    # 质量模型阈值覆盖（可只写部分 key；未写项沿用模型自带阈值）
+    # 例如 clarity_hi / completeness_hi 调小可减少"双阈值中间区间"转人工。
+    thresholds: dict[str, float] = field(default_factory=dict)
     # 增强图的清晰度阈值重标定（None = 沿用模型自带阈值）
     enhanced_clarity_hi: float | None = 0.70
     rule: dict[str, Any] = field(

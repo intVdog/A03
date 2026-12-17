@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import DatabaseConfig
+from .logistics import fill_addresses
 
 FIELD_LABELS = [
     ("company", "公司"),
@@ -77,9 +78,11 @@ def ensure_local_record(record: dict[str, Any], cfg: DatabaseConfig) -> bool:
     order_no = str(record.get("order_no") or "").strip()
     if not order_no:
         return False
-    # 物流库中每条记录都要求字段齐全；缺客户名/日期/公司的记录不写入。
+    # 物流库中每条记录都要求字段齐全；地址缺失时按公司/客户补齐。
+    record = fill_addresses(record)
     if not all(str(record.get(k) or "").strip()
-               for k in ("company", "order_no", "order_time", "customer_name")):
+               for k in ("company", "order_no", "order_time", "customer_name",
+                         "sender_address", "receiver_address")):
         return False
     key = _norm_text(order_no).upper()
     path = Path(cfg.path)
@@ -102,6 +105,8 @@ def ensure_local_record(record: dict[str, Any], cfg: DatabaseConfig) -> bool:
             "company": str(record.get("company") or "").strip(),
             "order_time": str(record.get("order_time") or "").strip(),
             "customer_name": str(record.get("customer_name") or "").strip(),
+            "sender_address": str(record.get("sender_address") or "").strip(),
+            "receiver_address": str(record.get("receiver_address") or "").strip(),
         }
         with path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")

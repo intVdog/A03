@@ -28,3 +28,6 @@ runs/
 
 # 实时摄像头参考画面（在浏览器里点击“锁定签收框”生成，属于本地运行状态）
 configs/camera_reference.*
+
+# 手机端构建中间产物
+mobile_camera/build/

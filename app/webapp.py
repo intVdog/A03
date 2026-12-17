@@ -10,7 +10,8 @@
 
 接口:
     GET  /                      前端页面
-    GET  /generator             二维码回单生成器页面
+    GET  /generator             新建物流订单页面（/orders/new 同页）
+    GET  /logistics             查询物流信息页面
     GET  /static/<file>         静态资源
     GET  /api/health            模型与流水线状态
     GET  /api/samples           示例回单列表（带真值、单号）
@@ -23,7 +24,10 @@
     POST /api/audit_consensus   一次性提交 2~4 帧做综合（批处理/离线补传/调试）
     POST /api/jobs              批量/多页 PDF 异步任务，返回 job_id
     GET  /api/jobs/<id>         轮询任务进度与结果
-    POST /api/generate          按客户名/单号/日期生成带 SR2 防伪二维码的回单 PDF
+    GET  /api/logistics/search  按公司/客户/单号/发货地址/收货地址/日期筛选物流记录
+    GET  /api/logistics/meta    物流库公司与总条数
+    POST /api/logistics/orders  新建物流订单：自动单号 + 回单 PDF + 写入物流库
+    POST /api/generate          兼容旧路径，功能同 /api/logistics/orders（可手填单号/日期）
 
 返回 JSON 同时包含扁平字段（兼容旧用法）与分层结构（detections / slot / quality / timings）。
 """
@@ -45,6 +49,7 @@ import traceback
 import uuid
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 from pathlib import Path
@@ -59,8 +64,9 @@ sys.path.insert(0, str(ROOT / "src"))
 from sigaudit.config import PipelineConfig  # noqa: E402
 from sigaudit.consensus import combine as combine_frames  # noqa: E402
 from sigaudit.decision import REASON_TEXT, VERDICT_TEXT, explain  # noqa: E402
-from sigaudit.info_match import (apply_info_match, ensure_local_record,
-                                 match_info)  # noqa: E402
+from sigaudit.info_match import apply_info_match, match_info  # noqa: E402
+from sigaudit.logistics import (companies, fill_addresses, next_order_no,
+                                save_record, search_records)  # noqa: E402
 from sigaudit.order_no import OrderNoRecognizer  # noqa: E402
 from sigaudit.pdf import is_pdf, render_pdf_pages  # noqa: E402
 from sigaudit.pipeline import SignatureAuditPipeline  # noqa: E402
@@ -99,6 +105,7 @@ SAMPLE_FIELD_CACHE_PATH = ROOT / "data" / "sample_fields_cache.json"
 ORDER_CACHE: dict[str, str] = {}
 ORDER_RECOGNIZER: OrderNoRecognizer | None = None
 ORDER_LOCK = threading.Lock()
+ORDER_CREATE_LOCK = threading.Lock()
 GENERATOR_LOCK = threading.Lock()
 SIGN_TEXT_RECOGNIZER: SignatureTextRecognizer | None = None
 QWEN_OCR: QwenOCR | None = None
@@ -942,6 +949,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
         if not cache:
             self.send_header("Cache-Control", "no-store")
         self.end_headers()
@@ -954,6 +964,14 @@ class Handler(BaseHTTPRequestHandler):
     def _err(self, msg: str, code: int = 400) -> None:
         self._json({"error": msg}, code)
 
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     # ------------------------------------------------------------ 路由
     def do_GET(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
@@ -965,8 +983,11 @@ class Handler(BaseHTTPRequestHandler):
                 # 统一前端：/camera 与首页共用同一份 index.html，由前端切换视图。
                 self._send_file(STATIC_DIR / "index.html")
                 return
-            if path in ("/generator", "/generator.html"):
+            if path in ("/generator", "/generator.html", "/orders/new", "/new-order"):
                 self._send_file(STATIC_DIR / "generator.html")
+                return
+            if path in ("/logistics", "/logistics/query", "/logistics.html"):
+                self._send_file(STATIC_DIR / "logistics.html")
                 return
             if path.startswith("/static/"):
                 rel = unquote(path[len("/static/"):])
@@ -975,6 +996,12 @@ class Handler(BaseHTTPRequestHandler):
                     self._err("not found", 404)
                     return
                 self._send_file(target)
+                return
+            if path == "/api/logistics/search":
+                self._get_logistics_search()
+                return
+            if path == "/api/logistics/meta":
+                self._get_logistics_meta()
                 return
             if path == "/api/health":
                 self._json({
@@ -1124,6 +1151,35 @@ class Handler(BaseHTTPRequestHandler):
         return Path(getattr(item, "filename", "upload") or "upload").name, item.file.read()
 
     # ---------------------------------------------------------- 路由
+    # ---------------------------------------------------------- 物流查询
+    def _get_logistics_search(self) -> None:
+        if CFG is None:
+            raise ServiceUnavailable("配置尚未加载")
+        query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+        keys = ("company", "customer_name", "order_no", "sender_address",
+                "receiver_address", "date_from", "date_to")
+        filters = {key: (query.get(key) or [""])[0] for key in keys}
+        try:
+            limit = int((query.get("limit") or ["200"])[0])
+        except ValueError:
+            limit = 200
+        try:
+            offset = int((query.get("offset") or ["0"])[0])
+        except ValueError:
+            offset = 0
+        self._json(search_records(CFG.database, filters, limit=limit, offset=offset))
+
+    def _get_logistics_meta(self) -> None:
+        if CFG is None:
+            raise ServiceUnavailable("配置尚未加载")
+        data = search_records(CFG.database, {}, limit=1, offset=0)
+        self._json({
+            "ok": True,
+            "backend": data.get("backend", ""),
+            "total": data.get("total", 0),
+            "companies": companies(CFG.database),
+        })
+
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
         try:
@@ -1137,7 +1193,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._post_consensus()
             elif path == "/api/jobs":
                 self._post_job()
-            elif path == "/api/generate":
+            elif path in ("/api/generate", "/api/logistics/orders"):
                 self._post_generate()
             else:
                 raise NotFound("not found")
@@ -1162,6 +1218,7 @@ class Handler(BaseHTTPRequestHandler):
         meta_template = None
         with_order_no = True
         with_names = True
+        with_info = True
         opts = {"template": None, "position": None, "rectify": False,
                 "source": "", "annotated": True, "closeup": False}
         if ctype.startswith("application/json"):
@@ -1169,6 +1226,7 @@ class Handler(BaseHTTPRequestHandler):
             opts.update(self._req_options(body))
             with_order_no = self._flag(body.get("order_no"), True)
             with_names = self._flag(body.get("names"), True)
+            with_info = self._flag(body.get("info"), True)
             sample_name = body.get("sample")
             if not sample_name:
                 raise BadRequest("请求缺少 file 或 sample 字段")
@@ -1183,6 +1241,7 @@ class Handler(BaseHTTPRequestHandler):
             opts.update(self._req_options(form))
             with_order_no = self._flag(form.getvalue("order_no"), True)
             with_names = self._flag(form.getvalue("names"), True)
+            with_info = self._flag(form.getvalue("info"), True)
             up = self._form_upload(form, "file")
             if up is None:
                 raise BadRequest("缺少 file 字段")
@@ -1196,6 +1255,7 @@ class Handler(BaseHTTPRequestHandler):
             opts.update(self._req_options(flat))
             with_order_no = self._flag(flat.get("order_no"), True)
             with_names = self._flag(flat.get("names"), True)
+            with_info = self._flag(flat.get("info"), True)
             sample_name = flat.get("sample")
             if not sample_name or sample_name not in SAMPLE_PATHS:
                 raise NotFound("sample 不存在")
@@ -1244,7 +1304,7 @@ class Handler(BaseHTTPRequestHandler):
         if with_names:
             sign_text = recognize_sign_names(image, res)
 
-        if with_order_no and CFG.database.enabled:
+        if with_info and CFG.database.enabled:
             info = match_info({
                 "company": header_fields.get("company", ""),
                 "order_no": header_fields.get("order_no", ""),
@@ -1312,9 +1372,36 @@ class Handler(BaseHTTPRequestHandler):
                         "n_frames": len(frames), "window": CAMERA_WINDOW})
             return
         best = combine_frames(frames)
+        order_no = company = order_time = ""
+        if self._flag(form.getvalue("info"), False):
+            # 主页内嵌实时监测需要右侧识别信息和信息比对：QR 提供时间/公司/单号，
+            # 客户名只允许文字识别，不做二维码补位。
+            header_fields = _merge_qr_header(best, {"order_no": "", "company": "", "order_time": ""})
+            sign_text = recognize_sign_names(image, best)
+            best.sign_text = sign_text
+            if CFG is not None and CFG.database.enabled:
+                info = match_info({
+                    "company": header_fields.get("company", ""),
+                    "order_no": header_fields.get("order_no", ""),
+                    "order_time": header_fields.get("order_time", ""),
+                    "customer_name": sign_text.get("customer", ""),
+                }, CFG.database)
+                apply_info_match(best, info)
+            else:
+                info = {
+                    "enabled": bool(CFG and CFG.database.enabled),
+                    "status": "disabled",
+                    "summary": "信息比对未启用",
+                    "fields": [],
+                }
+            best.info_match = info
+            order_no = header_fields.get("order_no", "")
+            company = header_fields.get("company", "")
+            order_time = header_fields.get("order_time", "")
         payload = build_payload(best, image, name=image_name,
                                 with_annotated=self._flag(form.getvalue("annotated"), True),
-                                source=form.getvalue("source") or "")
+                                source=form.getvalue("source") or "",
+                                order_no=order_no, company=company, order_time=order_time)
         payload["session_id"] = sid
         payload["window"] = {"size": CAMERA_WINDOW, "filled": len(frames), "rolling": True}
         self._json(payload)
@@ -1346,49 +1433,83 @@ class Handler(BaseHTTPRequestHandler):
         self._json(payload)
 
     def _post_generate(self) -> None:
+        """新建物流订单：自动单号 + 生成防伪回单 PDF + 写入物流库。"""
         if CFG is None:
             raise ServiceUnavailable("配置尚未加载")
         ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
         if ctype != "application/json":
             # 要求 JSON 会触发浏览器的 CORS 预检，避免第三方页面对本机
-            # 生成器做 simple-request CSRF；直接调用 API 仍应只在本机使用。
+            # 新建订单接口做 simple-request CSRF；直接调用 API 仍应只在本机使用。
             raise BadRequest("请求 Content-Type 必须是 application/json")
         body = self._read_json()
         if not isinstance(body, dict):
             raise BadRequest("请求体必须是 JSON 对象")
-        customer_name = (body.get("customer_name") or body.get("customer")
-                         or body.get("name") or "")
-        order_no = (body.get("order_no") or body.get("order")
-                    or body.get("order_id") or "")
-        date = (body.get("date") or body.get("order_date") or "")
+        customer_name = str(body.get("customer_name") or body.get("customer")
+                            or body.get("name") or "").strip()
+        company = str(body.get("company") or "").strip() or "伟星集团物流有限公司"
+        sender_address = str(body.get("sender_address") or body.get("sender") or "").strip()
+        receiver_address = str(body.get("receiver_address") or body.get("receiver") or "").strip()
+        order_no = str(body.get("order_no") or body.get("order")
+                       or body.get("order_id") or "").strip()
+        date = str(body.get("date") or body.get("order_date") or "").strip()
+        if not customer_name:
+            raise BadRequest("客户名不能为空")
+        filled = fill_addresses({
+            "company": company,
+            "customer_name": customer_name,
+            "sender_address": sender_address,
+            "receiver_address": receiver_address,
+        })
+        sender_address = str(filled.get("sender_address") or "").strip()
+        receiver_address = str(filled.get("receiver_address") or "").strip()
+        if not sender_address or not receiver_address:
+            raise BadRequest("请填写发货地址和收货地址")
+        if not date:
+            date = datetime.now().strftime("%Y-%m-%d")
         try:
-            key = load_or_create_key(CFG.provenance.key_path)
-            result = build_receipt(customer_name, order_no, date, key)
-        except (ValueError, OSError) as exc:
-            raise BadRequest(str(exc)) from exc
+            datetime.strptime(date, "%Y-%m-%d")
+        except ValueError as exc:
+            raise BadRequest("日期格式应为 YYYY-MM-DD") from exc
+        auto_order_no = not order_no
 
-        record = {
-            "order_id": result["order_no"],
-            "issued_at": int(time.time()),
-            "customer_name": result["customer_name"],
-            "date": result["date"],
-            "code": result["verification_code"],
-            "token": result["qr_content"],
-            "source": "generator",
-            "qr_box": result["qr_box"],
-            "pdf_sha256": hashlib.sha256(result["pdf"]).hexdigest()[:16],
-        }
-        _append_issue_record(record)
-        # 本地物流库模式：生成回单的同时登记物流信息，后续信息比对可查到；
-        # 已存在订单不覆盖，避免改变真实物流库里的既有客户/日期。
-        if (CFG.database.enabled
-                and str(CFG.database.backend or "local").strip().lower() == "local"):
-            ensure_local_record({
+        with ORDER_CREATE_LOCK:
+            if not order_no:
+                order_no = next_order_no(CFG.database, date)
+            try:
+                key = load_or_create_key(CFG.provenance.key_path)
+                result = build_receipt(
+                    customer_name, order_no, date, key,
+                    company=company, sender_address=sender_address,
+                    receiver_address=receiver_address)
+            except (ValueError, OSError) as exc:
+                raise BadRequest(str(exc)) from exc
+
+            record = {
+                "company": result["company"],
                 "order_no": result["order_no"],
-                "company": result.get("company", ""),
                 "order_time": result["date"],
                 "customer_name": result["customer_name"],
-            }, CFG.database)
+                "sender_address": result["sender_address"],
+                "receiver_address": result["receiver_address"],
+            }
+            if CFG.database.enabled:
+                if not save_record(CFG.database, record):
+                    raise BadRequest("订单写入失败：单号已存在或物流库缺少字段")
+            issue_record = {
+                "order_id": result["order_no"],
+                "issued_at": int(time.time()),
+                "company": result["company"],
+                "customer_name": result["customer_name"],
+                "date": result["date"],
+                "sender_address": result["sender_address"],
+                "receiver_address": result["receiver_address"],
+                "code": result["verification_code"],
+                "token": result["qr_content"],
+                "source": "generator",
+                "qr_box": result["qr_box"],
+                "pdf_sha256": hashlib.sha256(result["pdf"]).hexdigest()[:16],
+            }
+            _append_issue_record(issue_record)
 
         safe_order = "".join(
             ch if (ch.isalnum() or ch in "-_.") else "_" for ch in result["order_no"]
@@ -1396,9 +1517,13 @@ class Handler(BaseHTTPRequestHandler):
         payload = {
             "ok": True,
             "filename": f"receipt_{safe_order}_{result['date']}.pdf",
+            "company": result["company"],
             "customer_name": result["customer_name"],
             "order_no": result["order_no"],
             "date": result["date"],
+            "sender_address": result["sender_address"],
+            "receiver_address": result["receiver_address"],
+            "auto_order_no": auto_order_no,
             "verification_code": result["verification_code"],
             "qr_content": result["qr_content"],
             "pdf_base64": base64.b64encode(result["pdf"]).decode("ascii"),

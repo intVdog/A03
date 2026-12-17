@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>查询物流信息 · 回单签名审核</title>
+<link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+<link rel="stylesheet" href="/static/style.css">
+<style>
+  .logi-layout {
+    position: relative; z-index: 1; max-width: 1320px; margin: 0 auto;
+    padding: 20px 24px 64px; display: flex; flex-direction: column; gap: 18px;
+  }
+  .logi-form { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px 14px; }
+  .logi-field { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--text-dim); }
+  .logi-field input {
+    width: 100%; padding: 10px 12px; border-radius: 10px;
+    border: 1px solid var(--border-strong); background: var(--surface-2);
+    color: var(--text); font: inherit; font-size: 13px; outline: none;
+    transition: border-color .2s ease, box-shadow .2s ease;
+  }
+  .logi-field input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+  .logi-actions { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 9px; align-items: center; }
+  .logi-btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    border: 1px solid var(--accent); border-radius: 10px; padding: 10px 16px;
+    background: var(--accent); color: #fff; font: inherit; font-size: 13px;
+    font-weight: 600; cursor: pointer; text-decoration: none;
+  }
+  .logi-btn.secondary { background: transparent; color: var(--accent); }
+  .logi-btn.ghost { background: transparent; color: var(--text-dim); border-color: var(--border-strong); }
+  .logi-btn:disabled { opacity: .6; cursor: wait; }
+  .logi-error {
+    margin: 0; padding: 9px 11px; border-radius: 10px; font-size: 12px;
+    color: var(--fail); background: var(--fail-soft);
+  }
+  .logi-empty {
+    display: flex; align-items: center; justify-content: center; min-height: 180px;
+    padding: 24px; color: var(--text-faint); font-size: 12px; text-align: center;
+    border: 1px dashed var(--border-strong); border-radius: 12px; line-height: 1.7;
+  }
+  .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 12px; }
+  .logi-table { width: 100%; border-collapse: collapse; min-width: 1220px; font-size: 12px; }
+  .logi-table th, .logi-table td {
+    padding: 10px 12px; border-bottom: 1px solid var(--border);
+    text-align: left; vertical-align: top; overflow-wrap: anywhere;
+  }
+  .logi-table th {
+    color: var(--text-dim); font-weight: 600; background: var(--surface-2);
+    position: sticky; top: 0; white-space: nowrap;
+  }
+  .logi-table tbody tr:last-child td { border-bottom: 0; }
+  .logi-table tbody tr:hover td { background: var(--accent-soft); }
+  .logi-table .order { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: nowrap; font-weight: 600; }
+  .logi-table .time { white-space: nowrap; color: var(--text-dim); }
+  .logi-table .address { min-width: 230px; }
+  @media (max-width: 1050px) {
+    .logi-form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 620px) {
+    .logi-layout { padding: 14px 14px 48px; }
+    .logi-form { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body data-verdict="idle">
+<div class="aurora" aria-hidden="true"></div>
+
+<header class="topbar">
+  <div class="brand">
+    <div class="logo" aria-hidden="true">
+      <svg viewBox="0 0 32 32" fill="none">
+        <rect x="3" y="5" width="26" height="22" rx="6" stroke="currentColor" stroke-width="1.6" opacity=".55"/>
+        <path d="M9 13c2.2-2 3.6 2.4 5.4.4 1.8-2 3 2.2 5 0" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+        <circle cx="23.4" cy="9.4" r="2.4" fill="currentColor" opacity=".8"/>
+      </svg>
+    </div>
+    <div class="brand-text">
+      <h1>查询物流信息</h1>
+    </div>
+  </div>
+  <div class="topbar-right">
+    <a class="pill pill-link" href="/" title="返回回单审核">返回审核</a>
+    <a class="pill pill-link" href="/generator" title="新建物流订单">新建物流订单</a>
+    <button class="icon-btn" id="themeBtn" type="button" aria-label="切换亮暗主题" title="切换主题">
+      <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+        <circle cx="12" cy="12" r="4.2"/>
+        <path d="M12 2.6v2.4M12 19v2.4M2.6 12H5M19 12h2.4M5.4 5.4l1.7 1.7M16.9 16.9l1.7 1.7M18.6 5.4l-1.7 1.7M7.1 16.9l-1.7 1.7"/>
+      </svg>
+      <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M20.5 14.2A8.4 8.4 0 1 1 9.8 3.5a6.8 6.8 0 0 0 10.7 10.7Z"/>
+      </svg>
+    </button>
+  </div>
+</header>
+
+<main class="logi-layout">
+  <section class="card">
+    <div class="card-head">
+      <h2>筛选条件</h2>
+    </div>
+    <form class="logi-form" id="searchForm" novalidate>
+      <label class="logi-field">
+        快递公司
+        <input id="searchCompany" name="company" list="companyOptions" maxlength="64" autocomplete="off" placeholder="例如：伟星集团物流有限公司">
+      </label>
+      <label class="logi-field">
+        客户名
+        <input id="searchCustomer" name="customer_name" maxlength="64" autocomplete="off" placeholder="例如：张三">
+      </label>
+      <label class="logi-field">
+        单号
+        <input id="searchOrder" name="order_no" maxlength="64" autocomplete="off" placeholder="例如：YD20261218001">
+      </label>
+      <label class="logi-field">
+        发货地址
+        <input id="searchSender" name="sender_address" maxlength="120" autocomplete="off" placeholder="省/市/区/街道/门牌号">
+      </label>
+      <label class="logi-field">
+        收货地址
+        <input id="searchReceiver" name="receiver_address" maxlength="120" autocomplete="off" placeholder="省/市/区/街道/门牌号">
+      </label>
+      <label class="logi-field">
+        日期起
+        <input id="searchDateFrom" name="date_from" type="date">
+      </label>
+      <label class="logi-field">
+        日期止
+        <input id="searchDateTo" name="date_to" type="date">
+      </label>
+      <div class="logi-actions">
+        <button class="logi-btn" id="searchSubmit" type="submit">查询</button>
+        <button class="logi-btn ghost" id="searchReset" type="button">重置</button>
+      </div>
+      <div style="grid-column: 1 / -1;">
+        <p class="logi-error" id="searchError" hidden role="alert"></p>
+      </div>
+    </form>
+    <datalist id="companyOptions"></datalist>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>物流信息</h2>
+      <span class="hint" id="resultCount"></span>
+    </div>
+    <div class="logi-empty" id="searchEmpty">正在加载物流信息…</div>
+    <div id="resultWrap" hidden>
+      <div class="table-wrap">
+        <table class="logi-table">
+          <thead>
+            <tr>
+              <th>单号</th>
+              <th>快递公司</th>
+              <th>客户名</th>
+              <th>时间</th>
+              <th>发货地址</th>
+              <th>收货地址</th>
+            </tr>
+          </thead>
+          <tbody id="resultBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script src="/static/logistics.js"></script>
+</body>
+</html>
