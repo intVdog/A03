@@ -101,6 +101,10 @@ decision:
   require_provenance: true    # 与 provenance.enabled 一起开
   weights:
     no_signature: 1.0
+    missing_signature: 1.0
+    duplicate_signature: 0.7
+    extra_signature: 0.8
+    slot_mismatch: 0.8
     position: 0.8
     blur: 0.7
     broken: 0.7
@@ -108,5 +112,15 @@ decision:
     low_det_conf: 0.5
     no_provenance: 1.0
     invalid_provenance: 1.0
+
+database:
+  enabled: true
+  host: 127.0.0.1
+  port: 3306
+  user: root
+  password: "123456"
+  name: logistics
+  table: logistics_info
+  connect_timeout: 3
 
 out_dir: outputs

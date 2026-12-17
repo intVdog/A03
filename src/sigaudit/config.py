@@ -105,6 +105,18 @@ class ProvenanceConfig:
 
 
 @dataclass
+class DatabaseConfig:
+    enabled: bool = True
+    host: str = "127.0.0.1"
+    port: int = 3306
+    user: str = "root"
+    password: str = "123456"
+    name: str = "logistics"
+    table: str = "logistics_info"
+    connect_timeout: int = 3
+
+
+@dataclass
 class PipelineConfig:
     detector: DetectorConfig = field(default_factory=DetectorConfig)
     enhance: EnhanceConfig = field(default_factory=EnhanceConfig)
@@ -113,6 +125,7 @@ class PipelineConfig:
     provenance: ProvenanceConfig = field(default_factory=ProvenanceConfig)
     llm: LLMConfig = field(default_factory=LLMConfig)
     decision: DecisionPolicy = field(default_factory=DecisionPolicy)
+    database: DatabaseConfig = field(default_factory=DatabaseConfig)
     out_dir: str = "outputs"
 
     @classmethod
@@ -135,5 +148,6 @@ class PipelineConfig:
             provenance=pick(ProvenanceConfig, raw.get("provenance")).resolved(),
             llm=pick(LLMConfig, raw.get("llm")),
             decision=DecisionPolicy.from_dict(raw.get("decision")),
+            database=pick(DatabaseConfig, raw.get("database")),
             out_dir=raw.get("out_dir", "outputs"),
         )

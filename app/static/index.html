@@ -122,53 +122,68 @@
   </section>
 
   <section class="col col-right">
-    <div class="card" id="resultCard">
-      <div class="empty-result" id="resultEmpty">
-        <span class="dot"></span>等待审核结果
-      </div>
-      <div id="resultBody" hidden>
-        <div class="verdict-hero" id="verdictHero">
-          <div class="verdict-icon" id="verdictIcon"></div>
+    <div class="card result-card" id="resultCard">
+      <div id="resultBody">
+        <div class="verdict-hero">
+          <div class="verdict-icon" id="verdictIcon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="5" y="5" width="14" height="14" rx="2"/>
+            </svg>
+          </div>
           <div class="verdict-text">
-            <div class="verdict-title" id="verdictTitle">—</div>
-            <div class="verdict-sub" id="verdictSub"></div>
+            <div class="verdict-title" id="verdictTitle">等待审核</div>
           </div>
           <div class="verdict-ms" id="verdictMs"></div>
         </div>
         <div class="reasons" id="reasonChips"></div>
-        <div class="gt-row" id="gtRow" hidden></div>
+      </div>
+      <div class="metrics-hover" id="metricsHover">
+        <div class="mh-head">指标</div>
+        <div class="mh-body">
+          <section class="mh-section">
+            <div class="mh-title">客户签名指标</div>
+            <div class="mh-list" id="customerMetrics"></div>
+          </section>
+          <section class="mh-section">
+            <div class="mh-title">司机签名指标</div>
+            <div class="mh-list" id="driverMetrics"></div>
+          </section>
+        </div>
       </div>
     </div>
 
-    <div class="card" id="flowCard" hidden>
-      <div class="card-head">
-        <h2>四层流水线</h2>
-        <span class="hint">逐层状态与耗时</span>
-      </div>
+    <div class="card" id="flowCard">
       <ol class="flow" id="flowList"></ol>
     </div>
 
-    <div class="card" id="qualityCard" hidden>
+    <div class="card" id="infoCard">
       <div class="card-head">
-        <h2>质量分级</h2>
-        <span class="hint" id="graderName"></span>
+        <h2>识别信息</h2>
       </div>
-      <div class="quality-row" id="qualityList"></div>
-    </div>
-
-    <div class="card" id="metricsCard" hidden>
-      <div class="card-head">
-        <h2>传统指标</h2>
-        <span class="hint">显式特征 · 分类器输入</span>
+      <div class="info-list">
+        <div class="info-row">
+          <span class="info-label">时间</span>
+          <span class="info-value" id="infoTime">—</span>
+        </div>
+        <div class="info-row">
+          <span class="info-label">公司</span>
+          <span class="info-value" id="infoCompany">—</span>
+        </div>
+        <div class="info-row">
+          <span class="info-label">单号</span>
+          <span class="info-value" id="infoOrderNo">—</span>
+        </div>
+        <div class="info-row">
+          <span class="info-label">司机</span>
+          <span class="info-value" id="infoDriver">—</span>
+          <span class="sign-state" id="infoDriverState">—</span>
+        </div>
+        <div class="info-row">
+          <span class="info-label">客户</span>
+          <span class="info-value" id="infoCustomer">—</span>
+          <span class="sign-state" id="infoCustomerState">—</span>
+        </div>
       </div>
-      <div class="metrics-grid" id="metricsGrid"></div>
-    </div>
-
-    <div class="card" id="jsonCard" hidden>
-      <details>
-        <summary><span>接口返回</span><span class="hint">/api/audit</span></summary>
-        <pre id="jsonView"></pre>
-      </details>
     </div>
   </section>
 </main>

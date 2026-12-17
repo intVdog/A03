@@ -33,5 +33,7 @@ dependencies:
       - torchvision>=0.15
       - ultralytics>=8.2
       - zxing-cpp>=2.3
+      - rapidocr_onnxruntime>=1.4
+      - pymysql>=1.1
       - onnx>=1.15
       - onnxruntime>=1.16

@@ -1,0 +1,29 @@
+{
+  "n": 800,
+  "layouts": {
+    "compact": 260,
+    "standard_bottom": 276,
+    "wide_table": 264
+  },
+  "states": {
+    "only_driver": 214,
+    "both": 316,
+    "none": 69,
+    "only_customer": 201
+  },
+  "scripts": {
+    "cn": 851,
+    "en": 196
+  },
+  "clarity": {
+    "clear": 599,
+    "skipped": 68,
+    "blur": 133
+  },
+  "completeness": {
+    "complete": 582,
+    "broken": 150,
+    "skipped": 68
+  },
+  "extra": 36
+}

@@ -29,8 +29,9 @@ from .detector import SignatureDetector, _load_image
 from .enhance import LowLightEnhancer
 from .position import PositionValidator
 from .llm import LLMReviewer
+from .multisign import MultiSignValidator, select_multi_template
 from .provenance import ProvenanceChecker, probe_qr
-from .schema import AuditResult, ProvenanceResult
+from .schema import AuditResult, ProvenanceResult, Stage2Result
 from .utils import annotate, imread_unicode, imwrite_unicode, summarize, write_csv
 
 
@@ -265,16 +266,46 @@ class SignatureAuditPipeline:
         # 防伪二维码区域内的检出多为"二维码纹理"误检：命中防伪码时过滤掉。
         _filter_qr_detections(result.stage1, result.provenance.bbox)
 
-        # ---- 阶段2：位置校验 ----
+        # ---- 阶段2：位置校验 / 多方会签模板选择 ----
         position = self._position_for(position_method)
-        if result.stage1.best is None:
+        requested_template = template or self.cfg.position.template
+        resolved_template = requested_template
+        store = position.template_checker.store if position.method == "template" else None
+        if position.method == "template" and resolved_template == "auto":
+            assert store is not None
+            multi_template = select_multi_template(
+                store,
+                result.stage1.detections,
+                (work.shape[0], work.shape[1]),
+                margin=self.cfg.position.margin,
+                min_overlap=self.cfg.position.min_overlap,
+                require_center=self.cfg.position.require_center,
+            )
+            if multi_template:
+                resolved_template = multi_template
+            else:
+                multi_template = None
+                if len(result.stage1.detections) >= 2:
+                    multi_template = position.auto_multi_template(work)
+                resolved_template = multi_template or position._auto_template(work)
+        multi_mode = bool(
+            store is not None and resolved_template and store.is_multi(resolved_template)
+        )
+        if multi_mode:
+            result.stage2 = Stage2Result(
+                status="skipped",
+                reason="多方会签模式跳过签名栏位置校验",
+                template=resolved_template or "",
+                method="template",
+            )
+        elif result.stage1.best is None:
             result.stage2.status = "fail"
             result.stage2.reason = "未检测到签名，无法做位置校验"
             result.stage2.method = position.method
         else:
             result.stage2 = position.check(
                 result.stage1.best,
-                template=template or self.cfg.position.template,
+                template=resolved_template,
                 shape=(work.shape[0], work.shape[1]),
                 img=work,
             )
@@ -290,9 +321,22 @@ class SignatureAuditPipeline:
                 pad_ratios=self.cfg.quality.closeup_pad_ratios if closeup else None,
                 enhanced=result.stage1.enhanced)
 
+        # ---- 可选：多方会签（多栏模板启用时）----
+        if multi_mode and store is not None:
+            validator = MultiSignValidator(
+                store,
+                margin=self.cfg.position.margin,
+                min_overlap=self.cfg.position.min_overlap,
+                require_center=self.cfg.position.require_center,
+            )
+            result.multisign = validator.run(
+                work, result.stage1.detections, resolved_template,
+                (work.shape[0], work.shape[1]), self.grader
+            )
+
         # ---- 决策层 ----
         result.decision = self._decision.decide(result.stage1, result.stage2, result.stage3,
-                                                result.provenance)
+                                                result.provenance, multisign=result.multisign)
         result.verdict = result.decision.verdict
         result.reasons = list(result.decision.reasons)
         result.category, result.category_detail = derive_category(

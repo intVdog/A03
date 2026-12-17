@@ -8,13 +8,16 @@
 """
 from __future__ import annotations
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 from .schema import (  # noqa: F401
     AuditResult,
     Detection,
     DecisionResult,
+    ExtraSignature,
+    MultiSignResult,
     QualityMetrics,
+    SlotResult,
     Stage1Result,
     Stage2Result,
     Stage3Result,
