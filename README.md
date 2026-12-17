@@ -303,6 +303,8 @@ python tools/evaluate.py audit  --config configs/default.yaml
 - **实时摄像头**：顶栏「实时摄像头」在同一个单页内切换到摄像头视图（`/camera` 直达也可），
   低分辨率预检、最新 3 帧滚动采样、多帧综合审核、在线/离线队列与上传审核共用同一前端和接口；
   详见第 10 节。
+- **二维码生成器**：顶栏「二维码生成器」打开 `/generator`，输入客户名、单号、日期后生成
+  与打印模板同版式的回单 PDF；二维码写入客户名、单号、日期和校验码，详见第 16 节。
 
 **接口**
 
@@ -314,6 +316,7 @@ python tools/evaluate.py audit  --config configs/default.yaml
 | GET | `/api/samples` | 示例回单（测试集，带真值） |
 | GET | `/sample/<name>` | 示例图片 |
 | GET | `/camera` | 统一前端的实时摄像头视图（与 `/` 同一份页面） |
+| GET | `/generator` | 二维码回单生成器页面 |
 | GET | `/api/templates` | 模板列表（前端下拉用） |
 | POST | `/api/precheck` | 实时客户签收栏特写预检：反光/阴影/空白、二维码、签名与是否可开始滚动采样；可选 `enhance=auto/always/off` |
 | POST | `/api/camera/frame` | 摄像头滚动窗口：每次上传 1 帧；服务端缓存逐帧结果、窗口始终滑动到最近连续 3 帧，返回综合结论（不足 3 帧返回 `sampling`）；实时窗口固定客户签收栏特写；可选 `enhance=auto/always/off` |
@@ -321,6 +324,7 @@ python tools/evaluate.py audit  --config configs/default.yaml
 | POST | `/api/audit_consensus` | 一次性上传 2~4 帧做多帧综合（离线队列/批处理/调试；摄像头在线实时模式走 `/api/camera/frame`） |
 | POST | `/api/jobs` | 提交图片/多页 PDF 异步批处理任务 |
 | GET | `/api/jobs/<id>` | 查询批处理进度与结果 |
+| POST | `/api/generate` | JSON `{"customer_name","order_no","date"}`，返回生成的 PDF、二维码和校验码（同时登记订单） |
 
 返回同时包含扁平字段（兼容）与分层结构：`detections` / `slot` / `quality` / `timings` / `gt`。
 
@@ -891,3 +895,43 @@ python tools/import_logistics_db.py
 
 - 单号/姓名 OCR 依赖 `rapidocr_onnxruntime`；未安装时服务仍可启动，只是关闭相应文字识别。
 - 示例库启动时不逐张跑 OCR，单号先取缓存/元数据，真正审核时再识别并缓存，避免拖慢启动。
+
+---
+
+## 16. 二维码回单生成器
+
+顶栏「二维码生成器」或 `/generator` 打开页面。输入客户名、单号、日期后生成与
+`outputs/print/receipt_with_qr.pdf` 同版式的 A4 回单（订单号、日期写进抬头，二维码
+贴在「防伪码」框内），可下载 PDF / 在新窗口预览，并显示二维码与回单预览。
+
+- **二维码内容**（扫码可读，使用新 `SR2` 格式）：
+  ```
+  SR2
+  客户名: 张三
+  单号: YD20261217001
+  日期: 2026-12-17
+  校验码: 04D1B97A899632E152D6B2F4
+  ```
+  校验码是客户名/单号/日期的 HMAC-SHA256（截取 12 字节、24 位十六进制），密钥仍是
+  `provenance.key_path`。篡改任一字段都会使校验码不匹配。
+- **审核端兼容**：`verify_token` 同时支持原有 `SR1.<payload>.<sig>` 和新的 `SR2` 可读
+  格式；`SR2` 解出的 `id/customer_name/date` 会进入 `ProvenanceResult.payload`，仍按
+  签发登记表查订单号。旧模板的 SR1 二维码不受影响。
+- **登记表**：生成时自动把订单写入 `provenance.registry`（默认
+  `data/issued/ledger.jsonl`），并刷新审核进程内的登记表缓存，生成的 PDF 可立刻在
+  审核模式中通过防伪校验。
+- **API**：
+  ```bash
+  curl -X POST http://127.0.0.1:7860/api/generate \
+    -H 'Content-Type: application/json' \
+    -d '{"customer_name":"张三","order_no":"YD20261217001","date":"2026-12-17"}'
+  ```
+  返回包含 `pdf_base64` / `preview_png_base64` / `qr_png_base64`、`verification_code`、
+  `qr_content` 和 `filename` 的 JSON。
+- 客户名写入二维码和页面结果；PDF 的印刷版式仍严格沿用给定模板（模板本身没有客户名
+  印刷栏，客户名由二维码承载）。生成器不改变审核/摄像头等既有界面与流程；为让审核端
+  识别新二维码，`provenance.py` 增加了 SR2 兼容分支和登记表热刷新。
+- **安全注意**：生成器等价于签发端，能签发可通过防伪门控的回单。服务默认只监听
+  `127.0.0.1`；如果用 `--host 0.0.0.0` 暴露到局域网，请在外层做访问控制，不要直接把
+  `/generator` 和 `/api/generate` 暴露给不可信网络。接口要求
+  `Content-Type: application/json`（避免浏览器 simple-request CSRF），但没有内置登录。

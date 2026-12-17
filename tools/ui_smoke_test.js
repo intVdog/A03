@@ -40,6 +40,7 @@ function assert(cond, msg) {
   assert(await page.$eval('#infoCard', (el) => !el.hidden), '识别信息卡可见');
 
   assert(await page.$('a[href="/camera"]') !== null, '首页有实时摄像头入口');
+  assert(await page.$('a[href="/generator"]') !== null, '首页有二维码生成器入口');
   assert(await page.$eval('#cameraView', (el) => el.hidden), '统一前端初始显示上传审核');
   await page.click('#viewSwitchLink');
   await page.waitForFunction(() => {

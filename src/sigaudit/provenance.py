@@ -1,5 +1,9 @@
 """防伪来源校验：带签名的二维码（QR + HMAC-SHA256）。
 
+支持两种二维码令牌：
+  * SR1.<base64url(payload)>.<base64url(hmac)>：原有签发格式，payload 含 id/t/n；
+  * SR2 可读格式：客户名 / 单号 / 日期 / 校验码，校验码是字段的 HMAC。
+
 为什么不是"普通可见水印"
 ------------------------
 生成模型可以画出任何可见的水印图案，修图也能去掉水印；所以"看得见的水印"
@@ -30,8 +34,10 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import time
 from dataclasses import asdict
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +50,7 @@ except Exception:  # noqa: BLE001
     zxingcpp = None
 
 TOKEN_PREFIX = "SR1"
+TOKEN_PREFIX_V2 = "SR2"   # 可读字段版：客户名/单号/日期/校验码
 KEY_BYTES = 32
 SIG_BYTES = 12
 QR_MIN_SIDE = 120
@@ -86,9 +93,114 @@ def make_token(order_id: str, key: bytes, *, issued_at: float | None = None,
     return f"{TOKEN_PREFIX}.{_b64e(body)}.{_b64e(sig)}"
 
 
+def _receipt_fields(customer_name: str, order_no: str, date: str) -> tuple[str, str, str]:
+    customer_name = str(customer_name or "").strip()
+    order_no = str(order_no or "").strip()
+    date = str(date or "").strip()
+    if not customer_name or not order_no or not date:
+        raise ValueError("客户名、单号、日期均不能为空")
+    if any(ch in customer_name + order_no + date for ch in ("\r", "\n")):
+        raise ValueError("字段不能包含换行")
+    datetime.strptime(date, "%Y-%m-%d")
+    return customer_name, order_no, date
+
+
+def receipt_verification_code(customer_name: str, order_no: str, date: str,
+                              key: bytes) -> str:
+    """客户名、单号、日期的 HMAC 校验码（24 位十六进制）。"""
+    customer_name, order_no, date = _receipt_fields(customer_name, order_no, date)
+    payload = {
+        "customer_name": customer_name,
+        "order_no": order_no,
+        "date": date,
+    }
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"),
+                      sort_keys=True).encode("utf-8")
+    sig = hmac.new(key, TOKEN_PREFIX_V2.encode("ascii") + b"|" + body,
+                   hashlib.sha256).digest()[:SIG_BYTES]
+    return sig.hex().upper()
+
+
+def make_receipt_token(customer_name: str, order_no: str, date: str,
+                       key: bytes) -> str:
+    """生成可读的二维码内容：客户名、单号、日期和校验码。
+
+    格式保持人可读，扫描后可直接看到字段；校验码是字段的 HMAC，审核端
+    仍会验签并查签发登记表。
+    """
+    customer_name, order_no, date = _receipt_fields(customer_name, order_no, date)
+    code = receipt_verification_code(customer_name, order_no, date, key)
+    return (
+        f"{TOKEN_PREFIX_V2}\n"
+        f"客户名: {customer_name}\n"
+        f"单号: {order_no}\n"
+        f"日期: {date}\n"
+        f"校验码: {code}"
+    )
+
+
+def _parse_receipt_token(token: str) -> tuple[dict[str, str] | None, str]:
+    lines = [line.strip("\ufeff") for line in token.splitlines()]
+    if not lines or lines[0].strip() != TOKEN_PREFIX_V2:
+        return None, "令牌格式无效"
+    values: dict[str, str] = {}
+    for line in lines[1:]:
+        if not line.strip():
+            continue
+        m = re.match(r"^\s*(客户名|单号|日期|校验码)\s*[:：]\s*(.*?)\s*$", line)
+        if not m:
+            return None, "令牌字段无效"
+        key, value = m.group(1), m.group(2).strip()
+        if key in values:
+            return None, "令牌字段重复"
+        values[key] = value
+    missing = [k for k in ("客户名", "单号", "日期", "校验码") if not values.get(k)]
+    if missing:
+        return None, "令牌字段缺失"
+    return values, ""
+
+
+def _verify_receipt_token(token: str, key: bytes, *,
+                          max_age_days: float | None = None
+                          ) -> tuple[bool, dict[str, Any] | None, str]:
+    values, error = _parse_receipt_token(token)
+    if values is None:
+        return False, None, error
+    customer_name = values["客户名"]
+    order_no = values["单号"]
+    date = values["日期"]
+    code = values["校验码"]
+    try:
+        expected = receipt_verification_code(customer_name, order_no, date, key)
+    except ValueError as exc:
+        return False, None, str(exc)
+    if not re.fullmatch(r"[0-9A-Fa-f]{%d}" % (SIG_BYTES * 2), code):
+        return False, None, "校验码格式无效"
+    if not hmac.compare_digest(code.upper(), expected):
+        return False, None, "校验码不匹配"
+    try:
+        t = int(time.mktime(datetime.strptime(date, "%Y-%m-%d").timetuple()))
+    except ValueError:
+        return False, None, "日期格式无效"
+    payload = {
+        "id": order_no,
+        "customer_name": customer_name,
+        "date": date,
+        "t": t,
+        "code": code.upper(),
+        "format": TOKEN_PREFIX_V2,
+    }
+    if max_age_days and (time.time() - t) > max_age_days * 86400:
+        return False, payload, "令牌已过期"
+    return True, payload, ""
+
+
 def verify_token(token: str, key: bytes, *, max_age_days: float | None = None
                  ) -> tuple[bool, dict[str, Any] | None, str]:
-    parts = (token or "").split(".")
+    raw = (token or "").lstrip("\ufeff").strip()
+    if raw.startswith(TOKEN_PREFIX_V2):
+        return _verify_receipt_token(raw, key, max_age_days=max_age_days)
+    parts = raw.split(".")
     if len(parts) != 3 or parts[0] != TOKEN_PREFIX:
         return False, None, "令牌格式无效"
     try:
@@ -369,9 +481,36 @@ class ProvenanceChecker:
         self.key = load_or_create_key(key_path)
         self.registry: set[str] | None = None
         self.registry_path = str(registry_path) if registry_path else None
+        self._registry_mtime: int | None = None
         if registry_path and Path(registry_path).exists():
             self.registry = self._load_registry(Path(registry_path))
+            self._registry_mtime = Path(registry_path).stat().st_mtime_ns
         self.max_age_days = max_age_days
+
+    def reload_registry(self) -> None:
+        """重新读取签发登记表，使新生成的订单立即可被校验。"""
+        if not self.registry_path:
+            self.registry = None
+            self._registry_mtime = None
+            return
+        path = Path(self.registry_path)
+        if path.exists():
+            self.registry = self._load_registry(path)
+            self._registry_mtime = path.stat().st_mtime_ns
+        else:
+            self.registry = None
+            self._registry_mtime = None
+
+    def _refresh_registry(self) -> None:
+        if not self.registry_path:
+            return
+        path = Path(self.registry_path)
+        try:
+            mtime = path.stat().st_mtime_ns if path.exists() else None
+        except OSError:
+            mtime = None
+        if mtime != self._registry_mtime:
+            self.reload_registry()
 
     @staticmethod
     def _load_registry(path: Path) -> set[str]:
@@ -392,6 +531,7 @@ class ProvenanceChecker:
         """对已解码出的令牌做验签/登记表校验（供 check 与拍照预检复用）。"""
         from .schema import ProvenanceResult
 
+        self._refresh_registry()
         if not tokens:
             return ProvenanceResult(status="missing", reason="未检测到防伪码",
                                     elapsed_ms=elapsed_ms)
@@ -476,6 +616,7 @@ def probe_qr(img: np.ndarray, checker: ProvenanceChecker, *, try_regions: bool =
 
 __all__ = [
     "ProvenanceChecker", "detect_tokens", "detect_qr_regions", "probe_qr",
-    "load_or_create_key", "make_token", "render_qr", "stamp_qr", "verify_token",
+    "load_or_create_key", "make_token", "make_receipt_token",
+    "receipt_verification_code", "render_qr", "stamp_qr", "verify_token",
     "TOKEN_PREFIX",
 ]

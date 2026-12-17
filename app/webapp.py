@@ -9,6 +9,7 @@
 
 接口:
     GET  /                      前端页面
+    GET  /generator             二维码回单生成器页面
     GET  /static/<file>         静态资源
     GET  /api/health            模型与流水线状态
     GET  /api/samples           示例回单列表（带真值、单号）
@@ -21,6 +22,7 @@
     POST /api/audit_consensus   一次性提交 2~4 帧做综合（批处理/离线补传/调试）
     POST /api/jobs              批量/多页 PDF 异步任务，返回 job_id
     GET  /api/jobs/<id>         轮询任务进度与结果
+    POST /api/generate          按客户名/单号/日期生成带 SR2 防伪二维码的回单 PDF
 
 返回 JSON 同时包含扁平字段（兼容旧用法）与分层结构（detections / slot / quality / timings）。
 """
@@ -29,6 +31,7 @@ from __future__ import annotations
 import argparse
 import base64
 import cgi
+import hashlib
 import json
 import mimetypes
 import queue
@@ -57,6 +60,8 @@ from sigaudit.info_match import apply_info_match, match_info  # noqa: E402
 from sigaudit.order_no import OrderNoRecognizer  # noqa: E402
 from sigaudit.pdf import is_pdf, render_pdf_pages  # noqa: E402
 from sigaudit.pipeline import SignatureAuditPipeline  # noqa: E402
+from sigaudit.provenance import load_or_create_key  # noqa: E402
+from sigaudit.receipt_generator import build_receipt  # noqa: E402
 from sigaudit.sign_text import SignatureTextRecognizer  # noqa: E402
 from sigaudit.utils import annotate  # noqa: E402
 
@@ -88,6 +93,7 @@ ORDER_CACHE_PATH = ROOT / "data" / "order_no_cache.json"
 ORDER_CACHE: dict[str, str] = {}
 ORDER_RECOGNIZER: OrderNoRecognizer | None = None
 ORDER_LOCK = threading.Lock()
+GENERATOR_LOCK = threading.Lock()
 SIGN_TEXT_RECOGNIZER: SignatureTextRecognizer | None = None
 RECEIPT_FIELD_CACHE: dict[str, dict] = {}
 
@@ -688,6 +694,24 @@ def build_payload(res, img: np.ndarray, *, name: str, image_url: str | None = No
     return payload
 
 
+def _append_issue_record(record: dict) -> Path:
+    """把生成回单写入签发登记表，供防伪校验查订单是否存在。"""
+    if CFG is not None and CFG.provenance.registry:
+        ledger = Path(CFG.provenance.registry)
+    else:
+        ledger = ROOT / "data" / "issued" / "ledger.jsonl"
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    with GENERATOR_LOCK:
+        with ledger.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    if PIPE is not None:
+        try:
+            PIPE.provenance.reload_registry()
+        except Exception:  # noqa: BLE001
+            pass
+    return ledger
+
+
 # ---------------------------------------------------------------- HTTP 处理
 class Handler(BaseHTTPRequestHandler):
     server_version = "sigaudit/1.1"
@@ -723,6 +747,9 @@ class Handler(BaseHTTPRequestHandler):
             if path in ("/camera", "/camera.html"):
                 # 统一前端：/camera 与首页共用同一份 index.html，由前端切换视图。
                 self._send_file(STATIC_DIR / "index.html")
+                return
+            if path in ("/generator", "/generator.html"):
+                self._send_file(STATIC_DIR / "generator.html")
                 return
             if path.startswith("/static/"):
                 rel = unquote(path[len("/static/"):])
@@ -893,6 +920,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._post_consensus()
             elif path == "/api/jobs":
                 self._post_job()
+            elif path == "/api/generate":
+                self._post_generate()
             else:
                 raise NotFound("not found")
         except (BrokenPipeError, ConnectionResetError):
@@ -1082,6 +1111,58 @@ class Handler(BaseHTTPRequestHandler):
         best.consensus["frame_names"] = [n for n, _ in files]
         payload = build_payload(best, frames[selected_idx], name=files[selected_idx][0],
                                 with_annotated=opts["annotated"], source=opts.get("source"))
+        self._json(payload)
+
+    def _post_generate(self) -> None:
+        if CFG is None:
+            raise ServiceUnavailable("配置尚未加载")
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype != "application/json":
+            # 要求 JSON 会触发浏览器的 CORS 预检，避免第三方页面对本机
+            # 生成器做 simple-request CSRF；直接调用 API 仍应只在本机使用。
+            raise BadRequest("请求 Content-Type 必须是 application/json")
+        body = self._read_json()
+        if not isinstance(body, dict):
+            raise BadRequest("请求体必须是 JSON 对象")
+        customer_name = (body.get("customer_name") or body.get("customer")
+                         or body.get("name") or "")
+        order_no = (body.get("order_no") or body.get("order")
+                    or body.get("order_id") or "")
+        date = (body.get("date") or body.get("order_date") or "")
+        try:
+            key = load_or_create_key(CFG.provenance.key_path)
+            result = build_receipt(customer_name, order_no, date, key)
+        except (ValueError, OSError) as exc:
+            raise BadRequest(str(exc)) from exc
+
+        record = {
+            "order_id": result["order_no"],
+            "issued_at": int(time.time()),
+            "customer_name": result["customer_name"],
+            "date": result["date"],
+            "code": result["verification_code"],
+            "token": result["qr_content"],
+            "source": "generator",
+            "qr_box": result["qr_box"],
+            "pdf_sha256": hashlib.sha256(result["pdf"]).hexdigest()[:16],
+        }
+        _append_issue_record(record)
+
+        safe_order = "".join(
+            ch if (ch.isalnum() or ch in "-_.") else "_" for ch in result["order_no"]
+        )[:48] or "receipt"
+        payload = {
+            "ok": True,
+            "filename": f"receipt_{safe_order}_{result['date']}.pdf",
+            "customer_name": result["customer_name"],
+            "order_no": result["order_no"],
+            "date": result["date"],
+            "verification_code": result["verification_code"],
+            "qr_content": result["qr_content"],
+            "pdf_base64": base64.b64encode(result["pdf"]).decode("ascii"),
+            "preview_png_base64": base64.b64encode(result["preview_png"]).decode("ascii"),
+            "qr_png_base64": base64.b64encode(result["qr_png"]).decode("ascii"),
+        }
         self._json(payload)
 
     def _post_job(self) -> None:

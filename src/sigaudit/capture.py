@@ -229,6 +229,18 @@ def map_result_to_source(result: AuditResult, inv_h: np.ndarray, shape: tuple[in
         result.stage1.best.box = map_box_to_source(result.stage1.best.box, inv_h, shape)
     if result.stage2.slot:
         result.stage2.slot = map_box_to_source(result.stage2.slot, inv_h, shape)
+    multisign = getattr(result, "multisign", None)
+    if multisign is not None:
+        # 多签模板的客户栏框/签名框也要回到原图，否则叠加层和姓名 OCR 会
+        # 使用校正图坐标；extras 同样可能被画到叠加层。
+        for slot in multisign.slots:
+            if slot.rect:
+                slot.rect = map_box_to_source(slot.rect, inv_h, shape)  # type: ignore[assignment]
+            if slot.box:
+                slot.box = map_box_to_source(slot.box, inv_h, shape)  # type: ignore[assignment]
+        for extra in multisign.extras:
+            if extra.box:
+                extra.box = map_box_to_source(extra.box, inv_h, shape)  # type: ignore[assignment]
     if result.provenance.bbox:
         result.provenance.bbox = map_box_to_source(result.provenance.bbox, inv_h, shape)
 
