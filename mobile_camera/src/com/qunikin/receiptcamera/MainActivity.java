@@ -41,9 +41,9 @@ import java.util.Arrays;
 import java.util.List;
 
 /**
- * 手机版回单检测相机的 Android 外壳。
+ * 物流回单检测的 Android 外壳。
  *
- * 相机预览、取景、手势、识别逻辑在 assets/mobile 中的页面里实现；这里只负责：
+ * 相机预览、取景、手势、本地模型推理都在 assets/mobile 中的页面里实现；这里只负责：
  *   - 以安全来源提供本地页面（https://appassets.androidplatform.net/mobile/...）
  *   - 申请相机权限并授予 WebView 摄像头访问
  *   - 处理系统图片选择器
@@ -183,7 +183,10 @@ public class MainActivity extends Activity {
                 }
                 try {
                     InputStream stream = getAssets().open(assetPath);
-                    return new WebResourceResponse(mimeType(assetPath), "utf-8", stream);
+                    String mime = mimeType(assetPath);
+                    String encoding = (mime.startsWith("text/") || mime.endsWith("javascript")
+                            || mime.endsWith("json")) ? "utf-8" : null;
+                    return new WebResourceResponse(mime, encoding, stream);
                 } catch (IOException exc) {
                     byte[] body = "not found".getBytes(StandardCharsets.UTF_8);
                     return new WebResourceResponse("text/plain", "utf-8", 404,
@@ -197,8 +200,10 @@ public class MainActivity extends Activity {
             String lower = path.toLowerCase();
             if (lower.endsWith(".html") || lower.endsWith(".htm")) return "text/html";
             if (lower.endsWith(".css")) return "text/css";
-            if (lower.endsWith(".js")) return "application/javascript";
+            if (lower.endsWith(".js") || lower.endsWith(".mjs")) return "application/javascript";
             if (lower.endsWith(".json")) return "application/json";
+            if (lower.endsWith(".wasm")) return "application/wasm";
+            if (lower.endsWith(".onnx") || lower.endsWith(".bin")) return "application/octet-stream";
             if (lower.endsWith(".png")) return "image/png";
             if (lower.endsWith(".svg")) return "image/svg+xml";
             if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";

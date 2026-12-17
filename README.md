@@ -19,6 +19,28 @@
 
 ---
 
+## 手机端（Android 本机推理）
+
+`mobile_camera/` 提供 Android 版「物流回单检测」APK。流程一至流程四在手机端本地完成（二维码防伪、YOLO 签名检测、模板位置校验、质量模型、客户名 OCR），只有流程五从 `7861` 拉取物流记录并在手机端比对。
+
+```bash
+# 仅启动手机信息查询服务（只返回物流记录，不做核对）
+python app/mobile_info.py --host 0.0.0.0 --port 7861
+
+# 或同时启动桌面 7860 与手机 7861
+HOST=0.0.0.0 ./start.sh
+```
+
+构建 APK：
+
+```bash
+./mobile_camera/build.sh
+```
+
+详细说明见 [mobile_camera/README.md](mobile_camera/README.md)。
+
+---
+
 ## 1. 快速开始
 
 ```bash

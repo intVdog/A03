@@ -33,6 +33,8 @@
     stream: null,
     track: null,
     cameraReady: false,
+    modelsReady: false,
+    modelError: '',
     torchOn: false,
     mode: 'camera',
     modeSeq: 0,
@@ -139,28 +141,49 @@
 
   function initialStatus() {
     if (!state.cameraReady) return '等待摄像头';
-    return state.settings.serverHost ? '等待检测' : '请设置服务器地址';
+    if (!state.modelsReady) return state.modelError ? '模型加载失败' : '模型加载中...';
+    if (state.settings.verifyInfo && !state.settings.serverHost) return '请设置信息查询地址';
+    return '等待检测';
   }
 
   function initialColor() {
     if (!state.cameraReady) return 'gray';
-    return state.settings.serverHost ? 'gray' : 'yellow';
+    if (!state.modelsReady) return state.modelError ? 'red' : 'gray';
+    if (state.settings.verifyInfo && !state.settings.serverHost) return 'yellow';
+    return 'gray';
   }
 
   function requireServer() {
-    if (state.settings.serverHost) return true;
-    setStatus('请设置服务器地址', 'yellow');
-    showToast('请先在设置中填写服务器地址');
+    if (!state.settings.verifyInfo || state.settings.serverHost) return true;
+    setStatus('请设置信息查询地址', 'yellow');
+    showToast('请在设置中填写信息查询服务器地址');
     openSettings();
     return false;
   }
 
-  function detectBase() {
-    return state.settings.serverHost ? `http://${state.settings.serverHost}:7860` : '';
-  }
-
   function infoBase() {
     return state.settings.serverHost ? `http://${state.settings.serverHost}:7861` : '';
+  }
+
+  async function initLocalModels() {
+    if (!window.MobilePipeline || typeof window.MobilePipeline.init !== 'function') {
+      state.modelsReady = false;
+      state.modelError = '检测模块未加载';
+      setStatus('模型加载失败', 'red');
+      showToast('检测模块未加载');
+      return;
+    }
+    try {
+      await window.MobilePipeline.init();
+      state.modelsReady = true;
+      state.modelError = '';
+      if (state.mode === 'camera' && !state.liveActive) setStatus(initialStatus(), initialColor());
+    } catch (error) {
+      state.modelsReady = false;
+      state.modelError = error && error.message ? error.message : String(error);
+      setStatus('模型加载失败', 'red');
+      showToast('检测模型加载失败');
+    }
   }
 
   // ------------------------------------------------------------ 摄像头
@@ -198,7 +221,6 @@
       if (state.mode === 'camera' && !state.liveActive) {
         setStatus(initialStatus(), initialColor());
       }
-      if (!state.settings.serverHost) showToast('请先在设置中填写服务器地址');
     } catch (error) {
       state.cameraReady = false;
       const denied = error && (error.name === 'NotAllowedError' || error.name === 'PermissionDeniedError');
@@ -284,44 +306,39 @@
   }
 
   async function requestDetection(blob) {
-    if (!state.settings.serverHost) throw new Error('未配置服务器地址');
-    const form = new FormData();
-    form.append('file', blob, 'capture.jpg');
-    form.append('source', 'mobile');
-    form.append('annotated', '0');
-    form.append('rectify', '0');
-    form.append('closeup', '0');
-    form.append('enhance', state.settings.enhance || 'auto');
-    form.append('order_no', state.settings.verifyInfo ? '1' : '0');
-    form.append('names', state.settings.verifyInfo ? '1' : '0');
-    form.append('info', '0');
-    const response = await fetchWithTimeout(`${detectBase()}/api/audit`, {
-      method: 'POST',
-      body: form,
-    }, 30000);
-    let data = {};
-    try { data = await response.json(); } catch (e) { data = {}; }
-    if (!response.ok) throw new Error(data.error || `检测失败（HTTP ${response.status}）`);
-    return data;
+    if (!window.MobilePipeline || typeof window.MobilePipeline.detect !== 'function') {
+      throw new Error('本地检测模块未加载');
+    }
+    return window.MobilePipeline.detect(blob, { enhance: state.settings.enhance || 'auto' });
   }
 
   async function requestVerify(payload) {
-    if (!state.settings.serverHost) throw new Error('未配置服务器地址');
     const recognized = {
       company: payload.company || '',
       order_no: payload.order_no || (payload.provenance && payload.provenance.order_id) || '',
       order_time: payload.order_time || '',
       customer_name: (payload.sign_text && payload.sign_text.customer) || '',
     };
-    const response = await fetchWithTimeout(`${infoBase()}/api/mobile/verify`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(recognized),
-    }, 10000);
+    if (!recognized.order_no) {
+      return { status: 'no_order_no', summary: '未识别到单号', fields: [], record: null };
+    }
+    if (!state.settings.serverHost) throw new Error('未配置信息查询服务器');
+    const response = await fetchWithTimeout(
+      `${infoBase()}/api/mobile/info?order_no=${encodeURIComponent(recognized.order_no)}`,
+      { method: 'GET' },
+      10000,
+    );
     let data = {};
     try { data = await response.json(); } catch (e) { data = {}; }
+    if (response.status === 404) {
+      return { status: 'not_found', summary: '单号无效', fields: [], record: null };
+    }
     if (!response.ok) throw new Error(data.error || `信息查询失败（HTTP ${response.status}）`);
-    return data.info || null;
+    if (!data.ok || !data.record) throw new Error(data.error || '物流记录不存在');
+    if (!window.MobilePipeline || typeof window.MobilePipeline.matchInfo !== 'function') {
+      throw new Error('本地信息比对模块未加载');
+    }
+    return window.MobilePipeline.matchInfo(recognized, data.record);
   }
 
   // ------------------------------------------------------------ 状态映射
@@ -546,7 +563,7 @@
     const payload = await requestDetection(blob);
     if (state.mode !== mode || state.modeSeq !== currentSeq) return null;
     let info = null;
-    if (state.settings.verifyInfo) {
+    if (state.settings.verifyInfo && payload.verdict !== 'reject') {
       try {
         info = await requestVerify(payload);
         if (state.mode !== mode || state.modeSeq !== currentSeq) return null;
@@ -590,7 +607,7 @@
         await runStillDetection(blob, 'camera', false, state.modeSeq);
       });
     } catch (error) {
-      setStatus('连接服务器失败', 'red');
+      setStatus('检测失败', 'red');
       if (!state.liveActive || live) showToast(error && error.message ? error.message : '检测失败');
     } finally {
       if (state.liveActive) state.livePaused = false;
@@ -618,7 +635,7 @@
             payload = await requestDetection(blob);
           } catch (error) {
             if (state.liveActive && generation === state.liveGeneration) {
-              setStatus('连接服务器失败', 'red');
+              setStatus('检测失败', 'red');
               if (!state.liveErrorShown) {
                 showToast(error && error.message ? error.message : '检测失败');
                 state.liveErrorShown = true;
@@ -630,7 +647,7 @@
               || state.livePaused || state.mode !== 'camera') return;
           state.liveErrorShown = false;
           let info = null;
-          if (state.settings.verifyInfo) {
+          if (state.settings.verifyInfo && payload.verdict !== 'reject') {
             try {
               info = await requestVerify(payload);
             } catch (verifyError) {
@@ -656,7 +673,7 @@
         });
       } catch (error) {
         if (state.liveActive && generation === state.liveGeneration) {
-          setStatus('连接服务器失败', 'red');
+          setStatus('检测失败', 'red');
         }
       }
       await sleep(600);
@@ -843,4 +860,5 @@
   bind();
   resizeOverlay();
   startCamera();
+  initLocalModels();
 })();

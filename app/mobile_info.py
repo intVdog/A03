@@ -5,8 +5,9 @@
   GET  /api/mobile/info?order_no=   精确查询单号
   GET  /api/mobile/search?          按公司/客户/单号/地址/日期查询
   GET  /api/mobile/meta             库内公司列表与总条数
-  POST /api/mobile/verify           核对手机端识别出的公司/单号/时间/客户名
   OPTIONS /api/...                  浏览器/WebView 跨域预检
+
+本服务只返回物流记录，不做识别结果核对；流五核对由手机端完成。
 """
 from __future__ import annotations
 
@@ -22,11 +23,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from sigaudit.config import PipelineConfig  # noqa: E402
-from sigaudit.info_match import match_info  # noqa: E402
 from sigaudit.logistics import companies, get_record, search_records  # noqa: E402
 
 CFG: PipelineConfig | None = None
-MAX_BODY = 2 * 1024 * 1024
 
 
 def _json_bytes(obj) -> bytes:
@@ -42,7 +41,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _cors(self) -> None:
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
 
     def _send(self, code: int, body: bytes, ctype: str) -> None:
@@ -59,16 +58,6 @@ class Handler(BaseHTTPRequestHandler):
 
     def _err(self, message: str, code: int = 400) -> None:
         self._json({"ok": False, "error": message}, code)
-
-    def _read_json(self) -> dict:
-        length = int(self.headers.get("Content-Length", "0") or 0)
-        if length > MAX_BODY:
-            raise ValueError("请求体过大")
-        raw = self.rfile.read(length) if length else b"{}"
-        obj = json.loads(raw or b"{}")
-        if not isinstance(obj, dict):
-            raise ValueError("请求体必须是 JSON 对象")
-        return obj
 
     def do_OPTIONS(self) -> None:  # noqa: N802
         self.send_response(204)
@@ -133,26 +122,6 @@ class Handler(BaseHTTPRequestHandler):
             traceback.print_exc()
             self._err(str(exc), 500)
 
-    def do_POST(self) -> None:  # noqa: N802
-        path = urlparse(self.path).path
-        try:
-            if path == "/api/mobile/verify":
-                if CFG is None:
-                    raise RuntimeError("配置尚未加载")
-                body = self._read_json()
-                recognized = {
-                    "company": str(body.get("company") or "").strip(),
-                    "order_no": str(body.get("order_no") or "").strip(),
-                    "order_time": str(body.get("order_time") or body.get("date") or "").strip(),
-                    "customer_name": str(body.get("customer_name") or body.get("customer") or "").strip(),
-                }
-                info = match_info(recognized, CFG.database)
-                self._json({"ok": True, "info": info})
-                return
-            self._err("not found", 404)
-        except Exception as exc:  # noqa: BLE001
-            traceback.print_exc()
-            self._err(str(exc), 400)
 
 
 def main() -> int:

@@ -37,8 +37,10 @@ mkdir -p build/classes build/dex build/gen
   --java build/gen \
   --min-sdk-version 26 \
   --target-sdk-version 34 \
-  --version-code 1 \
-  --version-name 1.0.0
+  --version-code 2 \
+  --version-name 2.0.0 \
+  -0 wasm \
+  -0 onnx
 
 mapfile -t JAVA_SOURCES < <(find src build/gen -name '*.java' -print)
 "$JDK/bin/javac" -source 8 -target 8 -encoding UTF-8 \

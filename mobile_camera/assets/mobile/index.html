@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <meta name="theme-color" content="#000000">
-<title>回单检测相机</title>
+<title>物流回单检测</title>
 <link rel="stylesheet" href="./app.css">
 </head>
 <body>
@@ -68,10 +68,10 @@
           <span class="switch"><input id="optVerify" type="checkbox"><i></i></span>
         </label>
         <label class="setting-col">
-          <span>服务器地址</span>
+          <span>信息查询服务器</span>
           <input id="optServer" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="192.168.1.100">
         </label>
-        <p class="settings-note">检测服务 7860 · 信息查询 7861</p>
+        <p class="settings-note">检测在手机端完成 · 信息查询 7861</p>
       </div>
       <div class="sheet-actions">
         <button id="settingsSave" class="primary" type="button">保存</button>
@@ -81,6 +81,9 @@
 
   <div id="toast" class="toast" hidden></div>
 </div>
+<script src="./js/zxing-reader.js"></script>
+<script src="./ort/ort.wasm.min.js"></script>
+<script src="./pipeline.js"></script>
 <script src="./app.js"></script>
 </body>
 </html>
