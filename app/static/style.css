@@ -369,7 +369,7 @@ html[data-theme="dark"] .icon-moon { display: none; }
 .col-right .flow-title { font-size: 14px; }
 .col-right .flow-ms { font-size: 12px; }
 .col-right .badge { font-size: 11.5px; padding: 3px 8px; }
-#infoCard { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+#infoCard { flex: none; display: flex; flex-direction: column; min-height: 0; }
 #infoCard .card-head { flex: none; }
 
 .viewer-head {
@@ -630,6 +630,17 @@ html[data-theme="dark"] .icon-moon { display: none; }
   font-size: 12.5px; font-weight: 600; color: var(--text);
 }
 
+.cmp-summary { font-size: 12px; color: var(--text-dim); line-height: 1.65; padding: 2px 0 4px; }
+.cmp-list { display: flex; flex-direction: column; gap: 10px; margin-top: 6px; }
+.cmp-row { padding-top: 9px; border-top: 1px dashed var(--border); }
+.cmp-row:first-child { padding-top: 0; border-top: 0; }
+.cmp-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
+.cmp-label { font-size: 12px; font-weight: 600; color: var(--text); }
+.cmp-vals { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.cmp-val { min-width: 0; font-size: 11.5px; line-height: 1.5; color: var(--text); overflow-wrap: anywhere; }
+.cmp-val span { display: block; color: var(--text-faint); font-size: 10.5px; margin-bottom: 1px; }
+.cmp-val strong { display: block; font-weight: 600; }
+
 .modal {
   position: fixed; inset: 0; z-index: 50;
   display: grid; place-items: center;
@@ -713,3 +724,100 @@ html[data-theme="dark"] .icon-moon { display: none; }
 ::-webkit-scrollbar { width: 9px; height: 9px; }
 ::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 99px; }
 ::-webkit-scrollbar-track { background: transparent; }
+
+/* 上传入口 / 离线队列 */
+.upload-tools {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  margin-top: 10px; font-size: 12px; color: var(--text-dim);
+}
+.upload-check { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+.upload-hint { color: var(--text-dim); line-height: 1.5; }
+.pill[hidden] { display: none !important; }
+
+
+/* ===== 统一前端：摄像头视图（原 camera.html 内联样式） ===== */
+
+  .cam-layout {
+    position: relative; z-index: 1;
+    display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(320px, .65fr);
+    gap: 18px; max-width: 1500px; margin: 0 auto; padding: 20px 24px 64px;
+    align-items: start;
+  }
+  .cam-stage {
+    position: relative; background: #05070c; border: 1px solid var(--border);
+    border-radius: 14px; overflow: hidden;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .cam-stage:not(.has-video) { min-height: 260px; }
+  .cam-stage video { display: block; width: 100%; height: auto; background: #000; }
+  .cam-placeholder {
+    position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center;
+    justify-content: center; gap: 8px; color: #9aa5b8; font-size: 12px; text-align: center;
+    padding: 24px; line-height: 1.7;
+  }
+  .cam-placeholder strong { font-size: 15px; color: #e7ebf2; }
+  .cam-overlay { position: absolute; inset: 0; pointer-events: none; }
+  .cam-overlay .box, .cam-overlay .slot-box, .cam-overlay .qr-box {
+    position: absolute; border: 2px solid var(--pass); border-radius: 5px;
+    box-shadow: 0 0 0 1px rgba(0, 0, 0, .25);
+  }
+  .cam-overlay .box.secondary { border-color: var(--text-dim); border-width: 1.5px; }
+  .cam-overlay .slot-box { border: 2px dashed #f59e0b; }
+  .cam-overlay .qr-box { border: 2px solid var(--accent-2); }
+  .cam-overlay svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
+  .cam-overlay .doc-poly { fill: rgba(56, 189, 248, .05); stroke: #38bdf8; stroke-width: 2; vector-effect: non-scaling-stroke; }
+  .cam-guide { margin-top: 8px; font-size: 11.5px; line-height: 1.65; color: var(--pass); min-height: 18px; }
+  .cam-guide.warn { color: var(--manual); }
+  .cam-overlay .box-label {
+    position: absolute; transform: translateY(-100%);
+    background: var(--label-bg); color: var(--label-ink); font-size: 11px;
+    padding: 2px 6px; border-radius: 4px; white-space: nowrap;
+  }
+  .cam-controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 12px; }
+  .cam-check { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--text-dim); cursor: pointer; }
+  .cam-note { margin: 12px 0 0; font-size: 11.5px; color: var(--text-dim); line-height: 1.75; }
+  .cam-note code { font-size: 11px; background: var(--surface-2); padding: 1px 5px; border-radius: 4px; }
+  .cam-tip {
+    margin-top: 10px; padding: 8px 10px; border-radius: 10px; font-size: 11.5px;
+    line-height: 1.65; color: var(--manual); background: var(--manual-soft);
+  }
+  .cam-check input[type="range"] { width: 92px; accent-color: var(--accent); }
+  .cam-verdict { font-size: 32px; font-weight: 800; letter-spacing: .5px; margin: 4px 0 2px; color: var(--text); }
+  .cam-verdict.pass { color: var(--pass); }
+  .cam-verdict.reject { color: var(--fail); }
+  .cam-verdict.manual { color: var(--manual); }
+.cam-verdict.idle { color: var(--text-dim); }
+  .cam-sub { font-size: 12.5px; color: var(--text-dim); line-height: 1.7; }
+  .cam-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; min-height: 22px; }
+  .cam-chip {
+    font-size: 11px; padding: 3px 8px; border-radius: 999px;
+    background: var(--fail-soft); color: var(--fail); border: 1px solid transparent;
+  }
+  .cam-chip.ok { background: var(--pass-soft); color: var(--pass); }
+  .cam-chip.warn { background: var(--manual-soft); color: var(--manual); }
+  .cam-block { margin-top: 12px; padding-top: 10px; border-top: 1px dashed var(--border); font-size: 12px; }
+  .cam-row { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; padding: 3px 0; }
+  .cam-row .k { color: var(--text-dim); flex: none; }
+  .cam-row .v { text-align: right; color: var(--text); word-break: break-all; }
+  .cam-row .v.ok { color: var(--pass); }
+  .cam-row .v.bad { color: var(--fail); }
+  .cam-row .v.warn { color: var(--manual); }
+  @media (max-width: 1000px) {
+    .cam-layout { grid-template-columns: 1fr; padding: 14px 14px 48px; }
+    .cam-verdict { font-size: 26px; }
+    .topbar { padding: 10px 14px; }
+  }
+
+/* 统一前端摄像头视图的外层标题 */
+.cam-view-head {
+  max-width: 1500px; margin: 20px auto 0; padding: 0 24px;
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+}
+.cam-view-head h2 { margin: 0; font-size: 18px; }
+.cam-view-head .sub { display: block; margin-top: 3px; font-size: 12px; color: var(--text-dim); }
+.cam-view-head .pill { flex: none; }
+#cameraView .cam-layout { padding-top: 14px; }
+@media (max-width: 1000px) {
+  .cam-view-head { padding: 0 14px; margin-top: 14px; }
+  #cameraView .cam-layout { padding-top: 10px; }
+}

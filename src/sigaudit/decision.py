@@ -12,13 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from .schema import (
-    DecisionResult,
-    MultiSignResult,
-    Stage1Result,
-    Stage2Result,
-    Stage3Result,
-)
+from .schema import DecisionResult, MultiSignResult, Stage1Result, Stage2Result, Stage3Result
 
 
 @dataclass
@@ -92,7 +86,6 @@ class DecisionMaker:
         if not s1.has_signature or s1.best is None:
             return finish("reject", ["no_signature"], 1.0)
 
-        # 多方会签：模板栏位齐全 + 每个已签栏位质量通过，才自动通过。
         if multisign is not None and multisign.enabled:
             return self._decide_multi(s1, s3, multisign, finish)
 
@@ -126,10 +119,8 @@ class DecisionMaker:
         risk = max(0.0, 1.0 - min(s1.top_score, min(s3.clarity_conf, s3.completeness_conf)))
         return finish("pass", [], round(risk, 4))
 
-    # ------------------------------------------------------------ 多方会签
     @staticmethod
     def _role_reason(base: str, role: str) -> str:
-        """客户/司机使用带角色的原因码；自定义角色退回通用原因码。"""
         if role in ("customer", "driver"):
             return f"{base}_{role}"
         return base
@@ -150,18 +141,13 @@ class DecisionMaker:
         multisign: MultiSignResult,
         finish,
     ) -> DecisionResult:
-        """多签聚合：缺签/重复/栏外签名 -> 驳回；质量不合格 -> 驳回；
-        质量不确定或检测置信度低 -> 转人工；全部必填栏合格 -> 通过。
-        """
         p = self.policy
         reasons: list[str] = []
 
-        if multisign.missing_roles:
-            for role in multisign.missing_roles:
-                reasons.append(self._role_reason("missing_signature", role))
-        if multisign.slot_mismatch_roles:
-            for role in multisign.slot_mismatch_roles:
-                reasons.append(self._role_reason("slot_mismatch", role))
+        for role in multisign.missing_roles:
+            reasons.append(self._role_reason("missing_signature", role))
+        for role in multisign.slot_mismatch_roles:
+            reasons.append(self._role_reason("slot_mismatch", role))
         if multisign.has_duplicate:
             reasons.append("duplicate_signature")
         if multisign.has_out_of_slot:
@@ -178,7 +164,6 @@ class DecisionMaker:
 
         if reasons:
             risk = min(1.0, sum(self._weight_for(r) for r in reasons))
-            # 缺签/质量失败都要驳回；位置类单独一个原因时允许按策略转人工。
             if p.position_fail_is_manual and set(reasons) <= {"position", "extra_signature"}:
                 return finish("manual", reasons, risk)
             return finish("reject", reasons, risk)

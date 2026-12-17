@@ -70,6 +70,98 @@ def union_box(a: tuple, b: tuple) -> tuple[float, float, float, float]:
     return (min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3]))
 
 
+class _BoxArrays:
+    """轻量 boxes 容器，形状/属性对齐 ultralytics 的 Results.boxes。"""
+
+    def __init__(self, xyxy: np.ndarray, conf: np.ndarray) -> None:
+        self.xyxy = np.asarray(xyxy)
+        self.conf = np.asarray(conf)
+
+    def __len__(self) -> int:
+        return int(len(self.xyxy))
+
+
+class _ResultArrays:
+    def __init__(self, boxes: _BoxArrays) -> None:
+        self.boxes = boxes
+
+
+class _OnnxYolo:
+    """直接运行导出的 YOLOv8/YOLO11 ONNX 检测模型。
+
+    避免为了 ONNX 推理导入 ultralytics（该包在本机首次导入约 30 秒）。
+    输出按 YOLOv8 的 ``[1, 4+nc, N]``（xywh + class score）解码。
+    """
+
+    def __init__(self, path: str) -> None:
+        import onnxruntime as ort
+
+        self.session = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
+        inp = self.session.get_inputs()[0]
+        out = self.session.get_outputs()[0]
+        self.input_name = inp.name
+        self.output_name = out.name
+        self.input_h = int(inp.shape[2])
+        self.input_w = int(inp.shape[3])
+        self.names = {0: "signature"}
+
+    def _predict_one(self, img: np.ndarray, conf: float, iou: float,
+                     max_det: int) -> _ResultArrays:
+        h, w = img.shape[:2]
+        scale = min(self.input_h / float(h), self.input_w / float(w))
+        nw, nh = max(1, round(w * scale)), max(1, round(h * scale))
+        resized = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_LINEAR)
+        dw, dh = self.input_w - nw, self.input_h - nh
+        left, top = dw // 2, dh // 2
+        padded = cv2.copyMakeBorder(resized, top, dh - top, left, dw - left,
+                                    cv2.BORDER_CONSTANT, value=(114, 114, 114))
+        blob = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB).astype(np.float32)
+        blob = np.ascontiguousarray(blob.transpose(2, 0, 1)[None] / 255.0)
+        out = self.session.run([self.output_name], {self.input_name: blob})[0]
+        if out.ndim == 3:
+            out = out[0]
+        if out.ndim != 2 or out.shape[0] < 5:
+            return _ResultArrays(_BoxArrays(np.zeros((0, 4), np.float32),
+                                            np.zeros((0,), np.float32)))
+        # [4+nc, N] -> [N, 4+nc]
+        pred = out.T
+        boxes = pred[:, :4]
+        cls_scores = pred[:, 4:]
+        scores = cls_scores.max(axis=1) if cls_scores.shape[1] > 0 else np.zeros((len(pred),), np.float32)
+        mask = scores >= conf
+        boxes = boxes[mask]
+        scores = scores[mask]
+        if len(boxes) == 0:
+            return _ResultArrays(_BoxArrays(np.zeros((0, 4), np.float32),
+                                            np.zeros((0,), np.float32)))
+        xyxy = np.stack([
+            boxes[:, 0] - boxes[:, 2] / 2.0,
+            boxes[:, 1] - boxes[:, 3] / 2.0,
+            boxes[:, 0] + boxes[:, 2] / 2.0,
+            boxes[:, 1] + boxes[:, 3] / 2.0,
+        ], axis=1).astype(np.float32)
+        keep = nms_boxes(xyxy, scores.astype(np.float32), float(iou))[:int(max_det)]
+        if not keep:
+            return _ResultArrays(_BoxArrays(np.zeros((0, 4), np.float32),
+                                            np.zeros((0,), np.float32)))
+        xyxy = xyxy[keep]
+        scores = scores[keep]
+        xyxy[:, [0, 2]] = (xyxy[:, [0, 2]] - left) / max(scale, 1e-6)
+        xyxy[:, [1, 3]] = (xyxy[:, [1, 3]] - top) / max(scale, 1e-6)
+        xyxy[:, [0, 2]] = xyxy[:, [0, 2]].clip(0, w)
+        xyxy[:, [1, 3]] = xyxy[:, [1, 3]].clip(0, h)
+        return _ResultArrays(_BoxArrays(xyxy.astype(np.float32),
+                                        scores.astype(np.float32)))
+
+    def predict(self, images, conf: float = 0.25, iou: float = 0.5,
+                imgsz: int | None = None, device: str | None = None,
+                verbose: bool = False, max_det: int = 30, **kwargs):
+        single = isinstance(images, np.ndarray)
+        items = [images] if single else list(images)
+        return [self._predict_one(img, float(conf), float(iou), int(max_det))
+                for img in items]
+
+
 def make_tiles(h: int, w: int, slice_wh: tuple[int, int], overlap: float) -> list[tuple[int, int, int, int]]:
     """生成带重叠的切片坐标 (x1, y1, x2, y2)。
 
@@ -108,9 +200,6 @@ class SignatureDetector:
         sahi_min_side: int = 6000,
         fallback_below: float = 0.5,
         enhance_below: float = 0.0,
-        empty_fallback: bool = True,
-        empty_top: float = 0.60,
-        empty_two: float = 0.50,
         calibration: str | Path | dict | None = None,
         overlap: float = 0.35,
         batch_slices: int = 8,
@@ -119,8 +208,6 @@ class SignatureDetector:
         backend: str = "native",
         enhance: EnhanceConfig | None = None,
     ) -> None:
-        from ultralytics import YOLO  # 延迟导入，便于无依赖时读文档
-
         self.weights = str(weights)
         self.conf = conf
         self.iou = iou
@@ -138,10 +225,6 @@ class SignatureDetector:
         self.fallback_below = fallback_below
         # 低置信/真实拍照场景：再试灰度、BGR 最大通道，取更可信的框（只用于低分图片）
         self.enhance_below = enhance_below
-        # 彩色图零检测兜底（灰度图重试）
-        self.empty_fallback = empty_fallback
-        self.empty_top = empty_top
-        self.empty_two = empty_two
         self._calib = load_calibrator(calibration)
         self.use_sahi = (use_sahi is not False) and slice_wh is not None
         self._adaptive = use_sahi == "auto"
@@ -154,9 +237,16 @@ class SignatureDetector:
         # 检测前低光增强：auto 模式只在偏暗/低对比图像上生效，正常图直通
         self.enhancer = LowLightEnhancer(enhance or EnhanceConfig())
 
-        self.model = YOLO(self.weights)
-        self.names = getattr(self.model, "names", {0: "signature"})
-        self.task = getattr(self.model, "task", "detect")
+        if self.weights.lower().endswith(".onnx"):
+            self.model = _OnnxYolo(self.weights)
+            self.names = {0: "signature"}
+            self.task = "detect"
+        else:
+            from ultralytics import YOLO  # PT 权重才需要导入 ultralytics
+
+            self.model = YOLO(self.weights)
+            self.names = getattr(self.model, "names", {0: "signature"})
+            self.task = getattr(self.model, "task", "detect")
         # 切片推理时把 imgsz 对齐到切片尺寸，避免 512 切片被额外放大到 640 的浪费
         self._slice_imgsz = int(max(self.slice_wh)) if self.slice_wh else self.imgsz
         self._sahi_model: Any = None
@@ -245,8 +335,10 @@ class SignatureDetector:
         out: list[Detection] = []
         if res is None or res.boxes is None or len(res.boxes) == 0:
             return out
-        xyxy = res.boxes.xyxy.cpu().numpy()
-        confs = res.boxes.conf.cpu().numpy()
+        xyxy = res.boxes.xyxy
+        confs = res.boxes.conf
+        xyxy = xyxy.cpu().numpy() if hasattr(xyxy, "cpu") else np.asarray(xyxy)
+        confs = confs.cpu().numpy() if hasattr(confs, "cpu") else np.asarray(confs)
         ox, oy = offset
         for (x1, y1, x2, y2), c in zip(xyxy, confs):
             out.append(
@@ -260,15 +352,18 @@ class SignatureDetector:
 
     # ------------------------------------------------------------ 推理入口
     def detect(self, image: str | Path | np.ndarray, closeup: bool = False,
-               pre_enhanced: bool = False) -> Stage1Result:
+               pre_enhanced: bool = False, auto_enhance: bool = True) -> Stage1Result:
         """检测签名。
 
-        pre_enhanced=True 表示调用方已经做过低光增强，这里不再重复处理。
+        ``pre_enhanced=True`` 表示调用方已经做过低光/过曝增强（流水线统一入口），
+        这里不再重复处理，避免二次增强与额外耗时；流水线会传
+        ``auto_enhance=False``，由统一的增强模式决定是否增强。直接调用检测器
+        （脚本/评测）仍默认自动增强。``closeup`` 保留特写漏检救援。
         """
         t0 = time.perf_counter()
         img = _load_image(image)
         enhanced = bool(pre_enhanced)
-        if not pre_enhanced:
+        if not pre_enhanced and auto_enhance:
             img, einfo = self.enhancer(img)
             enhanced = bool(einfo.get("applied"))
         h, w = img.shape[:2]
@@ -293,22 +388,6 @@ class SignatureDetector:
 
         # 低置信增强兜底：真实手写拍照时，灰度/最大通道往往比彩色图更稳。
         # 只替换"同一目标"的检测（高置信且与原框有重叠），避免换到背景上的错误目标。
-        # 零检测兜底：红/彩笔签名在彩色图上可能完全低于置信度阈值，
-        # 但灰度图上能稳定检出（实测见 README 多方会签示例）。
-        # 原 enhance_below 分支要求 dets 非空，因此零检测时不会触发。
-        if (not use_sahi) and not dets and self.empty_fallback:
-            gray_view = self._enhance_variants(img)["gray"]
-            alt = self._parse(
-                self._predict(gray_view)[0],
-                source=f"gray:{Path(self.weights).stem}",
-            )
-            alt = [d for d in alt if d.area >= self.min_area]
-            alt_top = max((d.score for d in alt), default=0.0)
-            strong = sum(1 for d in alt if d.score >= self.empty_two)
-            if alt and (alt_top >= self.empty_top or strong >= 2):
-                dets = alt
-                enhanced = True
-
         if (not use_sahi) and dets and self.enhance_below > 0 and not enhanced:
             top0 = max(d.score for d in dets)
             if top0 < self.enhance_below:

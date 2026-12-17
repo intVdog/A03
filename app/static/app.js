@@ -10,7 +10,18 @@
     showBoxes: true,
     showSlot: true,
     template: 'auto',
+    source: 'phone',
+    rectify: true,
+    previewAnnotated: false,
   };
+
+  const SOURCE_HINT = {
+    phone: '手机拍照：上传照片即可；现场实时取景请点顶部「实时摄像头」',
+    scanner: '扫描仪：上传扫描的 JPG/PDF；默认不做透视校正',
+    overhead: '高拍仪：上传高拍仪导出的图片/PDF；默认自动裁边校正',
+    pdf: '多页 PDF：选择 PDF 后会按页拆分，逐页审核',
+  };
+  const isPdfName = (name) => /\.pdf$/i.test(name || '');
 
   const STATUS_TEXT = {
     pass: '通过', fail: '不通过', uncertain: '待人工', skipped: '跳过',
@@ -29,16 +40,12 @@
     invalid_provenance: '防伪码校验失败',
     missing_signature: '缺少必填签名栏',
     missing_signature_customer: '缺少客户签收',
-    missing_signature_driver: '缺少司机签字',
     slot_mismatch: '签名偏离签名栏',
     slot_mismatch_customer: '客户签名偏离签名栏',
-    slot_mismatch_driver: '司机签字偏离签名栏',
     duplicate_signature: '重复签名',
     extra_signature: '签名栏外签名',
     blur_customer: '客户签收模糊',
-    blur_driver: '司机签字模糊',
     broken_customer: '客户签收不完整',
-    broken_driver: '司机签字不完整',
     info_mismatch: '回单信息与数据库不匹配',
     info_not_found: '数据库未找到该单号',
     no_order_no: '未识别到单号',
@@ -86,7 +93,60 @@
   function toggleTheme() {
     const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
     applyTheme(next);
-    try { localStorage.setItem('sigaudit.theme', next); } catch {}
+    try { localStorage.setItem('sigaudit.theme', next); } catch (e) { /* 忽略 */ }
+  }
+
+  // ------------------------------------------------------------ 视图切换（上传审核 / 实时摄像头）
+  function isCameraPath() {
+    return location.pathname === '/camera' || location.pathname === '/camera.html' || location.hash === '#camera';
+  }
+
+  function setView(view, push = false) {
+    const cam = view === 'camera';
+    const auditView = $('#auditView');
+    const cameraView = $('#cameraView');
+    if (!auditView || !cameraView) return;
+    auditView.hidden = cam;
+    cameraView.hidden = !cam;
+    const link = $('#viewSwitchLink');
+    if (link) {
+      link.textContent = cam ? '返回审核' : '实时摄像头';
+      link.href = cam ? '/' : '/camera';
+      link.title = cam ? '返回上传审核' : '切换浏览器实时摄像头';
+      link.classList.toggle('is-current', cam);
+    }
+    document.title = cam ? '实时摄像头检测 · 回单签名审核' : '回单签名审核 · 级联四层';
+    document.body.dataset.view = view;
+    if (!cam) {
+      const stop = $('#camStop');
+      if (stop && !stop.disabled) stop.click();
+    }
+    if (push) history.pushState({ view }, '', cam ? '/camera' : '/');
+  }
+
+  function bindViewSwitch() {
+    const link = $('#viewSwitchLink');
+    if (link) {
+      link.addEventListener('click', (e) => {
+        if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+        e.preventDefault();
+        const cameraView = $('#cameraView');
+        setView(cameraView && !cameraView.hidden ? 'audit' : 'camera', true);
+      });
+    }
+    window.addEventListener('popstate', () => setView(isCameraPath() ? 'camera' : 'audit', false));
+  }
+
+  // ------------------------------------------------------------ 模型信息
+  async function loadHealth() {
+    try {
+      const r = await fetch('/api/health');
+      const j = await r.json();
+      $('#modelPill').textContent = `检测 ${j.detector} · 质量 ${j.grader}`;
+      $('#modelPill').title = `SAHI: ${j.sahi}`;
+    } catch (e) {
+      $('#modelPill').textContent = '模型状态未知';
+    }
   }
 
   async function loadTemplates() {
@@ -144,8 +204,10 @@
   }
 
   async function auditSample(s) {
-    setImage('/sample/' + encodeURIComponent(s.name), s.order_no || '识别中…');
+    S.previewAnnotated = false;
+    setImage('/sample/' + encodeURIComponent(s.name), s.order_no || s.name);
     S.batch = [];
+    S.batchIndex = -1;
     $('#batchCard').hidden = true;
     await runAudit({ sample: s.name });
   }
@@ -169,11 +231,21 @@
     });
   }
 
-  function postFile(file) {
+  function isNetworkFailure(err) {
+    return !navigator.onLine || !err || err.name === 'TypeError' ||
+      /failed to fetch|networkerror|load failed/i.test(String(err.message || err));
+  }
+
+  async function postFile(file) {
     const fd = new FormData();
     fd.append('file', file);
     fd.append('template', S.template);
-    return auditApi({ method: 'POST', body: fd });
+    fd.append('rectify', S.rectify ? '1' : '0');
+    fd.append('source', S.source);
+    const res = await fetch('/api/audit', { method: 'POST', body: fd });
+    const p = await res.json();
+    if (!res.ok || p.error) throw new Error(p.error || `HTTP ${res.status}`);
+    return p;
   }
 
   async function runAudit(body) {
@@ -184,6 +256,24 @@
         : await postFile(body.file);
       renderPayload(p);
     } catch (e) {
+      if (body.file && isNetworkFailure(e) && window.SigQueue) {
+        try {
+          await window.SigQueue.enqueue({
+            kind: 'job',
+            files: [body.file],
+            options: {
+              template: S.template, rectify: S.rectify, annotated: false,
+              source: S.source,
+            },
+          });
+          showLoading(false);
+          S.batch = [];
+          S.batchIndex = -1;
+          $('#batchCard').hidden = true;
+          toast('网络不可用：已保存到离线队列，联网后自动补传');
+          return;
+        } catch (qerr) { /* 队列也不可用时继续报原错误 */ }
+      }
       toast('审核失败：' + e.message);
       showLoading(false);
     }
@@ -267,6 +357,7 @@
 
     renderFlow(p);
     renderInfoCard(p);
+    renderInfoMatch(p);
     renderMetricsHover(p);
     renderOverlay();
     $('#zoomBtn').disabled = !p.annotated;
@@ -285,6 +376,7 @@
       list.appendChild(flowItem(i + 1, title, 'idle', '', null));
     });
     renderInfoCard(null);
+    renderInfoMatch(null);
     renderMetricsHover(null);
   }
 
@@ -321,7 +413,7 @@
   }
 
   function roleLabel(role) {
-    return ({ customer: '客户签收', driver: '司机签字', signature: '签名' })[role] || role;
+    return ({ customer: '客户签收', signature: '客户签收' })[role] || role;
   }
 
   function slotOutcome(slot) {
@@ -360,15 +452,78 @@
     return info.summary || '';
   }
 
+  function renderInfoMatch(p) {
+    const hint = $('#compareHint');
+    const summary = $('#compareSummary');
+    const list = $('#compareList');
+    if (!hint || !summary || !list) return;
+    list.innerHTML = '';
+    list.hidden = true;
+    const info = (p && p.info_match) || {};
+    if (!p || !info.status) {
+      hint.textContent = '等待审核';
+      summary.textContent = '审核后在此显示物流信息比对结果';
+      return;
+    }
+    const status = info.status;
+    const statusText = {
+      match: '一致', mismatch: '不一致', partial: '部分无法比对',
+      not_found: '未找到单号', no_order_no: '未识别到单号',
+      db_error: '数据库错误', disabled: '未启用',
+    }[status] || status;
+    const backend = info.backend === 'mysql' ? 'MySQL' : '本地物流库';
+    hint.textContent = `${backend} · ${statusText}`;
+    summary.textContent = info.summary || (status === 'disabled' ? '信息比对未启用' : info.reason || '');
+
+    const fields = Array.isArray(info.fields) ? info.fields : [];
+    if (!fields.length) return;
+    fields.forEach((field) => {
+      const row = document.createElement('div');
+      row.className = 'cmp-row';
+      const head = document.createElement('div');
+      head.className = 'cmp-head';
+      const label = document.createElement('span');
+      label.className = 'cmp-label';
+      label.textContent = field.label || field.key || '';
+      const state = document.createElement('span');
+      const fstatus = field.status || 'ignored';
+      const stateInfo = {
+        match: ['一致', 'pass'],
+        mismatch: ['不一致', 'fail'],
+        unverified: ['无法比对', 'manual'],
+        ignored: ['库中无值', ''],
+      }[fstatus] || [fstatus, ''];
+      state.className = 'sign-state ' + stateInfo[1];
+      state.textContent = stateInfo[0];
+      head.append(label, state);
+      const vals = document.createElement('div');
+      vals.className = 'cmp-vals';
+      const recognized = document.createElement('div');
+      recognized.className = 'cmp-val';
+      const rLabel = document.createElement('span'); rLabel.textContent = '识别';
+      const rValue = document.createElement('strong');
+      rValue.textContent = String(field.recognized || '').trim() || '未识别';
+      recognized.append(rLabel, rValue);
+      const database = document.createElement('div');
+      database.className = 'cmp-val';
+      const dLabel = document.createElement('span'); dLabel.textContent = '物流库';
+      const dValue = document.createElement('strong');
+      dValue.textContent = String(field.database || '').trim() || '库中无值';
+      database.append(dLabel, dValue);
+      vals.append(recognized, database);
+      row.append(head, vals);
+      list.appendChild(row);
+    });
+    list.hidden = false;
+  }
+
   function renderInfoCard(p) {
     const time = $('#infoTime');
     const company = $('#infoCompany');
     const orderNo = $('#infoOrderNo');
-    const driver = $('#infoDriver');
     const customer = $('#infoCustomer');
-    const driverState = $('#infoDriverState');
     const customerState = $('#infoCustomerState');
-    if (!time || !company || !orderNo || !driver || !customer) return;
+    if (!time || !company || !orderNo || !customer) return;
 
     const setState = (el, text) => {
       el.textContent = text;
@@ -378,9 +533,7 @@
       time.textContent = '—';
       company.textContent = '—';
       orderNo.textContent = '—';
-      driver.textContent = '—';
       customer.textContent = '—';
-      setState(driverState, '—');
       setState(customerState, '—');
       return;
     }
@@ -393,25 +546,19 @@
 
     const ms = p.multisign || {};
     let customerName = (p.sign_text && p.sign_text.customer) || '未识别';
-    let driverName = (p.sign_text && p.sign_text.driver) || '未识别';
     let customerLabel = '—';
-    let driverLabel = '—';
     if (ms.enabled) {
       const c = (ms.slots || []).find((s) => s.role === 'customer');
-      const d = (ms.slots || []).find((s) => s.role === 'driver');
       customerLabel = c ? slotOutcome(c) : '—';
-      driverLabel = d ? slotOutcome(d) : '—';
-      if (!d || !d.signed) driverName = '—';
+      if (c && c.text) customerName = c.text;
+      if (!c || !c.signed) customerName = '—';
     } else {
       const q = p.quality || {};
-      customerLabel = outcomeLabel(q.clarity, q.completeness);
-      driverName = '—';
+      customerLabel = (p.detections || []).length ? outcomeLabel(q.clarity, q.completeness) : '未签';
+      if (!p.detections || !p.detections.length) customerName = '未检测到签名';
     }
-    driver.textContent = driverName;
     customer.textContent = customerName;
-    driver.title = driverName;
     customer.title = customerName;
-    setState(driverState, driverLabel);
     setState(customerState, customerLabel);
   }
 
@@ -453,25 +600,20 @@
 
   function renderMetricsHover(p) {
     const customerEl = $('#customerMetrics');
-    const driverEl = $('#driverMetrics');
-    if (!customerEl || !driverEl) return;
+    if (!customerEl) return;
     if (!p) {
       paintMetricList(customerEl, null, '—');
-      paintMetricList(driverEl, null, '—');
       return;
     }
     const ms = p.multisign || {};
     if (ms.enabled) {
       const c = (ms.slots || []).find((s) => s.role === 'customer');
-      const d = (ms.slots || []).find((s) => s.role === 'driver');
       paintMetricList(customerEl, c && c.signed ? c.metrics : null, c && !c.signed ? '未签' : '—');
-      paintMetricList(driverEl, d && d.signed ? d.metrics : null, d && !d.signed ? '未签' : '—');
       return;
     }
     const q = p.quality || {};
     const signed = q.clarity !== 'skipped';
     paintMetricList(customerEl, signed ? q.metrics : null, signed ? '—' : '未签');
-    paintMetricList(driverEl, null, '未签');
   }
 
   function flowItem(idx, title, status, tip, ms) {
@@ -523,7 +665,10 @@
 
     const detStatus = dets.length ? 'pass' : 'fail';
     list.appendChild(flowItem(next(), '签名检测', detStatus,
-      detStatus === 'fail' ? '未检测到签名' : '', t.detect));
+      dets.length
+        ? `${dets.length} 个框 · 最高（校准） ${Number(p.best_score || 0).toFixed(2)} · ${p.model && p.model.sliced ? 'SAHI 切片' : '整图推理'}${p.model && p.model.enhanced ? ' · 图像增强' : ''}`
+        : '未检测到签名',
+      t.detect));
 
     const ms = p.multisign || {};
     if (!ms.enabled) {
@@ -542,7 +687,7 @@
       }
       const parts = (ms.slots || []).map((s) => `${s.role_label || roleLabel(s.role)} ${slotOutcome(s)}`);
       if ((ms.extras || []).length) parts.push(`额外签名 ${ms.extras.length}`);
-      list.appendChild(flowItem(next(), '多方会签', mStatus, parts.join(' · '), ms.elapsed_ms));
+      list.appendChild(flowItem(next(), '客户签收栏位', mStatus, parts.join(' · '), ms.elapsed_ms));
     }
 
     const qStatus = qualityStatus(q);
@@ -561,16 +706,103 @@
     }
   }
 
+  function qualityItem(name, status, conf, hint, prob) {
+    const wrap = document.createElement('div');
+    wrap.className = 'q-item';
+    const head = document.createElement('div');
+    head.className = 'q-head';
+    const n = document.createElement('span');
+    n.className = 'q-name';
+    n.textContent = name;
+    const v = document.createElement('span');
+    v.className = 'q-val';
+    v.textContent = `${STATUS_TEXT[status] || status} · 置信度 ${pct(conf)}%` +
+      (prob != null ? ` · P=${pct(prob)}%` : '');
+    v.title = hint || '';
+    head.append(n, v);
+    const bar = document.createElement('div');
+    bar.className = 'bar ' + (status === 'pass' ? 'pass' : status === 'fail' ? 'fail' : 'uncertain');
+    const fill = document.createElement('i');
+    bar.appendChild(fill);
+    wrap.append(head, bar);
+    requestAnimationFrame(() => { fill.style.width = pct(conf) + '%'; });
+    return wrap;
+  }
+
+  function renderQuality(p) {
+    const q = p.quality || {};
+    $('#graderName').textContent = q.grader || '';
+    const box = $('#qualityList');
+    box.innerHTML = '';
+    const pc = q.probs && q.probs.clear != null ? q.probs.clear : null;
+    const pk = q.probs && q.probs.complete != null ? q.probs.complete : null;
+    box.appendChild(qualityItem('清晰度', q.clarity || 'skipped', q.clarity_conf,
+      pc != null ? `P(清晰) = ${pct(pc)}%` : '', pc));
+    box.appendChild(qualityItem('完整性', q.completeness || 'skipped', q.completeness_conf,
+      pk != null ? `P(完整) = ${pct(pk)}%` : '', pk));
+  }
+
+  function renderMetrics(p) {
+    const m = (p.quality && p.quality.metrics) || {};
+    const rows = [
+      ['拉普拉斯方差', m.lap_var, 1],
+      ['笔画填充率', m.fill_ratio, 4],
+      ['最大连通域占比', m.largest_cc_ratio, 3],
+      ['碎连通域数量', m.small_cc_count, 0],
+      ['平均笔画宽度', m.stroke_width, 2],
+      ['墨迹占比', m.ink_ratio, 4],
+    ];
+    const grid = $('#metricsGrid');
+    grid.innerHTML = '';
+    for (const [k, v, dec] of rows) {
+      const d = document.createElement('div');
+      d.className = 'metric';
+      const kk = document.createElement('div');
+      kk.className = 'm-k';
+      kk.textContent = k;
+      const vv = document.createElement('div');
+      vv.className = 'm-v';
+      vv.textContent = v == null ? '—' : (dec ? Number(v).toFixed(dec) : String(v));
+      d.append(kk, vv);
+      grid.appendChild(d);
+    }
+  }
+
+  function renderJson(p) {
+    const clone = Object.assign({}, p);
+    delete clone.annotated;
+    delete clone.gt;
+    if (clone.image) clone.image = Object.assign({}, clone.image, { url: undefined });
+    $('#jsonView').textContent = JSON.stringify(clone, null, 2);
+  }
+
+  // ------------------------------------------------------------ 叠加层
   function renderOverlay() {
     const ov = $('#overlay');
     ov.innerHTML = '';
+    if (S.previewAnnotated) return;
     const p = S.payload;
     const img = $('#viewImg');
     if (!p || !p.image || !img.naturalWidth) return;
     const W = img.naturalWidth;
     const H = img.naturalHeight;
 
-    if (S.showSlot && p.slot && p.slot.rect) {
+    const multiSlots = (p.multisign && p.multisign.enabled && p.multisign.slots) || [];
+    if (S.showSlot && multiSlots.length) {
+      multiSlots.forEach((s) => {
+        if (!s.rect) return;
+        const [x1, y1, x2, y2] = s.rect;
+        const box = document.createElement('div');
+        box.className = 'slot-box';
+        place(box, x1, y1, x2, y2, W, H);
+        const label = document.createElement('div');
+        label.className = 'box-label slot-label';
+        label.textContent = `签名栏 · ${roleLabel(s.role)}`;
+        label.style.left = pctPos(x1, W);
+        label.style.top = pctPos(y1, H);
+        ov.append(box, label);
+      });
+    } else if (S.showSlot && p.slot && p.slot.rect) {
       const [x1, y1, x2, y2] = p.slot.rect;
       const box = document.createElement('div');
       box.className = 'slot-box';
@@ -661,7 +893,8 @@
       row.addEventListener('click', () => {
         if (!item.payload) return;
         S.batchIndex = i;
-        setImage(item.url, item.order_no || '识别中…');
+        S.previewAnnotated = !!item.annotatedPreview;
+        setImage(item.url, item.order_no || item.name || '识别中…');
         renderPayload(item.payload);
         renderBatch();
       });
@@ -671,47 +904,169 @@
 
   async function handleFiles(fileList) {
     const files = Array.from(fileList).filter((f) =>
-      (f.type && f.type.startsWith('image/')) || /\.(jpe?g|png|bmp|webp|tiff?)$/i.test(f.name));
-    if (!files.length) { toast('请选择图片文件'); return; }
+      (f.type && f.type.startsWith('image/')) || isPdfName(f.name) ||
+      /\.(jpe?g|png|bmp|webp|tiff?)$/i.test(f.name));
+    if (!files.length) { toast('请选择图片或 PDF 文件'); return; }
 
-    if (files.length === 1) {
+    if (files.length === 1 && !isPdfName(files[0].name)) {
       const f = files[0];
       S.batch = [];
       S.batchIndex = -1;
       $('#batchCard').hidden = true;
-      setImage(URL.createObjectURL(f), '识别中…');
+      S.previewAnnotated = false;
+      setImage(URL.createObjectURL(f), f.name);
       await runAudit({ file: f });
       return;
     }
 
+    const anyPdf = files.some((f) => isPdfName(f.name));
     S.batch = files.map((f) => ({
-      file: f, url: URL.createObjectURL(f), status: 'idle', payload: null, order_no: '',
+      file: f,
+      name: f.name,
+      url: isPdfName(f.name) ? '' : URL.createObjectURL(f),
+      status: 'idle',
+      payload: null,
+      order_no: '',
+      annotatedPreview: false,
     }));
     S.batchIndex = -1;
     $('#batchCard').hidden = false;
     renderBatch();
-    for (let i = 0; i < S.batch.length; i++) {
-      const item = S.batch[i];
-      item.status = 'running';
+    if (!window.SigQueue) {
+      toast('此浏览器不支持离线队列，无法启动批处理');
+      S.batch.forEach((b) => { b.status = 'error'; });
       renderBatch();
-      try {
-        const p = await postFile(item.file);
-        item.payload = p;
-        item.order_no = p.order_no || '';
-        item.status = p.verdict;
-        S.batchIndex = i;
-        setImage(item.url, item.order_no || '未识别单号');
-        renderPayload(p);
-      } catch (e) {
-        item.status = 'error';
-        toast(`${item.order_no || '回单'}：${e.message}`);
-      }
-      renderBatch();
+      return;
     }
+    try {
+      await window.SigQueue.enqueue({
+        kind: 'job',
+        files,
+        options: {
+          template: S.template,
+          rectify: S.rectify,
+          // 图片批次用原始图做预览，不需要 annotated；含 PDF 时按页生成标注预览
+          annotated: anyPdf,
+          source: S.source,
+        },
+      });
+      toast(navigator.onLine ? '已提交后台批处理，完成后自动显示结果'
+        : '网络不可用：已保存到离线队列，联网后自动补传');
+    } catch (e) {
+      S.batch.forEach((b) => { b.status = 'error'; });
+      renderBatch();
+      toast('提交批处理失败：' + e.message);
+    }
+  }
+
+  // ------------------------------------------------------------ 离线队列结果
+  function bindQueue() {
+    if (!window.SigQueue) return;
+    window.SigQueue.onResult((item, payload) => {
+      if (!item || item.kind !== 'job') return;
+      try {
+        if (payload && payload.results) {
+          applyQueuedJob(item, payload);
+        } else if (payload && payload.verdict) {
+          // 摄像头/单张离线任务
+          const files = item.files || [];
+          const f = files[0];
+          const url = f && !isPdfName(f.name) && f.blob ? URL.createObjectURL(f.blob) : (payload.annotated || '');
+          S.previewAnnotated = false;
+          S.batch = [];
+          S.batchIndex = -1;
+          $('#batchCard').hidden = true;
+          if (url) setImage(url, payload.image && payload.image.name ? payload.image.name : 'upload');
+          renderPayload(payload);
+          toast('离线队列补传完成');
+        }
+      } catch (e) {
+        toast('离线结果渲染失败：' + e.message);
+      }
+    });
+    window.SigQueue.onError((item, err) => {
+      toast('离线任务失败：' + (err.message || err));
+    });
+    window.addEventListener('sigqueue:progress', (e) => {
+      const d = e.detail || {};
+      if (S.batch.some((b) => b.status === 'idle' || b.status === 'running') && d.total) {
+        $('#batchHint').textContent = d.status === 'running'
+          ? `后台处理中 ${d.processed}/${d.total}` : '后台排队中';
+      }
+    });
+    window.SigQueue.start();
+  }
+
+  function applyQueuedJob(item, state) {
+    const results = state.results || [];
+    if (!results.length) {
+      toast('离线任务没有返回结果');
+      return;
+    }
+    const files = item.files || [];
+    const urls = new Map();
+    for (const f of files) {
+      if (f && f.blob && !isPdfName(f.name)) urls.set(f.name, URL.createObjectURL(f.blob));
+    }
+    const items = results.map((p) => {
+      const name = (p.image && p.image.name) || '回单';
+      const raw = urls.get(name);
+      if (!raw) p._previewAnnotated = true;
+      return {
+        name,
+        url: raw || p.annotated || '',
+        payload: p,
+        status: p.verdict || 'manual',
+        annotatedPreview: !raw,
+      };
+    });
+    const single = items.length === 1 && files.length === 1;
+    if (single) {
+      S.batch = [];
+      S.batchIndex = -1;
+      $('#batchCard').hidden = true;
+      S.previewAnnotated = items[0].annotatedPreview;
+      if (items[0].url) setImage(items[0].url, items[0].name);
+      renderPayload(items[0].payload);
+      toast('离线队列补传完成');
+      return;
+    }
+    S.batch = items;
+    S.batchIndex = 0;
+    $('#batchCard').hidden = false;
+    renderBatch();
+    const first = S.batch[0];
+    if (first) {
+      S.previewAnnotated = !!first.annotatedPreview;
+      if (first.url) setImage(first.url, first.name);
+      renderPayload(first.payload);
+    }
+    toast(`离线队列补传完成：${items.length} 页`);
   }
 
   function bind() {
     $('#themeBtn').addEventListener('click', toggleTheme);
+
+    const sourceSel = $('#sourceSel');
+    if (sourceSel) {
+      S.source = sourceSel.value || 'phone';
+      const applySource = () => {
+        S.source = sourceSel.value || 'phone';
+        const auto = S.source === 'phone' || S.source === 'overhead';
+        const rect = $('#autoRectify');
+        if (rect) rect.checked = auto;
+        S.rectify = !!auto;
+        const hint = $('#sourceHint');
+        if (hint) hint.textContent = SOURCE_HINT[S.source] || '';
+      };
+      sourceSel.addEventListener('change', applySource);
+      const rect = $('#autoRectify');
+      if (rect) {
+        rect.addEventListener('change', () => { S.rectify = rect.checked; });
+      }
+      // 初始化默认值（手机拍照 → 自动校正）
+      applySource();
+    }
 
     const fileInput = $('#fileInput');
     const dropzone = $('#dropzone');
@@ -777,7 +1132,11 @@
     // ?still=1 关闭所有动效（用于截图/录屏，避免抓到过渡中间态）
     if (new URLSearchParams(location.search).has('still')) document.documentElement.classList.add('still');
     initTheme();
+    setView(isCameraPath() ? 'camera' : 'audit', false);
     bind();
+    bindViewSwitch();
+    bindQueue();
+    loadHealth();
     renderWaiting();
     window.addEventListener('resize', alignColumns);
     window.addEventListener('load', alignColumns);

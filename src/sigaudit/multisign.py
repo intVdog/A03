@@ -34,6 +34,24 @@ from .schema import (
 )
 
 
+def filter_boxes_in_slots(
+    detections: Sequence[Detection],
+    slots: Sequence[tuple[float, float, float, float]],
+    min_overlap: float = 0.5,
+) -> list[Detection]:
+    """移除落在指定签名栏内的检测框（用于屏蔽未启用角色，如司机栏）。"""
+    if not slots or not detections:
+        return list(detections)
+    return [
+        det for det in detections
+        if not any(
+            point_in_box(det.center, slot)
+            or box_overlap_ratio(det.box, slot) >= min_overlap
+            for slot in slots
+        )
+    ]
+
+
 class MultiSignValidator:
     """多签名栏核验器（模板驱动，复用现有质量评分器）。"""
 
@@ -44,7 +62,6 @@ class MultiSignValidator:
         min_overlap: float = 0.5,
         require_center: bool = True,
         relaxed_position: bool = True,
-        position_on_base: bool = False,
     ) -> None:
         self.store = store
         self.margin = margin
@@ -53,9 +70,6 @@ class MultiSignValidator:
         # 多签模式默认不做严格位置门控：栏位只用于区分客户/司机角色，
         # 签名稍微偏移仍可归到最近的空栏；空白位置/重复签名另有判据。
         self.relaxed_position = relaxed_position
-        # 位置重叠默认按外扩后的栏位计算（实时取景用）。静态上传需要按
-        # 表单里实际印刷的签收框计算 50% 重叠，避免 margin 把偏移放宽。
-        self.position_on_base = position_on_base
 
     def is_multi(self, template: str | None) -> bool:
         return self.store.is_multi(template)
@@ -138,6 +152,8 @@ class MultiSignValidator:
         grader: Any,
         pad_ratios=None,
         enhanced: bool = False,
+        active_roles: Sequence[str] | None = None,
+        ignore_unmatched: bool = False,
     ) -> MultiSignResult:
         """执行多签核验。shape = (h, w)。"""
         t0 = time.perf_counter()
@@ -147,6 +163,17 @@ class MultiSignValidator:
             return MultiSignResult(
                 enabled=False, elapsed_ms=(time.perf_counter() - t0) * 1000.0
             )
+        allowed = set(active_roles) if active_roles else None
+        if allowed is not None:
+            inactive_rects = [m["rect"] for m in metas if m["role"] not in allowed]
+            metas = [m for m in metas if m["role"] in allowed]
+            if inactive_rects:
+                detections = filter_boxes_in_slots(
+                    detections, inactive_rects, self.min_overlap)
+            if not metas:
+                return MultiSignResult(
+                    enabled=False, elapsed_ms=(time.perf_counter() - t0) * 1000.0
+                )
 
         expanded = [_expand(m["rect"], self.margin, w, h) for m in metas]
         slot_to_det, slot_overlaps, unmatched = self._assign(
@@ -167,10 +194,7 @@ class MultiSignValidator:
             if di is not None:
                 det = detections[di]
                 slot.signed = True
-                if self.position_on_base:
-                    slot.overlap = float(box_overlap_ratio(det.box, meta["rect"]))
-                else:
-                    slot.overlap = float(slot_overlaps.get(si, 0.0))
+                slot.overlap = float(slot_overlaps.get(si, 0.0))
                 # 多签模式不再走独立的 stage2 位置阶段，但栏位匹配仍要求
                 # "签名框至少 50% 落在该栏位内"；不足 50% 视为不匹配。
                 slot.position_ok = slot.overlap >= self.min_overlap
@@ -184,7 +208,7 @@ class MultiSignValidator:
             slots.append(slot)
 
         extras: list[ExtraSignature] = []
-        for det in unmatched:
+        for det in ([] if ignore_unmatched else unmatched):
             hit: tuple[int, float] | None = None
             for si, rect in enumerate(expanded):
                 if point_in_box(det.center, rect):
@@ -249,8 +273,7 @@ def select_multi_template(
         if not store.is_multi(name):
             continue
         # dual_sign 是旧的宽松通用模板，自动模式不使用；只在显式指定时生效。
-        # camera_* 是下半部分实时取景专用模板，坐标不是整页坐标，也不参与整页自动选择。
-        if name == "dual_sign" or name.startswith("camera_"):
+        if name == "dual_sign":
             continue
         tname, metas = store.get_slot_meta(name, w, h)
         if not tname or not metas:
@@ -267,4 +290,4 @@ def select_multi_template(
     return best_name
 
 
-__all__ = ["MultiSignValidator", "select_multi_template"]
+__all__ = ["MultiSignValidator", "filter_boxes_in_slots", "select_multi_template"]

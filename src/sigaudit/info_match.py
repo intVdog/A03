@@ -1,8 +1,11 @@
 """回单识别字段与 MySQL 物流信息库的比对。"""
 from __future__ import annotations
 
+import json
 import re
+import threading
 import time
+from pathlib import Path
 from typing import Any
 
 from .config import DatabaseConfig
@@ -11,7 +14,6 @@ FIELD_LABELS = [
     ("company", "公司"),
     ("order_no", "单号"),
     ("order_time", "时间"),
-    ("driver_name", "司机名"),
     ("customer_name", "客户名"),
 ]
 
@@ -33,7 +35,7 @@ def _date_part(value: Any) -> str:
 
 
 def _same(key: str, a: Any, b: Any) -> bool:
-    if key in ("customer_name", "driver_name"):
+    if key == "customer_name":
         return _norm_name(a) == _norm_name(b)
     if key == "order_time":
         return _date_part(a) == _date_part(b) and bool(_date_part(a))
@@ -60,7 +62,79 @@ def _field_row(key: str, label: str, recognized: Any, database: Any) -> dict[str
     }
 
 
+_LOCAL_CACHE_LOCK = threading.Lock()
+_LOCAL_CACHE: dict[str, tuple[int, dict[str, dict[str, Any]]]] = {}
+_LOCAL_WRITE_LOCK = threading.Lock()
+
+
+def ensure_local_record(record: dict[str, Any], cfg: DatabaseConfig) -> bool:
+    """向本地物流库追加一条新订单；已存在时不覆盖。"""
+    if not cfg.enabled or str(cfg.backend or "local").strip().lower() != "local":
+        return False
+    order_no = str(record.get("order_no") or "").strip()
+    if not order_no:
+        return False
+    key = _norm_text(order_no).upper()
+    path = Path(cfg.path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _LOCAL_WRITE_LOCK:
+        existing: set[str] = set()
+        if path.is_file():
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:  # noqa: BLE001
+                    continue
+                existing.add(_norm_text(rec.get("order_no")).upper())
+        if key in existing:
+            return False
+        row = {
+            "order_no": order_no,
+            "company": str(record.get("company") or "").strip(),
+            "order_time": str(record.get("order_time") or "").strip(),
+            "customer_name": str(record.get("customer_name") or "").strip(),
+        }
+        with path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    with _LOCAL_CACHE_LOCK:
+        _LOCAL_CACHE.pop(str(path), None)
+    return True
+
+
+def _local_record(order_no: str, cfg: DatabaseConfig) -> dict[str, Any] | None:
+    path = Path(cfg.path)
+    if not path.is_file():
+        raise FileNotFoundError(f"本地物流库不存在: {path}")
+    mtime = path.stat().st_mtime_ns
+    with _LOCAL_CACHE_LOCK:
+        cached = _LOCAL_CACHE.get(str(path))
+        if cached is not None and cached[0] == mtime:
+            records = cached[1]
+        else:
+            records = {}
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:  # noqa: BLE001
+                    continue
+                key = _norm_text(rec.get("order_no")).upper()
+                if key:
+                    records[key] = rec
+            _LOCAL_CACHE[str(path)] = (mtime, records)
+    return records.get(_norm_text(order_no).upper())
+
+
 def _fetch_record(order_no: str, cfg: DatabaseConfig) -> dict[str, Any] | None:
+    backend = str(cfg.backend or "local").strip().lower()
+    if backend == "local":
+        return _local_record(order_no, cfg)
+    if backend != "mysql":
+        raise ValueError(f"不支持的 database.backend: {cfg.backend}")
+
     import pymysql
 
     connection = pymysql.connect(
@@ -81,7 +155,7 @@ def _fetch_record(order_no: str, cfg: DatabaseConfig) -> dict[str, Any] | None:
             cursor.execute(
                 f"SELECT company, order_no, "
                 f"DATE_FORMAT(order_time, '%%Y-%%m-%%d %%H:%%i:%%s') AS order_time, "
-                f"driver_name, customer_name FROM `{table}` WHERE order_no=%s LIMIT 1",
+                f"customer_name FROM `{table}` WHERE order_no=%s LIMIT 1",
                 (order_no,),
             )
             return cursor.fetchone()
@@ -93,6 +167,7 @@ def match_info(recognized: dict[str, Any], cfg: DatabaseConfig) -> dict[str, Any
     t0 = time.perf_counter()
     base = {
         "enabled": bool(cfg.enabled),
+        "backend": str(cfg.backend or "local"),
         "order_no": str(recognized.get("order_no") or ""),
         "record": None,
         "fields": [],

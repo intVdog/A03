@@ -49,7 +49,7 @@ class Stage1Result:
     model: str = ""
     sliced: bool = False
     fallback: bool = False  # 是否触发"低置信度二次切片"兜底
-    enhanced: bool = False  # 是否做了低光增强或灰度/最大通道增强兜底
+    enhanced: bool = False  # 是否做了低光增强 / 曝光增强 / 灰度兜底
     # 多帧合成时使用：综合置信度（例如三帧平均），不覆盖检测框自身的逐帧分数
     score_override: float | None = None
     raw_score_override: float | None = None
@@ -146,14 +146,14 @@ class SlotResult:
     """多方会签中的一个签名栏位结果。"""
 
     index: int = 0
-    role: str = "signature"        # customer | driver | signature | 自定义角色
+    role: str = "signature"
     role_label: str = "签名"
     required: bool = True
-    rect: tuple | None = None      # 栏位像素矩形
+    rect: tuple | None = None
     signed: bool = False
     position_ok: bool | None = None
     overlap: float = 0.0
-    box: tuple | None = None       # 分配给该栏位的检测框
+    box: tuple | None = None
     det_score: float = 0.0
     quality: Stage3Result = field(default_factory=Stage3Result)
     reason: str = ""
@@ -178,7 +178,7 @@ class ExtraSignature:
 
     box: tuple | None = None
     score: float = 0.0
-    kind: str = "out_of_slot"      # duplicate | out_of_slot
+    kind: str = "out_of_slot"
     slot_index: int | None = None
     reason: str = ""
 
@@ -302,11 +302,7 @@ class AuditResult:
             "missing_roles": ";".join(self.multisign.missing_roles),
             "slot_mismatch_roles": ";".join(self.multisign.slot_mismatch_roles),
             "quality_fail_roles": ";".join(self.multisign.quality_fail_roles),
-            "slot_states": "|".join(
-                f"{s.role}:{'signed' if s.signed else 'unsigned'}" for s in self.multisign.slots
-            ),
             "customer_name": self.sign_text.get("customer", ""),
-            "driver_name": self.sign_text.get("driver", ""),
             "info_match": self.info_match.get("status", ""),
             "position": self.stage2.status,
             "overlap": round(self.stage2.overlap, 4),

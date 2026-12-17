@@ -31,12 +31,6 @@ class DetectorConfig:
     sahi_min_side: int = 6000       # auto 模式下启用切片的最长边阈值
     fallback_below: float = 0.5     # 整图置信度低于此值时补一次切片推理
     enhance_below: float = 0.75     # 原始置信度低于此值时再试灰度/最大通道（手写拍照兜底）
-    # 彩色图完全零检测时的兜底：红色/彩色笔迹在灰度通道下往往更明显。
-    # 为避免空白单据误检，只有最高分达到 empty_top，或至少 2 个框达到
-    # empty_two 时才采纳灰度结果。
-    empty_fallback: bool = True
-    empty_top: float = 0.60
-    empty_two: float = 0.50
     calibration: str | None = "configs/detector_calibration.json"  # Platt 置信度校准
     slice_wh: list[int] | None = field(default_factory=lambda: [512, 512])
     overlap: float = 0.35
@@ -62,9 +56,6 @@ class PositionConfig:
     min_overlap: float = 0.5
     require_center: bool = True
     auto_min_iou: float = 0.9     # template=auto 时，版式候选与模板的最小 IoU
-    # 实时摄像头双签场景：直接用检测到的两个手写签名框作为参考位置（自动贴框）。
-    # 静态上传不使用；关闭后实时也回退到模板/参考跟踪。
-    auto_slots_from_detections: bool = True
     layout: dict[str, Any] = field(default_factory=dict)
 
     def resolved(self) -> "PositionConfig":
@@ -114,30 +105,6 @@ class ProvenanceConfig:
 
 
 @dataclass
-class CameraConfig:
-    """实时摄像头取景参数。
-
-    实时画面只覆盖回单下半部分，不能用整页模板坐标；这里指定专用的
-    下半部分双签模板名（见 configs/templates.yaml 的 camera_* 模板）。
-    """
-
-    dual_template: str = "camera_lower_dual"
-    # 预检是否必须先看到签名才允许开始滚动采样。两签场景下设为 false，
-    # 让“两栏都未签/缺签”也能进入多签判定并给出不合格原因。
-    precheck_require_signature: bool = False
-    # 实时画面只拍回单下半部分：用纸张四角做透视校正，再按下半部分模板
-    # （宽度 / 高度，A4 下半约为 1.414）定位签收栏。
-    use_document_quad: bool = True
-    lower_half_aspect: float = 1.4142
-    # 实时参考画面：在浏览器里锁定一帧后保存；之后用特征匹配跟踪该回单。
-    reference_image: str = "configs/camera_reference.jpg"
-
-    def resolved(self) -> "CameraConfig":
-        self.reference_image = _expand(self.reference_image)
-        return self
-
-
-@dataclass
 class OCRConfig:
     """文字识别配置；默认用 Qwen3-VL-Plus，缺少 API Key 时回退本地 RapidOCR。"""
 
@@ -154,8 +121,11 @@ class OCRConfig:
 
 @dataclass
 class DatabaseConfig:
-    """物流信息库配置；没有 MySQL 时默认关闭。"""
-    enabled: bool = False
+    """物流信息比对配置：本地 JSONL 或 MySQL。"""
+
+    enabled: bool = True
+    backend: str = "local"
+    path: str = "data/logistics_info.jsonl"
     host: str = "127.0.0.1"
     port: int = 3306
     user: str = "root"
@@ -163,6 +133,10 @@ class DatabaseConfig:
     name: str = "logistics"
     table: str = "logistics_info"
     connect_timeout: int = 3
+
+    def resolved(self) -> "DatabaseConfig":
+        self.path = _expand(self.path)
+        return self
 
 
 @dataclass
@@ -174,9 +148,10 @@ class PipelineConfig:
     provenance: ProvenanceConfig = field(default_factory=ProvenanceConfig)
     llm: LLMConfig = field(default_factory=LLMConfig)
     decision: DecisionPolicy = field(default_factory=DecisionPolicy)
-    camera: CameraConfig = field(default_factory=CameraConfig)
     database: DatabaseConfig = field(default_factory=DatabaseConfig)
     ocr: OCRConfig = field(default_factory=OCRConfig)
+    # 审核角色：当前产品只审核客户签收和防伪码，司机签字不输出/不参与判定。
+    active_roles: list[str] = field(default_factory=lambda: ["customer"])
     out_dir: str = "outputs"
 
     @classmethod
@@ -199,8 +174,8 @@ class PipelineConfig:
             provenance=pick(ProvenanceConfig, raw.get("provenance")).resolved(),
             llm=pick(LLMConfig, raw.get("llm")),
             decision=DecisionPolicy.from_dict(raw.get("decision")),
-            camera=pick(CameraConfig, raw.get("camera")).resolved(),
-            database=pick(DatabaseConfig, raw.get("database")),
+            database=pick(DatabaseConfig, raw.get("database")).resolved(),
             ocr=pick(OCRConfig, raw.get("ocr")),
+            active_roles=list(raw.get("active_roles", ["customer"]) or []),
             out_dir=raw.get("out_dir", "outputs"),
         )

@@ -20,18 +20,19 @@ import cv2
 import numpy as np
 
 from .calibration import calibrate_score, load_calibrator
-from .camera_align import ReferenceTracker
 from .capture import (find_document_quad, image_checks,
-                      map_box_to_source, map_result_to_source, warp_document)
+                      map_result_to_source, warp_document)
 from .classifier import QualityGrader
 from .config import PipelineConfig
 from .decision import DecisionMaker, derive_category
 from .detector import SignatureDetector, _load_image
 from .enhance import LowLightEnhancer
-from .position import PositionValidator
+from .position import PositionValidator, point_in_box
 from .llm import LLMReviewer
-from .multisign import MultiSignValidator, select_multi_template
-from .provenance import ProvenanceChecker, probe_qr
+from .multisign import (MultiSignValidator, filter_boxes_in_slots,
+                        select_multi_template)
+from .provenance import (ProvenanceChecker, detect_qr_geometry, probe_qr,
+                         render_qr)
 from .schema import AuditResult, ProvenanceResult, Stage2Result
 from .utils import annotate, imread_unicode, imwrite_unicode, summarize, write_csv
 
@@ -76,12 +77,9 @@ class SignatureAuditPipeline:
         self._position = position
         self._position_layout = None
         self._position_none = None
-        self._position_template = None
         self._grader = grader
         self._provenance = None
         self._llm = None
-        self._ref_tracker = None
-        self._ref_key: tuple | None = None
         # 置信度校准：检测分数已校准，决策阈值仍以原始模型分数配置，
         # 这里把阈值映射到校准空间，保证"低置信转人工"的判定点不变。
         self._calibrator = load_calibrator(self.cfg.detector.calibration)
@@ -111,9 +109,6 @@ class SignatureAuditPipeline:
                 sahi_min_side=d.sahi_min_side,
                 fallback_below=d.fallback_below,
                 enhance_below=d.enhance_below,
-                empty_fallback=d.empty_fallback,
-                empty_top=d.empty_top,
-                empty_two=d.empty_two,
                 calibration=d.calibration,
                 slice_wh=tuple(d.slice_wh) if d.slice_wh else None,  # type: ignore[arg-type]
                 overlap=d.overlap,
@@ -151,12 +146,6 @@ class SignatureAuditPipeline:
         """按请求临时切换位置校验方式（摄像头特写模式用 layout）。"""
         if not method or method == self.position.method:
             return self.position
-        if method == "template":
-            if self.position.method == "template":
-                return self.position
-            if self._position_template is None:
-                self._position_template = self._build_position("template")
-            return self._position_template
         if method == "layout":
             if self._position_layout is None:
                 self._position_layout = self._build_position("layout")
@@ -207,177 +196,19 @@ class SignatureAuditPipeline:
     def decision(self) -> DecisionMaker:
         return self._decision
 
-    def invalidate_reference(self) -> None:
-        """参考画面更新后丢弃缓存的特征，下一次相机帧重新加载。"""
-        self._ref_tracker = None
-        self._ref_key = None
+    @staticmethod
+    def _normalize_enhance_mode(value: str | None) -> str:
+        raw = str(value or "").strip().lower()
+        raw = {"1": "always", "true": "always", "yes": "always", "on": "always",
+               "0": "off", "false": "off", "no": "off"}.get(raw, raw)
+        return raw if raw in ("auto", "always", "off") else ""
 
-    def _reference_tracker(self) -> ReferenceTracker | None:
-        path = Path(self.cfg.camera.reference_image)
-        meta = path.with_suffix(".json")
-        if not path.is_file() or not meta.is_file():
-            self._ref_tracker = None
-            self._ref_key = None
-            return None
-        try:
-            key = (str(path), path.stat().st_mtime_ns, path.stat().st_size,
-                   meta.stat().st_mtime_ns, meta.stat().st_size)
-        except OSError:
-            return None
-        if key != self._ref_key:
-            try:
-                self._ref_tracker = ReferenceTracker(path, meta)
-            except Exception:  # noqa: BLE001
-                self._ref_tracker = None
-            self._ref_key = key
-        return self._ref_tracker
-
-    def _map_camera_template(
-        self,
-        template: str,
-        image: np.ndarray,
-        position: PositionValidator,
-    ) -> tuple[str, dict | None]:
-        """把下半部分模板映射到当前帧的源坐标，供实时检测直接使用。
-
-        实时取景只拍回单下半部分，且纸张在画面中的位置/透视会变化。
-        camera_* 模板坐标按“校正后的下半部分”定义；这里用纸张四角求出
-        源图→下半部分的单应矩阵，把模板栏位反向映射回源图坐标，这样
-        检测、防伪码和叠加层仍然全部使用原始摄像头帧，不改变它们的行为。
-        """
-        if position.method != "template" or template.endswith("__live"):
-            return template, None
-        store = position.template_checker.store
-        if template not in store.templates:
-            return template, None
-
-        # 优先用参考画面做特征匹配：回单被挪动/缩放/旋转时参考框一起跟随。
-        tracker = self._reference_tracker()
-        if tracker is not None:
-            matched = tracker.map_to_frame(image)
-            if matched is not None and matched.get("slots"):
-                live_name = template + "__live"
-                slots = matched["slots"]
-                store.set_template(
-                    live_name,
-                    [s["rect"] for s in slots],
-                    roles=[s["role"] for s in slots],
-                    required=[s["required"] for s in slots],
-                )
-                info = {
-                    "method": matched.get("method", "reference"),
-                    "inliers": matched.get("inliers"),
-                    "matches": matched.get("matches"),
-                }
-                return live_name, info
-
-        doc = find_document_quad(image)
-        if doc is None:
-            return template, None
-        _, _homography, winfo = warp_document(
-            image, doc.quad, aspect=self.cfg.camera.lower_half_aspect)
-        inv = winfo.get("_inv")
-        if inv is None:
-            return template, None
-
-        h, w = image.shape[:2]
-        warp_w, warp_h = int(winfo["width"]), int(winfo["height"])
-        mapped: list[tuple[float, float, float, float]] = []
-        for rect in store.templates[template]:
-            x1, y1, x2, y2 = rect
-            box = (x1 * warp_w, y1 * warp_h, x2 * warp_w, y2 * warp_h)
-            src = map_box_to_source(box, inv, (h, w))
-            mapped.append((src[0] / w, src[1] / h, src[2] / w, src[3] / h))
-
-        live_name = template + "__live"
-        store.set_template(
-            live_name, mapped,
-            roles=store.roles.get(template),
-            required=store.required.get(template),
-        )
-        info = {
-            "quad": winfo.get("quad"),
-            "area_ratio": round(float(doc.area_ratio), 4),
-            "source": {"width": w, "height": h},
-            "rectified": {"width": warp_w, "height": warp_h},
-        }
-        return live_name, info
-
-    def _auto_slot_template_for_detections(
-        self,
-        template: str | None,
-        position: PositionValidator,
-        detections: Sequence,
-        image: np.ndarray,
-    ) -> str | None:
-        """双签时直接用检测到的两个签名框作为参考栏位（自动贴框）。
-
-        左框归司机、右框归客户，按检测框外扩一点后写入一个临时多栏模板。
-        仅当恰好检出两个签名、左右分离明显、且 base 模板角色是
-        customer/driver 时启用；其余情况回退到原有的模板/参考跟踪逻辑。
-        """
-        if position.method != "template" or len(detections) != 2:
-            return None
-        h, w = image.shape[:2]
-        if h <= 0 or w <= 0:
-            return None
-        left, right = sorted(detections, key=lambda det: det.center[0])
-        if right.center[0] - left.center[0] < w * 0.08:
-            return None
-
-        store = position.template_checker.store
-        base = (template if template and template in store.templates
-                and not template.endswith("__live") else None)
-        if base is None:
-            base = self.cfg.camera.dual_template
-        if base not in store.templates:
-            return None
-        roles = list(store.roles.get(base) or [])
-        required = list(store.required.get(base) or [])
-        if sorted(roles) != ["customer", "driver"]:
-            return None
-        if len(required) != len(roles):
-            required = [True] * len(roles)
-
-        role_boxes = {"driver": left.box, "customer": right.box}
-
-        def _padded(box):
-            x1, y1, x2, y2 = box
-            bw = max(1.0, float(x2 - x1))
-            bh = max(1.0, float(y2 - y1))
-            px, py = bw * 0.15, bh * 0.15
-            return (
-                max(0.0, x1 - px), max(0.0, y1 - py),
-                min(float(w), x2 + px), min(float(h), y2 + py),
-            )
-
-        slots = []
-        for role in roles:
-            x1, y1, x2, y2 = _padded(role_boxes[role])
-            slots.append((x1 / w, y1 / h, x2 / w, y2 / h))
-        name = f"{base}__live"
-        store.set_template(name, slots, roles=roles, required=required)
-        return name
-
-    def camera_reference_slots(self, image: np.ndarray) -> list[dict]:
-        """计算“锁定当前画面”时应保存的两个签收栏坐标（归一化到当前帧）。"""
-        template = self.cfg.camera.dual_template
-        position = self._position_for("template")
-        name, _ = self._map_camera_template(template, image, position)
-        store = position.template_checker.store
-        rects = store.templates.get(name) or store.templates.get(template)
-        if not rects:
-            raise RuntimeError(f"找不到摄像头模板: {template}")
-        roles = store.roles.get(name) or store.roles.get(template) or []
-        required = store.required.get(name) or store.required.get(template) or []
-        return [
-            {
-                "role": roles[i] if i < len(roles) else "signature",
-                "required": bool(required[i]) if i < len(required) else True,
-                "rect": [float(v) for v in rect],
-            }
-            for i, rect in enumerate(rects)
-        ]
+    def _enhancer_for_mode(self, mode: str | None):
+        wanted = self._normalize_enhance_mode(mode) or self._normalize_enhance_mode(
+            self.cfg.enhance.mode) or "auto"
+        if wanted == self._normalize_enhance_mode(self.cfg.enhance.mode):
+            return self._enhancer, wanted
+        return LowLightEnhancer(replace(self.cfg.enhance, mode=wanted)), wanted
 
     # -------------------------------------------------------------- 单张审核
     def run(
@@ -389,13 +220,11 @@ class SignatureAuditPipeline:
         rectify: bool = False,
         closeup: bool = False,
         hint_box: tuple[float, float, float, float] | None = None,
-        camera_view: bool = False,
+        enhance_mode: str | None = None,
     ) -> AuditResult:
         t0 = time.perf_counter()
-        # 纯签名栏特写没有整页版面，跳过位置校验；但如果显式指定了
-        # （实时下半部分专用的）多签模板，则保留位置/栏位归属判定。
-        if closeup and not template:
-            position_method = "none"
+        if closeup:
+            position_method = "none"  # 签名栏特写没有整页版面，不做整页位置校验
         result = AuditResult(image=image_name or (str(image) if not isinstance(image, np.ndarray) else "<ndarray>"))
 
         try:
@@ -407,7 +236,9 @@ class SignatureAuditPipeline:
             result.total_ms = (time.perf_counter() - t0) * 1000.0
             return result
 
-        img, enhance_info = self._enhancer(img)
+        enhancer, enhance_mode_used = self._enhancer_for_mode(enhance_mode)
+        img, enhance_info = enhancer(img)
+        enhance_info = {**enhance_info, "mode": enhance_mode_used}
         pre_enhanced = bool(enhance_info.get("applied"))
         h, w = img.shape[:2]
         work = img
@@ -425,13 +256,14 @@ class SignatureAuditPipeline:
                         "area_ratio": round(float(doc.area_ratio), 4),
                         "background_contrast": round(float(doc.background_contrast), 2),
                     },
-                    "source": {"width": h, "height": w},
+                    "source": {"width": w, "height": h},
                     "warped": {"width": winfo.get("width"), "height": winfo.get("height")},
                 }
             else:
                 preprocess = {"rectified": False,
                               "reason": "未找到有明显背景的纸张边缘，保持原图"}
         result.preprocess = preprocess
+        result.preprocess["enhance"] = enhance_info
 
         # ---- 阶段0：防伪来源校验（可选）----
         if self.cfg.provenance.enabled:
@@ -439,7 +271,8 @@ class SignatureAuditPipeline:
 
         # ---- 阶段1：签名检测 ----
         result.stage1 = self.detector.detect(work, closeup=closeup,
-                                             pre_enhanced=pre_enhanced)
+                                             pre_enhanced=pre_enhanced,
+                                             auto_enhance=False)
         if pre_enhanced:
             result.stage1.enhanced = True
         # 特写滚动帧若偶发漏检，用预检刚给出的签名位置做一次局部 ROI 复核；
@@ -454,35 +287,13 @@ class SignatureAuditPipeline:
         # 防伪二维码区域内的检出多为"二维码纹理"误检：命中防伪码时过滤掉。
         _filter_qr_detections(result.stage1, result.provenance.bbox)
 
-        # ---- 阶段2：位置校验 ----
+        # ---- 阶段2：位置校验 / 多方会签模板选择 ----
         position = self._position_for(position_method)
-        original_template = template
-        auto_slots_applied = False
-        # 双签自动贴框：直接使用检测器给出的两个签名框，参考位置框随签名
-        # 一起移动。只用于实时模式；静态上传仍按印刷栏位模板做位置校验。
-        if (position.method == "template"
-                and self.cfg.position.auto_slots_from_detections
-                and camera_view):
-            auto_template = self._auto_slot_template_for_detections(
-                template, position, result.stage1.detections, work)
-            if auto_template:
-                template = auto_template
-                auto_slots_applied = True
-                result.preprocess["auto_slots"] = {
-                    "method": "detections",
-                    "count": len(result.stage1.detections),
-                }
-        if camera_view and template and not auto_slots_applied:
-            mapped_template, camera_info = self._map_camera_template(template, img, position)
-            if mapped_template != template:
-                template = mapped_template
-                if camera_info is not None:
-                    result.preprocess["camera_view"] = camera_info
         requested_template = template or self.cfg.position.template
         resolved_template = requested_template
         store = position.template_checker.store if position.method == "template" else None
-        # auto 模式：若检测到多个签名且能填满某个多栏模板的全部必填栏，
-        # 优先选多栏模板；否则按原逻辑只选单栏模板，避免旧单签流程被误判缺签。
+        active_roles = [str(r) for r in (self.cfg.active_roles or [])]
+        active_set = set(active_roles)
         if position.method == "template" and resolved_template == "auto":
             assert store is not None
             multi_template = select_multi_template(
@@ -496,19 +307,64 @@ class SignatureAuditPipeline:
             if multi_template:
                 resolved_template = multi_template
             else:
-                # 检测框完全贴栏时用上面的严格匹配；若签名有偏移导致没有模板
-                # 能填满全部栏位，再用版面分析找最接近的多栏模板，避免宽松
-                # 的通用双签模板把"完全签在栏外"误放过去。
-                multi_template = None
-                if len(result.stage1.detections) >= 2:
-                    multi_template = position.auto_multi_template(work)
-                resolved_template = multi_template or position._auto_template(work)
+                # 即使只签了一栏，只要版面上能同时识别多签模板的印刷栏位，
+                # 仍使用多签模板，再由 active_roles 过滤掉不审核的角色。
+                layout_multi = position.layout_multi_template(work)
+                if layout_multi:
+                    resolved_template = layout_multi
+                else:
+                    multi_template = None
+                    if len(result.stage1.detections) >= 2:
+                        multi_template = position.auto_multi_template(work)
+                    resolved_template = multi_template or position._auto_template(work)
+                    # 纸张外轮廓检测不准时，布局法可能找不到打印模板；用防伪二维码
+                    # 反解页面透视，再与源图上的印刷框候选比对，恢复 print_a4_dual。
+                    if (active_set and not closeup
+                            and not store.is_multi(resolved_template)):
+                        qr_template = self._select_template_by_qr(
+                            img, store, active_set, position)
+                        if qr_template:
+                            resolved_template = qr_template
+                    # 只有一个签名框、但落在某个多签模板的未启用角色栏（如司机栏）
+                    # 时，仍切换到该多签模板，让下面的 active_roles 把它过滤掉；
+                    # 否则它会以单签结果进入 OCR 和界面。
+                    if (active_set and not closeup and resolved_template
+                            and not store.is_multi(resolved_template)
+                            and len(result.stage1.detections) == 1):
+                        det = result.stage1.detections[0]
+                        for tname, _slots in store.templates.items():
+                            if (not store.is_multi(tname) or tname == "dual_sign"
+                                    or tname.startswith("camera_")):
+                                continue
+                            _, metas = store.get_slot_meta(tname, work.shape[1], work.shape[0])
+                            active_rects = [m["rect"] for m in metas if m["role"] in active_set]
+                            inactive_rects = [m["rect"] for m in metas
+                                              if m["role"] not in active_set]
+                            if (active_rects and inactive_rects
+                                    and any(point_in_box(det.center, r) for r in inactive_rects)
+                                    and not any(point_in_box(det.center, r) for r in active_rects)):
+                                resolved_template = tname
+                                break
         multi_mode = bool(
             store is not None and resolved_template and store.is_multi(resolved_template)
         )
+        prune_to_active = False
+        if multi_mode and store is not None:
+            _, slot_metas = store.get_slot_meta(
+                resolved_template, work.shape[1], work.shape[0])
+            inactive = [m["rect"] for m in slot_metas
+                        if active_set and m["role"] not in active_set]
+            prune_to_active = bool(inactive)
+            if inactive:
+                before = len(result.stage1.detections)
+                cleaned = filter_boxes_in_slots(
+                    result.stage1.detections, inactive, self.cfg.position.min_overlap)
+                if len(cleaned) != before:
+                    result.preprocess["inactive_roles_filtered"] = before - len(cleaned)
+                    result.stage1.detections = cleaned
+                    result.stage1.best = max(cleaned, key=lambda d: d.score) if cleaned else None
+                    result.stage1.has_signature = bool(cleaned)
         if multi_mode:
-            # 双签/会签：角色由栏位模板就近归类，不做单独的"签名栏位置"门控，
-            # 避免签名稍微越栏就被位置阶段判错；缺签由多签模块单独判定。
             result.stage2 = Stage2Result(
                 status="skipped",
                 reason="多方会签模式跳过签名栏位置校验",
@@ -536,23 +392,33 @@ class SignatureAuditPipeline:
             result.stage3 = self.grader.grade_box(
                 work, result.stage1.best.box,
                 pad_ratios=self.cfg.quality.closeup_pad_ratios if closeup else None,
-                enhanced=pre_enhanced)
+                enhanced=result.stage1.enhanced)
 
-        # ---- 可选：多方会签（显式选择多栏模板时才启用）----
+        # ---- 可选：多方会签（多栏模板启用时）----
         if multi_mode and store is not None:
             validator = MultiSignValidator(
                 store,
                 margin=self.cfg.position.margin,
                 min_overlap=self.cfg.position.min_overlap,
                 require_center=self.cfg.position.require_center,
-                position_on_base=not camera_view,
             )
             result.multisign = validator.run(
                 work, result.stage1.detections, resolved_template,
                 (work.shape[0], work.shape[1]), self.grader,
                 pad_ratios=self.cfg.quality.closeup_pad_ratios if closeup else None,
-                enhanced=pre_enhanced,
+                enhanced=result.stage1.enhanced,
+                active_roles=active_roles or None,
+                ignore_unmatched=prune_to_active,
             )
+
+        # 只保留启用角色栏位内且真正分配到的签名；额外/未启用角色签名不进入结果。
+        if result.multisign.enabled and prune_to_active:
+            assigned_boxes = {s.box for s in result.multisign.slots if s.box is not None}
+            kept = [d for d in result.stage1.detections if d.box in assigned_boxes]
+            result.stage1.detections = kept
+            result.stage1.best = max(kept, key=lambda d: d.score) if kept else None
+            result.stage1.has_signature = bool(kept)
+            result.multisign.extras = []
 
         # ---- 决策层 ----
         result.decision = self._decision.decide(result.stage1, result.stage2, result.stage3,
@@ -561,16 +427,15 @@ class SignatureAuditPipeline:
         result.reasons = list(result.decision.reasons)
         result.category, result.category_detail = derive_category(
             result.stage1.has_signature, result.verdict, result.reasons)
-        if result.multisign.enabled and template != original_template:
-            # 前端/日志显示配置里的模板名（如 camera_lower_dual），
-            # 而不是运行时映射出来的临时模板名。
-            result.multisign.template = original_template or "auto"
-            if result.stage2.template:
-                result.stage2.template = result.multisign.template
 
         # 校正图坐标映射回原图，供页面叠加/标注和审计追溯
         if inv_h is not None:
             map_result_to_source(result, inv_h, (h, w))
+        # 有防伪二维码的打印模板，再用二维码四角反解页面透视，修正纸张裁边
+        # 检测失败时的签名栏位置（只改展示/OCR 用的模板框，不改检测框）。
+        self._align_template_slots_from_qr(
+            result, img, resolved_template, store, active_set=active_set,
+            position=position, closeup=closeup)
 
         # ---- 可选：大模型复核（默认关闭，只在转人工/按配置时调用）----
         llm_cfg = self.cfg.llm
@@ -580,6 +445,156 @@ class SignatureAuditPipeline:
 
         result.total_ms = (time.perf_counter() - t0) * 1000.0
         return result
+
+    @staticmethod
+    def _box_iou(a, b) -> float:
+        ix1, iy1 = max(float(a[0]), float(b[0])), max(float(a[1]), float(b[1]))
+        ix2, iy2 = min(float(a[2]), float(b[2])), min(float(a[3]), float(b[3]))
+        inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+        area_a = max(1e-6, (float(a[2]) - float(a[0])) * (float(a[3]) - float(a[1])))
+        area_b = max(1e-6, (float(b[2]) - float(b[0])) * (float(b[3]) - float(b[1])))
+        return inter / max(1e-6, area_a + area_b - inter)
+
+    def _qr_mapped_slots(self, img: np.ndarray, template: str | None, store,
+                         expected_bbox=None):
+        """用二维码四角求模板→原图单应，返回 {slot_index: 原图矩形}。"""
+        if store is None or not template:
+            return None
+        meta = store.get_qr_meta(template)
+        if not meta:
+            return None
+        geoms = detect_qr_geometry(img)
+        if not geoms:
+            return None
+
+        def _bbox(corners):
+            return (float(corners[:, 0].min()), float(corners[:, 1].min()),
+                    float(corners[:, 0].max()), float(corners[:, 1].max()))
+
+        if expected_bbox:
+            ex = (float(expected_bbox[0]) + float(expected_bbox[2])) / 2.0
+            ey = (float(expected_bbox[1]) + float(expected_bbox[3])) / 2.0
+
+            def _distance(g):
+                b = _bbox(g["corners"])
+                return (((b[0] + b[2]) / 2.0) - ex) ** 2 + (((b[1] + b[3]) / 2.0) - ey) ** 2
+
+            geom = min(geoms, key=_distance)
+        else:
+            geom = max(geoms, key=lambda g: (
+                _bbox(g["corners"])[2] - _bbox(g["corners"])[0])
+                * (_bbox(g["corners"])[3] - _bbox(g["corners"])[1]))
+
+        qr_square, qr_side = meta
+        reference = detect_qr_geometry(render_qr(geom["text"], qr_side))
+        if not reference:
+            return None
+        src_corners = geom["corners"]
+        ref_corners = reference[0]["corners"]
+        if len(src_corners) != 4 or len(ref_corners) != 4:
+            return None
+        try:
+            homography = cv2.getPerspectiveTransform(
+                ref_corners.astype(np.float32), src_corners.astype(np.float32))
+        except cv2.error:
+            return None
+
+        sx1, sy1, sx2, sy2 = qr_square
+        page_w = float(qr_side) / max(1e-6, sx2 - sx1)
+        page_h = float(qr_side) / max(1e-6, sy2 - sy1)
+        qx, qy = sx1 * page_w, sy1 * page_h
+        h, w = img.shape[:2]
+
+        def _map_rect(rect):
+            x1, y1, x2, y2 = [float(v) for v in rect]
+            pts = np.array([
+                [[x1 * page_w - qx, y1 * page_h - qy]],
+                [[x2 * page_w - qx, y1 * page_h - qy]],
+                [[x2 * page_w - qx, y2 * page_h - qy]],
+                [[x1 * page_w - qx, y2 * page_h - qy]],
+            ], dtype=np.float32)
+            mapped = cv2.perspectiveTransform(pts, homography).reshape(-1, 2)
+            return (max(0.0, float(mapped[:, 0].min())),
+                    max(0.0, float(mapped[:, 1].min())),
+                    min(float(w), float(mapped[:, 0].max())),
+                    min(float(h), float(mapped[:, 1].max())))
+
+        _, metas = store.get_slot_meta(template, 1, 1)
+        if not metas:
+            return None
+        return {int(m["index"]): _map_rect(m["rect"]) for m in metas}
+
+    def _select_template_by_qr(self, img: np.ndarray, store, active_set: set[str],
+                              position) -> str | None:
+        """布局检测失败时，用二维码反解的模板框与源图印刷框候选匹配。"""
+        try:
+            candidates = position.layout_checker.candidate_slots(img)
+        except Exception:  # noqa: BLE001
+            return None
+        if not candidates:
+            return None
+        best_name: str | None = None
+        best_score = 0.0
+        for name in store.templates:
+            if not store.is_multi(name) or not store.get_qr_meta(name):
+                continue
+            mapped = self._qr_mapped_slots(img, name, store)
+            if not mapped:
+                continue
+            _, metas = store.get_slot_meta(name, 1, 1)
+            active_rects = [mapped[int(m["index"])] for m in (metas or [])
+                            if m["role"] in active_set and int(m["index"]) in mapped]
+            if not active_rects:
+                continue
+            scores = [max((self._box_iou(rect, cand) for cand in candidates), default=0.0)
+                      for rect in active_rects]
+            if min(scores) < 0.60:
+                continue
+            score = sum(scores) / len(scores)
+            if score > best_score:
+                best_name, best_score = name, score
+        return best_name
+
+    def _align_template_slots_from_qr(self, result, img: np.ndarray,
+                                      template: str | None, store,
+                                      *, active_set: set[str], position,
+                                      closeup: bool = False) -> None:
+        if closeup or store is None or not template:
+            return
+        expected = getattr(getattr(result, "provenance", None), "bbox", None)
+        mapped = self._qr_mapped_slots(img, template, store, expected_bbox=expected)
+        if not mapped:
+            return
+        # 映射必须落在原图内且与印刷框/版面候选一致，避免二维码不在模板
+        # 预期位置时把签名栏投到奇怪的位置。
+        h, w = img.shape[:2]
+        _, metas = store.get_slot_meta(template, 1, 1)
+        active_rects = [mapped[int(m["index"])] for m in (metas or [])
+                        if m["role"] in active_set and int(m["index"]) in mapped]
+        if not active_rects:
+            return
+        if not any((r[2] - r[0]) > w * 0.02 and (r[3] - r[1]) > h * 0.01
+                   for r in active_rects):
+            return
+        try:
+            candidates = position.layout_checker.candidate_slots(img)
+        except Exception:  # noqa: BLE001
+            candidates = []
+        if candidates:
+            if max((max((self._box_iou(r, c) for c in candidates), default=0.0)
+                    for r in active_rects), default=0.0) < 0.50:
+                return
+        changed = False
+        for slot in getattr(getattr(result, "multisign", None), "slots", []) or []:
+            rect = mapped.get(getattr(slot, "index", None))
+            if rect:
+                slot.rect = rect  # type: ignore[assignment]
+                changed = True
+        if getattr(result, "stage2", None) is not None and result.stage2.slot and 0 in mapped:
+            result.stage2.slot = mapped[0]  # type: ignore[assignment]
+            changed = True
+        if changed:
+            result.preprocess["template_slots_qr_aligned"] = True
 
     def _recover_with_hint(self, work: np.ndarray,
                            hint_box: tuple[float, float, float, float],
@@ -597,7 +612,8 @@ class SignatureAuditPipeline:
         if gx2 - gx1 < 32 or gy2 - gy1 < 32:
             return None
         crop = work[gy1:gy2, gx1:gx2]
-        s1 = self.detector.detect(crop, closeup=True, pre_enhanced=pre_enhanced)
+        s1 = self.detector.detect(crop, closeup=True, pre_enhanced=pre_enhanced,
+                                  auto_enhance=False)
         if s1.best is None:
             return None
         for det in s1.detections:
@@ -607,13 +623,11 @@ class SignatureAuditPipeline:
 
     # -------------------------------------------------------------- 拍照预检
     def precheck(self, image: str | Path | np.ndarray,
-                 require_signature: bool = True) -> dict:
+                 enhance_mode: str | None = None) -> dict:
         """签名栏特写的低分辨率快速预检。
 
         只做实时特写需要的事：取景质量检查、二维码/签名是否存在、是否可开始采样。
         位置校验和整页透视校正与特写无关，不在这里执行。
-        require_signature=False 时允许“尚未看到签名”也进入滚动采样，
-        让多签模式能自行判定缺签/未签，而不是在预检阶段就卡住。
         """
         try:
             src = _load_image(image)
@@ -626,11 +640,17 @@ class SignatureAuditPipeline:
             src, (max(1, int(w * scale)), max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
         sw, sh = work.shape[1], work.shape[0]
         checks = image_checks(work)
+        enhancer, enhance_mode_used = self._enhancer_for_mode(enhance_mode)
+        analysis, enhance_info = work, {"applied": False, "reason": "off", "steps": []}
+        if not checks.get("blank"):
+            analysis, enhance_info = enhancer(work)
+        enhance_info = {**enhance_info, "mode": enhance_mode_used}
+        enh_applied = bool(enhance_info.get("applied"))
         qr_required = bool(self.cfg.decision.require_provenance)
         prov = ProvenanceResult(status="skipped")
         qinfo: dict = {"present": False, "decoded": False, "regions": [], "bbox": None}
         if self.cfg.provenance.enabled and not checks.get("blank"):
-            prov, qinfo = probe_qr(work, self.provenance, try_regions=True, fast=False)
+            prov, qinfo = probe_qr(analysis, self.provenance, try_regions=True, fast=False)
 
         skip_reason = ""
         if checks.get("blank"):
@@ -641,11 +661,14 @@ class SignatureAuditPipeline:
         s1 = None
         s3 = None
         if not skip_reason:
-            s1 = self.detector.detect(work, closeup=True)
+            s1 = self.detector.detect(analysis, closeup=True, pre_enhanced=enh_applied,
+                                      auto_enhance=False)
             _filter_qr_detections(s1, prov.bbox)
             if s1.best is not None:
                 s3 = self.grader.grade_box(
-                    work, s1.best.box, pad_ratios=self.cfg.quality.closeup_pad_ratios)
+                    analysis, s1.best.box,
+                    pad_ratios=self.cfg.quality.closeup_pad_ratios,
+                    enhanced=s1.enhanced)
 
         dets = []
         best_box = None
@@ -693,10 +716,9 @@ class SignatureAuditPipeline:
 
         quality_ok = s3 is None or (s3.clarity != "fail" and s3.completeness != "fail")
         ready = bool(
-            not skip_reason
+            not skip_reason and s1 is not None and s1.best is not None
             and quality_ok
             and (prov.status == "valid" if qr_required else True)
-            and (not require_signature or (s1 is not None and s1.best is not None))
         )
         if ready:
             rec("ready", "画面就绪，开始自动滚动采样。")
@@ -713,6 +735,12 @@ class SignatureAuditPipeline:
             },
             "signature": {"box": best_box},
             "detections": dets,
+            "enhance": {
+                "mode": enhance_mode_used,
+                "applied": enh_applied,
+                "reason": enhance_info.get("reason", ""),
+                "steps": list(enhance_info.get("steps") or []),
+            },
             "recommendations": recs,
         }
 
@@ -783,4 +811,5 @@ class SignatureAuditPipeline:
                 "manual_below_score": self.cfg.decision.manual_below_score,
                 "position_fail_is_manual": self.cfg.decision.position_fail_is_manual,
             },
+            "enhance": {"mode": self.cfg.enhance.mode},
         }

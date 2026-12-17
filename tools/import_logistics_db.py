@@ -1,6 +1,9 @@
-"""把回单数据集导入 MySQL logistics_info 表。
+"""把回单数据集导入物流信息库。
 
-图片里的日期由 OCR 识别；公司、单号、签名姓名优先取 meta.jsonl。
+默认按 configs/default.yaml 的 database.backend 写入：
+  * local：data/logistics_info.jsonl（无外部依赖，默认）；
+  * mysql：logistics_info 表（需要 pymysql 和 MySQL）。
+公司、单号、客户名优先取 meta.jsonl；日期可在元数据里取，缺失时按需 OCR。
 """
 from __future__ import annotations
 
@@ -81,28 +84,71 @@ def _collect(root: Path, limit: int | None, names: set[str] | None = None) -> li
     return records
 
 
+def _write_local(path: Path, records: list[dict]) -> int:
+    """合并写入 JSONL 本地物流库；保留已有记录，非空字段覆盖。"""
+    existing: dict[str, dict] = {}
+    if path.is_file():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except Exception:  # noqa: BLE001
+                continue
+            key = str(rec.get("order_no") or "").strip().upper()
+            if key:
+                existing[key] = rec
+    changed = 0
+    for r in records:
+        key = str(r.get("order_no") or "").strip().upper()
+        if not key:
+            continue
+        old = existing.get(key, {})
+        row = {
+            "order_no": r.get("order_no") or old.get("order_no") or "",
+            "company": r.get("company") or old.get("company") or "",
+            "order_time": r.get("order_time") or old.get("order_time") or "",
+            "customer_name": r.get("customer_name") or old.get("customer_name") or "",
+        }
+        existing[key] = row
+        changed += 1
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        for key in sorted(existing):
+            f.write(json.dumps(existing[key], ensure_ascii=False) + "\n")
+    tmp.replace(path)
+    print(f"[db] 本地库写入 {len(existing)} 条（本次更新 {changed} 条）-> {path}")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default="configs/default.yaml")
     ap.add_argument("--data", nargs="+", default=[
         "data/synthetic", "data/handwriting", "data/handwriting_eval",
-        "data/issued", "data/multisign", "data/multisign_eval",
+        "data/issued", "data/multisign", "data/multisign_eval", "data/pass",
     ])
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--names", nargs="*", default=None)
+    ap.add_argument("--ocr-dates", action="store_true",
+                    help="对元数据缺日期的记录跑 OCR（本模式下可选开启）")
+    ap.add_argument("--no-ocr-dates", action="store_true",
+                    help="MySQL 模式也跳过日期 OCR")
     args = ap.parse_args()
 
-    import pymysql
-
     cfg = PipelineConfig.from_yaml(args.config).database
+    backend = str(cfg.backend or "local").strip().lower()
     records: list[dict] = []
     for item in args.data:
         root = (ROOT / item).resolve()
         records.extend(_collect(root, args.limit, set(args.names) if args.names else None))
     print(f"[db] 待导入 {len(records)} 条")
 
-    need = [i for i, r in enumerate(records) if not r["order_time"] and r["image_path"]]
+    do_ocr = bool(args.ocr_dates) or (backend == "mysql" and not args.no_ocr_dates)
+    need = [i for i, r in enumerate(records)
+            if do_ocr and not r["order_time"] and r["image_path"]]
     if need:
         paths = [records[i]["image_path"] for i in need]
         workers = max(1, int(args.workers))
@@ -110,6 +156,13 @@ def main() -> int:
         with mp.Pool(workers) as pool:
             for idx, date in zip(need, pool.imap(_ocr_date, paths, chunksize=8)):
                 records[idx]["order_time"] = date
+
+    if backend == "local":
+        return _write_local(Path(cfg.path), records)
+
+    if backend != "mysql":
+        raise SystemExit(f"不支持的 database.backend: {cfg.backend}")
+    import pymysql
 
     rows = []
     skipped = 0

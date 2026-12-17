@@ -35,15 +35,49 @@ W, H = 2480, 3508  # A4 @ 300dpi
 MARGIN = 150
 FONT_REG = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"
 FONT_BOLD = "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"
+# 生成器会在 Linux / Windows / macOS 上被调用，不能只依赖 Noto 的固定路径。
+_FONT_CANDIDATES = {
+    "reg": [
+        FONT_REG,
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+        "C:/Windows/Fonts/msyh.ttc",
+        "C:/Windows/Fonts/simhei.ttf",
+        "C:/Windows/Fonts/simsun.ttc",
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/STHeiti Medium.ttc",
+    ],
+    "bold": [
+        FONT_BOLD,
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        "C:/Windows/Fonts/msyhbd.ttc",
+        "C:/Windows/Fonts/msyh.ttc",
+        "C:/Windows/Fonts/simhei.ttf",
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/STHeiti Medium.ttc",
+    ],
+}
 
 _FONTS: dict[tuple[str, int], ImageFont.FreeTypeFont] = {}
+
+
+def _font_path(bold: bool) -> str:
+    candidates = _FONT_CANDIDATES["bold" if bold else "reg"]
+    for path in candidates:
+        if Path(path).is_file():
+            return path
+    if bold:
+        reg_candidates = _FONT_CANDIDATES["reg"]
+        for path in reg_candidates:
+            if Path(path).is_file():
+                return path
+    raise FileNotFoundError("未找到可用的中文字体（Noto/WenQuanYi/微软雅黑/SimHei/PingFang）")
 
 
 def font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
     key = ("bold" if bold else "reg", size)
     if key not in _FONTS:
-        path = FONT_BOLD if bold and Path(FONT_BOLD).exists() else FONT_REG
-        _FONTS[key] = ImageFont.truetype(path, size)
+        _FONTS[key] = ImageFont.truetype(_font_path(bold), size)
     return _FONTS[key]
 
 

@@ -8,7 +8,7 @@ const fs = require('fs');
 
 const BASE = process.argv[2] || 'http://127.0.0.1:7860';
 const CHROME = process.env.CHROME_BIN || path.resolve('env/browser/chrome-headless-shell-linux64/chrome-headless-shell');
-const FIXTURE = process.env.CAM_FIXTURE || 'data/samples/lowerhalf_dual.jpg';
+const FIXTURE = process.env.CAM_FIXTURE || 'data/samples/closeup_signature.jpg';
 const b64 = fs.readFileSync(FIXTURE).toString('base64');
 
 function assert(cond, msg) {
