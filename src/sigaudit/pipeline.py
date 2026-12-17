@@ -31,7 +31,8 @@ from .position import PositionValidator, point_in_box
 from .llm import LLMReviewer
 from .multisign import (MultiSignValidator, filter_boxes_in_slots,
                         select_multi_template)
-from .provenance import ProvenanceChecker, probe_qr
+from .provenance import (ProvenanceChecker, detect_qr_geometry, probe_qr,
+                         render_qr)
 from .schema import AuditResult, ProvenanceResult, Stage2Result
 from .utils import annotate, imread_unicode, imwrite_unicode, summarize, write_csv
 
@@ -255,7 +256,7 @@ class SignatureAuditPipeline:
                         "area_ratio": round(float(doc.area_ratio), 4),
                         "background_contrast": round(float(doc.background_contrast), 2),
                     },
-                    "source": {"width": h, "height": w},
+                    "source": {"width": w, "height": h},
                     "warped": {"width": winfo.get("width"), "height": winfo.get("height")},
                 }
             else:
@@ -316,6 +317,14 @@ class SignatureAuditPipeline:
                     if len(result.stage1.detections) >= 2:
                         multi_template = position.auto_multi_template(work)
                     resolved_template = multi_template or position._auto_template(work)
+                    # 纸张外轮廓检测不准时，布局法可能找不到打印模板；用防伪二维码
+                    # 反解页面透视，再与源图上的印刷框候选比对，恢复 print_a4_dual。
+                    if (active_set and not closeup
+                            and not store.is_multi(resolved_template)):
+                        qr_template = self._select_template_by_qr(
+                            img, store, active_set, position)
+                        if qr_template:
+                            resolved_template = qr_template
                     # 只有一个签名框、但落在某个多签模板的未启用角色栏（如司机栏）
                     # 时，仍切换到该多签模板，让下面的 active_roles 把它过滤掉；
                     # 否则它会以单签结果进入 OCR 和界面。
@@ -422,6 +431,11 @@ class SignatureAuditPipeline:
         # 校正图坐标映射回原图，供页面叠加/标注和审计追溯
         if inv_h is not None:
             map_result_to_source(result, inv_h, (h, w))
+        # 有防伪二维码的打印模板，再用二维码四角反解页面透视，修正纸张裁边
+        # 检测失败时的签名栏位置（只改展示/OCR 用的模板框，不改检测框）。
+        self._align_template_slots_from_qr(
+            result, img, resolved_template, store, active_set=active_set,
+            position=position, closeup=closeup)
 
         # ---- 可选：大模型复核（默认关闭，只在转人工/按配置时调用）----
         llm_cfg = self.cfg.llm
@@ -431,6 +445,156 @@ class SignatureAuditPipeline:
 
         result.total_ms = (time.perf_counter() - t0) * 1000.0
         return result
+
+    @staticmethod
+    def _box_iou(a, b) -> float:
+        ix1, iy1 = max(float(a[0]), float(b[0])), max(float(a[1]), float(b[1]))
+        ix2, iy2 = min(float(a[2]), float(b[2])), min(float(a[3]), float(b[3]))
+        inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+        area_a = max(1e-6, (float(a[2]) - float(a[0])) * (float(a[3]) - float(a[1])))
+        area_b = max(1e-6, (float(b[2]) - float(b[0])) * (float(b[3]) - float(b[1])))
+        return inter / max(1e-6, area_a + area_b - inter)
+
+    def _qr_mapped_slots(self, img: np.ndarray, template: str | None, store,
+                         expected_bbox=None):
+        """用二维码四角求模板→原图单应，返回 {slot_index: 原图矩形}。"""
+        if store is None or not template:
+            return None
+        meta = store.get_qr_meta(template)
+        if not meta:
+            return None
+        geoms = detect_qr_geometry(img)
+        if not geoms:
+            return None
+
+        def _bbox(corners):
+            return (float(corners[:, 0].min()), float(corners[:, 1].min()),
+                    float(corners[:, 0].max()), float(corners[:, 1].max()))
+
+        if expected_bbox:
+            ex = (float(expected_bbox[0]) + float(expected_bbox[2])) / 2.0
+            ey = (float(expected_bbox[1]) + float(expected_bbox[3])) / 2.0
+
+            def _distance(g):
+                b = _bbox(g["corners"])
+                return (((b[0] + b[2]) / 2.0) - ex) ** 2 + (((b[1] + b[3]) / 2.0) - ey) ** 2
+
+            geom = min(geoms, key=_distance)
+        else:
+            geom = max(geoms, key=lambda g: (
+                _bbox(g["corners"])[2] - _bbox(g["corners"])[0])
+                * (_bbox(g["corners"])[3] - _bbox(g["corners"])[1]))
+
+        qr_square, qr_side = meta
+        reference = detect_qr_geometry(render_qr(geom["text"], qr_side))
+        if not reference:
+            return None
+        src_corners = geom["corners"]
+        ref_corners = reference[0]["corners"]
+        if len(src_corners) != 4 or len(ref_corners) != 4:
+            return None
+        try:
+            homography = cv2.getPerspectiveTransform(
+                ref_corners.astype(np.float32), src_corners.astype(np.float32))
+        except cv2.error:
+            return None
+
+        sx1, sy1, sx2, sy2 = qr_square
+        page_w = float(qr_side) / max(1e-6, sx2 - sx1)
+        page_h = float(qr_side) / max(1e-6, sy2 - sy1)
+        qx, qy = sx1 * page_w, sy1 * page_h
+        h, w = img.shape[:2]
+
+        def _map_rect(rect):
+            x1, y1, x2, y2 = [float(v) for v in rect]
+            pts = np.array([
+                [[x1 * page_w - qx, y1 * page_h - qy]],
+                [[x2 * page_w - qx, y1 * page_h - qy]],
+                [[x2 * page_w - qx, y2 * page_h - qy]],
+                [[x1 * page_w - qx, y2 * page_h - qy]],
+            ], dtype=np.float32)
+            mapped = cv2.perspectiveTransform(pts, homography).reshape(-1, 2)
+            return (max(0.0, float(mapped[:, 0].min())),
+                    max(0.0, float(mapped[:, 1].min())),
+                    min(float(w), float(mapped[:, 0].max())),
+                    min(float(h), float(mapped[:, 1].max())))
+
+        _, metas = store.get_slot_meta(template, 1, 1)
+        if not metas:
+            return None
+        return {int(m["index"]): _map_rect(m["rect"]) for m in metas}
+
+    def _select_template_by_qr(self, img: np.ndarray, store, active_set: set[str],
+                              position) -> str | None:
+        """布局检测失败时，用二维码反解的模板框与源图印刷框候选匹配。"""
+        try:
+            candidates = position.layout_checker.candidate_slots(img)
+        except Exception:  # noqa: BLE001
+            return None
+        if not candidates:
+            return None
+        best_name: str | None = None
+        best_score = 0.0
+        for name in store.templates:
+            if not store.is_multi(name) or not store.get_qr_meta(name):
+                continue
+            mapped = self._qr_mapped_slots(img, name, store)
+            if not mapped:
+                continue
+            _, metas = store.get_slot_meta(name, 1, 1)
+            active_rects = [mapped[int(m["index"])] for m in (metas or [])
+                            if m["role"] in active_set and int(m["index"]) in mapped]
+            if not active_rects:
+                continue
+            scores = [max((self._box_iou(rect, cand) for cand in candidates), default=0.0)
+                      for rect in active_rects]
+            if min(scores) < 0.60:
+                continue
+            score = sum(scores) / len(scores)
+            if score > best_score:
+                best_name, best_score = name, score
+        return best_name
+
+    def _align_template_slots_from_qr(self, result, img: np.ndarray,
+                                      template: str | None, store,
+                                      *, active_set: set[str], position,
+                                      closeup: bool = False) -> None:
+        if closeup or store is None or not template:
+            return
+        expected = getattr(getattr(result, "provenance", None), "bbox", None)
+        mapped = self._qr_mapped_slots(img, template, store, expected_bbox=expected)
+        if not mapped:
+            return
+        # 映射必须落在原图内且与印刷框/版面候选一致，避免二维码不在模板
+        # 预期位置时把签名栏投到奇怪的位置。
+        h, w = img.shape[:2]
+        _, metas = store.get_slot_meta(template, 1, 1)
+        active_rects = [mapped[int(m["index"])] for m in (metas or [])
+                        if m["role"] in active_set and int(m["index"]) in mapped]
+        if not active_rects:
+            return
+        if not any((r[2] - r[0]) > w * 0.02 and (r[3] - r[1]) > h * 0.01
+                   for r in active_rects):
+            return
+        try:
+            candidates = position.layout_checker.candidate_slots(img)
+        except Exception:  # noqa: BLE001
+            candidates = []
+        if candidates:
+            if max((max((self._box_iou(r, c) for c in candidates), default=0.0)
+                    for r in active_rects), default=0.0) < 0.50:
+                return
+        changed = False
+        for slot in getattr(getattr(result, "multisign", None), "slots", []) or []:
+            rect = mapped.get(getattr(slot, "index", None))
+            if rect:
+                slot.rect = rect  # type: ignore[assignment]
+                changed = True
+        if getattr(result, "stage2", None) is not None and result.stage2.slot and 0 in mapped:
+            result.stage2.slot = mapped[0]  # type: ignore[assignment]
+            changed = True
+        if changed:
+            result.preprocess["template_slots_qr_aligned"] = True
 
     def _recover_with_hint(self, work: np.ndarray,
                            hint_box: tuple[float, float, float, float],

@@ -65,6 +65,7 @@ class TemplateStore:
         self.templates: dict[str, list[SlotRect]] = {}
         self.roles: dict[str, list[str]] = {}
         self.required: dict[str, list[bool]] = {}
+        self.qr_meta: dict[str, tuple[tuple[float, float, float, float], int]] = {}
         if path and Path(path).exists():
             with open(path, "r", encoding="utf-8") as f:
                 data = yaml.safe_load(f) or {}
@@ -104,6 +105,22 @@ class TemplateStore:
                 required = [raw_required]
         self.roles[name] = roles
         self.required[name] = required
+        if isinstance(spec, dict):
+            raw_qr = spec.get("qr_square")
+            raw_side = spec.get("qr_side")
+            try:
+                if isinstance(raw_qr, (list, tuple)) and len(raw_qr) == 4 and raw_side:
+                    qr = tuple(float(v) for v in raw_qr)
+                    side = int(raw_side)
+                    if qr[0] < qr[2] and qr[1] < qr[3] and side > 0:
+                        self.qr_meta[name] = (qr, side)
+            except (TypeError, ValueError):
+                pass
+
+    def get_qr_meta(self, name: str | None) -> tuple[tuple[float, float, float, float], int] | None:
+        if not name:
+            return None
+        return self.qr_meta.get(name)
 
     def is_multi(self, name: str | None) -> bool:
         if not name or name not in self.templates:

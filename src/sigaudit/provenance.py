@@ -221,6 +221,37 @@ def verify_token(token: str, key: bytes, *, max_age_days: float | None = None
 
 
 # ------------------------------------------------------------------ 二维码
+def detect_qr_geometry(img: np.ndarray) -> list[dict[str, Any]]:
+    """返回可解码二维码的文本和四个角点（用于按二维码反解页面透视）。
+
+    只依赖 zxing-cpp；未安装或识别不到时返回空列表，调用方走原有坐标映射。
+    """
+    if zxingcpp is None:
+        return []
+    try:
+        results = zxingcpp.read_barcodes(img)
+    except Exception:  # noqa: BLE001
+        return []
+    out: list[dict[str, Any]] = []
+    for r in results or []:
+        text = getattr(r, "text", "") or ""
+        fmt = str(getattr(r, "format", ""))
+        pos = getattr(r, "position", None)
+        if not text or pos is None or "QRCode" not in fmt:
+            continue
+        try:
+            corners = np.array([
+                [float(pos.top_left.x), float(pos.top_left.y)],
+                [float(pos.top_right.x), float(pos.top_right.y)],
+                [float(pos.bottom_right.x), float(pos.bottom_right.y)],
+                [float(pos.bottom_left.x), float(pos.bottom_left.y)],
+            ], dtype=np.float32)
+        except Exception:  # noqa: BLE001
+            continue
+        out.append({"text": text, "corners": corners})
+    return out
+
+
 def render_qr(token: str, target_side: int = QR_MIN_SIDE) -> np.ndarray:
     """生成二维码（带静区、最近邻放大，保证可读）。"""
     enc = cv2.QRCodeEncoder_create()
@@ -615,7 +646,7 @@ def probe_qr(img: np.ndarray, checker: ProvenanceChecker, *, try_regions: bool =
 
 
 __all__ = [
-    "ProvenanceChecker", "detect_tokens", "detect_qr_regions", "probe_qr",
+    "ProvenanceChecker", "detect_tokens", "detect_qr_geometry", "detect_qr_regions", "probe_qr",
     "load_or_create_key", "make_token", "make_receipt_token",
     "receipt_verification_code", "render_qr", "stamp_qr", "verify_token",
     "TOKEN_PREFIX",
