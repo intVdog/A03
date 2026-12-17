@@ -9,7 +9,7 @@ const fs = require('fs');
 
 const BASE = process.argv[2] || 'http://127.0.0.1:7860';
 const CHROME = process.env.CHROME_BIN || path.resolve('env/browser/chrome-headless-shell-linux64/chrome-headless-shell');
-const FIXTURE = process.env.CAM_FIXTURE || 'data/samples/closeup_signature.jpg';
+const FIXTURE = process.env.CAM_FIXTURE || 'data/samples/lowerhalf_dual.jpg';
 
 function assert(cond, msg) {
   console.log((cond ? '  ok   ' : '  FAIL ') + msg);
@@ -77,9 +77,10 @@ function assert(cond, msg) {
   assert((await page.title()).includes('实时摄像头'), '打开摄像头页面');
   assert(await page.evaluate(() => !document.querySelector('#camMode')
       && !document.querySelector('#camTemplate') && !document.querySelector('#camShot')),
-    '仅签名栏特写（无整页/模板/单帧旧入口）');
+    '仅下半部分双签模式（无整页/模板/单帧旧入口）');
   const pageText = await page.evaluate(() => document.body.innerText);
-  assert(pageText.includes('签名栏特写'), '界面标明签名栏特写');
+  assert(pageText.includes('回单下半部分') && pageText.includes('双签'),
+    '界面标明回单下半部分双签');
   await page.click('#camStart');
 
   await page.waitForFunction(() => {
@@ -97,9 +98,10 @@ function assert(cond, msg) {
     prov: (document.querySelector('#camProv') || {}).textContent || '',
     flow: (document.querySelector('#camFlow') || {}).textContent || '',
   }));
-  assert(counts.boxes >= 1, `叠加层签名框 ${counts.boxes} 个`);
-  assert(counts.slots === 0, '特写模式不再叠加整页签名栏 ROI');
-  assert(counts.flow.includes('特写模式跳过'), '签名栏位置显示特写模式跳过');
+  assert(counts.boxes >= 2, `叠加层签名框 ${counts.boxes} 个`);
+  assert(counts.slots >= 2, `叠加层双签栏位 ${counts.slots} 个`);
+  assert(counts.flow.includes('双签模板') && counts.flow.includes('客户签收')
+    && counts.flow.includes('司机签字'), '流水线显示双签模板与客户/司机栏位');
   assert(counts.qr >= 1, `叠加层防伪码框 ${counts.qr} 个`);
   assert(counts.prov.includes('有效'), '防伪状态显示有效');
   const metricText = await page.$eval('#camMetrics', (el) => el.textContent);

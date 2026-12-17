@@ -102,9 +102,32 @@ def annotate(img: np.ndarray, result: AuditResult) -> np.ndarray:
         cv2.rectangle(vis, (x1, y1), (x2, y2), qc, 3)
         texts.append((f"防伪码 {prov.status}", (x1 + 4, max(2, y1 - 32)), qc, 24))
 
+    # 多签栏位（阶段2.5）；单签时沿用原 stage2 槽位展示
+    multi = result.multisign
+    if multi.enabled:
+        for s in multi.slots:
+            if not s.rect:
+                continue
+            x1, y1, x2, y2 = [int(v) for v in s.rect]
+            if not s.signed:
+                sc = (0, 140, 255)
+            elif s.position_ok is False:
+                sc = PALETTE["reject"]
+            elif s.quality_fail:
+                sc = PALETTE["reject"]
+            elif s.quality_uncertain:
+                sc = PALETTE["manual"]
+            else:
+                sc = PALETTE["pass"]
+            cv2.rectangle(vis, (x1, y1), (x2, y2), sc, 3)
+            tag = f"{s.role_label}:{'已签' if s.signed else '未签'}"
+            if s.signed:
+                tag += "(不匹配)" if s.position_ok is False else ""
+                tag += f"({s.quality.clarity}/{s.quality.completeness})"
+            texts.append((tag, (x1 + 6, max(2, y1 - 34)), sc, 26))
     # 签名栏（阶段2）
     slot = result.stage2.slot
-    if slot:
+    if slot and not multi.enabled:
         x1, y1, x2, y2 = [int(v) for v in slot]
         cv2.rectangle(vis, (x1, y1), (x2, y2), (255, 170, 0), 3)
         if result.stage2.method == "layout":
@@ -135,9 +158,19 @@ def annotate(img: np.ndarray, result: AuditResult) -> np.ndarray:
     f2 = max(17, int(bar_h * 0.20))
     texts.append((verdict_cn, (14, bar_top + int(bar_h * 0.04)), color, f1))
     texts.append((f"检测 {result.stage1.top_score:.2f}", (14, bar_top + int(bar_h * 0.52)), (228, 228, 228), f2))
-    texts.append((
-        f"位置 {result.stage2.status} | 清晰度 {s3.clarity} | 完整性 {s3.completeness} | "
-        f"{result.total_ms:.0f}ms", (150, bar_top + int(bar_h * 0.52)), (228, 228, 228), f2))
+    if multi.enabled:
+        mm = " | ".join(
+            f"{s.role_label} {'已签' if s.signed else '未签'}"
+            for s in multi.slots
+        )
+        texts.append((
+            f"{mm} | {result.total_ms:.0f}ms",
+            (150, bar_top + int(bar_h * 0.52)), (228, 228, 228), f2,
+        ))
+    else:
+        texts.append((
+            f"位置 {result.stage2.status} | 清晰度 {s3.clarity} | 完整性 {s3.completeness} | "
+            f"{result.total_ms:.0f}ms", (150, bar_top + int(bar_h * 0.52)), (228, 228, 228), f2))
     if result.reasons:
         from .decision import REASON_TEXT
 

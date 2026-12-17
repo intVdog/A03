@@ -1,0 +1,12 @@
+{
+  "file": "lowerhalf_dual.jpg",
+  "source": "data/multisign/images/ms_00002.jpg（下半部分裁剪并签发防伪码）",
+  "width": 1240,
+  "height": 877,
+  "template": "camera_lower_dual",
+  "note": "实时双签测试图：只拍回单下半部分，客户和司机两个签名都在，带有效防伪码",
+  "signature_boxes_px": [
+    [834, 489, 1005, 584],
+    [177, 482, 338, 581]
+  ]
+}

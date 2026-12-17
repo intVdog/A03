@@ -5,7 +5,7 @@
     # 电脑 USB 摄像头（默认第 0 个）
     python scripts/camera_audit.py --source 0
 
-    # 1080p 摄像头：让签名栏和防伪码贴近镜头（位置改用版面分析）
+    # 1080p 摄像头（默认双签）：让回单下半部分的两个签名栏和防伪码同时入镜
     python scripts/camera_audit.py --source 0
 
     # 手机当网络摄像头（Android "IP Webcam" 等在局域网提供的 MJPEG）
@@ -80,11 +80,22 @@ def pipeline_from_args(args) -> SignatureAuditPipeline:
         cfg.detector.weights = args.weights
     if args.template:
         cfg.position.template = args.template
-    # 实时摄像头固定为签名栏特写：局部取景没有整页版面，跳过位置校验
-    cfg.position.method = "none"
+        cfg.camera.dual_template = args.template
+    # dual：回单下半部分双签，按 camera 专用模板做位置/栏位判定；
+    # closeup：旧版单人签名栏特写，跳过位置校验。
+    cfg.position.method = "none" if args.mode == "closeup" else "template"
     if args.no_sahi:
         cfg.detector.use_sahi = False
     return SignatureAuditPipeline(cfg)
+
+
+def run_frame(pipe: SignatureAuditPipeline, frame, args):
+    """按实时模式审核一帧：dual=下半部分双签；closeup=单人特写。"""
+    if args.mode == "closeup":
+        return pipe.run(frame, closeup=True)
+    template = args.template or pipe.cfg.camera.dual_template
+    return pipe.run(frame, template=template, position_method="template",
+                    closeup=True, camera_view=True)
 
 
 def open_jsonl(path: str | None):
@@ -135,7 +146,10 @@ def build_hud(width: int, res) -> np.ndarray:
         title += f"（{res.category_detail}）"
     items = [
         (title, (14, 2), color, f1),
-        (f"防伪 {res.provenance.status} | 位置 {res.stage2.status} | 清晰度 {res.stage3.clarity} | "
+        (f"防伪 {res.provenance.status} | "
+         + (f"双签 {res.multisign.n_signed_required}/{res.multisign.n_required}"
+            if res.multisign.enabled else f"位置 {res.stage2.status}")
+         + f" | 清晰度 {res.stage3.clarity} | "
          f"完整性 {res.stage3.completeness} | 检测 {res.stage1.top_score:.2f} | {res.total_ms:.0f}ms",
          (14, int(bar_h * 0.46)), (228, 228, 228), f2),
     ]
@@ -150,7 +164,21 @@ def draw_live(frame: np.ndarray, res, hud: np.ndarray | None) -> np.ndarray:
     vis = frame.copy()
     if res is not None:
         color = PALETTE.get(res.verdict, (220, 220, 220))
-        if res.stage2.slot:
+        if res.multisign.enabled:
+            for s in res.multisign.slots:
+                if not s.rect:
+                    continue
+                x1, y1, x2, y2 = [int(v) for v in s.rect]
+                sc = PALETTE.get(
+                    "pass" if (s.signed and s.position_ok is not False and not s.quality_fail)
+                    else ("reject" if (s.signed and (s.position_ok is False or s.quality_fail)) else "manual"),
+                    (0, 170, 255),
+                )
+                cv2.rectangle(vis, (x1, y1), (x2, y2), sc, 2)
+                tag = f"{s.role_label}:{'已签' if s.signed else '未签'}"
+                cv2.putText(vis, tag, (x1 + 4, max(18, y1 - 6)), cv2.FONT_HERSHEY_SIMPLEX,
+                            0.55, sc, 1, cv2.LINE_AA)
+        elif res.stage2.slot:
             x1, y1, x2, y2 = [int(v) for v in res.stage2.slot]
             cv2.rectangle(vis, (x1, y1), (x2, y2), (0, 170, 255), 2)
             cv2.putText(vis, "slot", (x1 + 4, max(18, y1 - 6)), cv2.FONT_HERSHEY_SIMPLEX,
@@ -182,7 +210,7 @@ def run_headless(args, pipe, cap, jsonl) -> int:
         read += 1
         if args.stride > 1 and (read - 1) % args.stride != 0:
             continue
-        res = pipe.run(frame, closeup=True)
+        res = run_frame(pipe, frame, args)
         processed += 1
         print(summary_line(res, processed, read), flush=True)
         write_record(jsonl, res, read)
@@ -238,7 +266,7 @@ def run_display(args, pipe, cap, jsonl) -> int:
                 time.sleep(0.005)
                 continue
             last_id = fid
-            res = pipe.run(frame, closeup=True)
+            res = run_frame(pipe, frame, args)
             hud = build_hud(frame.shape[1], res)
             with lock:
                 state["res"] = res
@@ -300,13 +328,17 @@ def main() -> int:
                     help="0/1=USB 摄像头；http://.../video=手机 MJPEG；rtsp://...；或视频文件")
     ap.add_argument("--config", default="configs/default.yaml")
     ap.add_argument("--weights", default=None, help="覆盖检测权重（例如 ONNX）")
-    ap.add_argument("--template", default=None, help="指定签名栏模板（默认按配置 auto）")
+    ap.add_argument("--template", default=None,
+                    help="指定模板（dual 模式默认用配置 camera.dual_template）")
+    ap.add_argument("--mode", choices=["dual", "closeup"], default="dual",
+                    help="dual=回单下半部分双签（默认）；closeup=单人签名栏特写")
     ap.add_argument("--no-sahi", action="store_true", help="关闭 SAHI 切片")
     ap.add_argument("--no-provenance", action="store_true", help="关闭防伪码校验（仅调试）")
-    ap.add_argument("--width", type=int, default=1920, help="请求的摄像头宽度（0=不设置；默认 1080p 特写，兼顾流畅度）")
+    ap.add_argument("--width", type=int, default=1920, help="请求的摄像头宽度（0=不设置；默认 1080p）")
     ap.add_argument("--height", type=int, default=1080, help="请求的摄像头高度（0=不设置）")
-    # 保留参数兼容旧脚本；实时摄像头现在固定为签名栏特写
-    ap.add_argument("--closeup", action="store_true", help="兼容旧命令；实时摄像头已固定为签名栏特写")
+    # 保留参数兼容旧脚本；等价于切换到旧版单人签名栏特写
+    ap.add_argument("--closeup", action="store_true",
+                    help="兼容旧命令；等价于 --mode closeup（单人特写）")
     ap.add_argument("--no-display", action="store_true", help="不开窗口，只打印/记录结果")
     ap.add_argument("--stride", type=int, default=1, help="no-display 时每 N 帧处理 1 帧")
     ap.add_argument("--max-frames", type=int, default=0, help="最多审核多少帧（0=不限）")
@@ -315,6 +347,8 @@ def main() -> int:
     ap.add_argument("--jsonl", default=None, help="逐帧结果写入 JSONL")
     ap.add_argument("--window", default="sigaudit-camera")
     args = ap.parse_args()
+    if args.closeup:
+        args.mode = "closeup"
 
     src = parse_source(args.source)
     cap = open_capture(src, args.width, args.height)
@@ -325,9 +359,13 @@ def main() -> int:
     jsonl = open_jsonl(args.jsonl)
     actual_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
     actual_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+    mode_text = "签名栏特写（单签）" if args.mode == "closeup" else "回单下半部分（双签）"
     print(f"[camera] 源={src!r} 配置={args.config} 防伪={'off' if args.no_provenance else 'on'}"
-          f" 模式=签名栏特写 采集={actual_w}x{actual_h}")
-    print("[camera] 提示：实时检测固定为签名栏特写，请让签名栏和防伪码同时清晰入镜，无需拍整张回单。")
+          f" 模式={mode_text} 采集={actual_w}x{actual_h}")
+    if args.mode == "closeup":
+        print("[camera] 提示：签名栏特写模式，请让签名栏和防伪码同时清晰入镜。")
+    else:
+        print("[camera] 提示：请让回单下半部分的客户/司机两个签名栏和防伪码同时清晰入镜。")
     if gui_available(args):
         print("[camera] 窗口按键：q / ESC 退出，s 保存当前截图")
         n = run_display(args, pipe, cap, jsonl)

@@ -1,0 +1,430 @@
+{
+  "n": 200,
+  "verdict_distribution": {
+    "reject": 166,
+    "manual": 8,
+    "pass": 26
+  },
+  "expected_distribution": {
+    "reject": 167,
+    "pass": 33
+  },
+  "slot_metrics": {
+    "customer": {
+      "gt_signed": 132,
+      "pred_signed": 132,
+      "tp": 132,
+      "fn": 0,
+      "fp": 0,
+      "quality_n": 112,
+      "clarity_ok": 112,
+      "completeness_ok": 110,
+      "recall": 1.0,
+      "clarity_acc": 1.0,
+      "completeness_acc": 0.9821
+    },
+    "driver": {
+      "gt_signed": 115,
+      "pred_signed": 115,
+      "tp": 115,
+      "fn": 0,
+      "fp": 0,
+      "quality_n": 105,
+      "clarity_ok": 105,
+      "completeness_ok": 104,
+      "recall": 1.0,
+      "clarity_acc": 1.0,
+      "completeness_acc": 0.9905
+    }
+  },
+  "script_detection": {
+    "cn": {
+      "gt_signed": 199,
+      "pred_signed": 199,
+      "tp": 199,
+      "fn": 0,
+      "fp": 0,
+      "quality_n": 0,
+      "clarity_ok": 0,
+      "completeness_ok": 0,
+      "recall": 1.0,
+      "clarity_acc": null,
+      "completeness_acc": null
+    },
+    "en": {
+      "gt_signed": 48,
+      "pred_signed": 48,
+      "tp": 48,
+      "fn": 0,
+      "fp": 0,
+      "quality_n": 0,
+      "clarity_ok": 0,
+      "completeness_ok": 0,
+      "recall": 1.0,
+      "clarity_acc": null,
+      "completeness_acc": null
+    }
+  },
+  "gt_missing_required": 153,
+  "missing_required_false_pass": 0,
+  "detection_miss": 0,
+  "detection_miss_false_pass": 0,
+  "extra": {
+    "n_gt_extra": 12,
+    "n_pred_extra": 13,
+    "out_of_slot_hit": 12
+  },
+  "auto_decision": {
+    "n": 192,
+    "correct": 191,
+    "accuracy": 0.9948,
+    "auto_pass_n": 26,
+    "auto_pass_correct": 25,
+    "auto_pass_precision": 0.9615
+  },
+  "manual_rate": 0.04,
+  "avg_ms": 32.0,
+  "p95_ms": 78.5,
+  "bad_cases": [
+    {
+      "file": "ms_00001.jpg",
+      "slot_state": "both",
+      "template": "wide_table_dual",
+      "expected": "pass",
+      "verdict": "manual",
+      "reasons": [
+        "uncertain_quality"
+      ],
+      "pred_slots": [
+        {
+          "role": "customer",
+          "signed": true,
+          "clarity": "uncertain",
+          "completeness": "pass"
+        },
+        {
+          "role": "driver",
+          "signed": true,
+          "clarity": "pass",
+          "completeness": "pass"
+        }
+      ],
+      "gt_slots": [
+        {
+          "role": "customer",
+          "signed": true,
+          "clarity": "clear",
+          "completeness": "complete"
+        },
+        {
+          "role": "driver",
+          "signed": true,
+          "clarity": "clear",
+          "completeness": "complete"
+        }
+      ]
+    },
+    {
+      "file": "ms_00043.jpg",
+      "slot_state": "both",
+      "template": "compact_dual",
+      "expected": "pass",
+      "verdict": "manual",
+      "reasons": [
+        "uncertain_quality"
+      ],
+      "pred_slots": [
+        {
+          "role": "customer",
+          "signed": true,
+          "clarity": "pass",
+          "completeness": "pass"
+        },
+        {
+          "role": "driver",
+          "signed": true,
+          "clarity": "uncertain",
+          "completeness": "pass"
+        }
+      ],
+      "gt_slots": [
+        {
+          "role": "customer",
+          "signed": true,
+          "clarity": "clear",
+          "completeness": "complete"
+        },
+        {
+          "role": "driver",
+          "signed": true,
+          "clarity": "clear",
+          "completeness": "complete"
+        }
+      ]
+    },
+    {
+      "file": "ms_00057.jpg",
+      "slot_state": "both",
+      "template": "wide_table_dual",
+      "expected": "pass",
+      "verdict": "manual",
+      "reasons": [
+        "uncertain_quality"
+      ],
+      "pred_slots": [
+        {
+          "role": "customer",
+          "signed": true,
+          "clarity": "uncertain",
+          "completeness": "pass"
+        },
+        {
+          "role": "driver",
+          "signed": true,
+          "clarity": "pass",
+          "completeness": "pass"
+        }
+      ],
+      "gt_slots": [
+        {
+          "role": "customer",
+          "signed": true,
+          "clarity": "clear",
+          "completeness": "complete"
+        },
+        {
+          "role": "driver",
+          "signed": true,
+          "clarity": "clear",
+          "completeness": "complete"
+        }
+      ]
+    },
+    {
+      "file": "ms_00116.jpg",
+      "slot_state": "both",
+      "template": "wide_table_dual",
+      "expected": "pass",
+      "verdict": "manual",
+      "reasons": [
+        "uncertain_quality"
+      ],
+      "pred_slots": [
+        {
+          "role": "customer",
+          "signed": true,
+          "clarity": "pass",
+          "completeness": "pass"
+        },
+        {
+          "role": "driver",
+          "signed": true,
+          "clarity": "uncertain",
+          "completeness": "pass"
+        }
+      ],
+      "gt_slots": [
+        {
+          "role": "customer",
+          "signed": true,
+          "clarity": "clear",
+          "completeness": "complete"
+        },
+        {
+          "role": "driver",
+          "signed": true,
+          "clarity": "clear",
+          "completeness": "complete"
+        }
+      ]
+    },
+    {
+      "file": "ms_00121.jpg",
+      "slot_state": "both",
+      "template": "compact_dual",
+      "expected": "pass",
+      "verdict": "manual",
+      "reasons": [
+        "uncertain_quality"
+      ],
+      "pred_slots": [
+        {
+          "role": "customer",
+          "signed": true,
+          "clarity": "uncertain",
+          "completeness": "pass"
+        },
+        {
+          "role": "driver",
+          "signed": true,
+          "clarity": "pass",
+          "completeness": "pass"
+        }
+      ],
+      "gt_slots": [
+        {
+          "role": "customer",
+          "signed": true,
+          "clarity": "clear",
+          "completeness": "complete"
+        },
+        {
+          "role": "driver",
+          "signed": true,
+          "clarity": "clear",
+          "completeness": "complete"
+        }
+      ]
+    },
+    {
+      "file": "ms_00131.jpg",
+      "slot_state": "both",
+      "template": "standard_bottom_dual",
+      "expected": "pass",
+      "verdict": "manual",
+      "reasons": [
+        "uncertain_quality"
+      ],
+      "pred_slots": [
+        {
+          "role": "customer",
+          "signed": true,
+          "clarity": "pass",
+          "completeness": "pass"
+        },
+        {
+          "role": "driver",
+          "signed": true,
+          "clarity": "uncertain",
+          "completeness": "pass"
+        }
+      ],
+      "gt_slots": [
+        {
+          "role": "customer",
+          "signed": true,
+          "clarity": "clear",
+          "completeness": "complete"
+        },
+        {
+          "role": "driver",
+          "signed": true,
+          "clarity": "clear",
+          "completeness": "complete"
+        }
+      ]
+    },
+    {
+      "file": "ms_00140.jpg",
+      "slot_state": "both",
+      "template": "standard_bottom_dual",
+      "expected": "pass",
+      "verdict": "manual",
+      "reasons": [
+        "uncertain_quality"
+      ],
+      "pred_slots": [
+        {
+          "role": "customer",
+          "signed": true,
+          "clarity": "pass",
+          "completeness": "pass"
+        },
+        {
+          "role": "driver",
+          "signed": true,
+          "clarity": "uncertain",
+          "completeness": "pass"
+        }
+      ],
+      "gt_slots": [
+        {
+          "role": "customer",
+          "signed": true,
+          "clarity": "clear",
+          "completeness": "complete"
+        },
+        {
+          "role": "driver",
+          "signed": true,
+          "clarity": "clear",
+          "completeness": "complete"
+        }
+      ]
+    },
+    {
+      "file": "ms_00168.jpg",
+      "slot_state": "both",
+      "template": "standard_bottom_dual",
+      "expected": "pass",
+      "verdict": "manual",
+      "reasons": [
+        "uncertain_quality"
+      ],
+      "pred_slots": [
+        {
+          "role": "customer",
+          "signed": true,
+          "clarity": "pass",
+          "completeness": "pass"
+        },
+        {
+          "role": "driver",
+          "signed": true,
+          "clarity": "pass",
+          "completeness": "uncertain"
+        }
+      ],
+      "gt_slots": [
+        {
+          "role": "customer",
+          "signed": true,
+          "clarity": "clear",
+          "completeness": "complete"
+        },
+        {
+          "role": "driver",
+          "signed": true,
+          "clarity": "clear",
+          "completeness": "complete"
+        }
+      ]
+    },
+    {
+      "file": "ms_00185.jpg",
+      "slot_state": "both",
+      "template": "standard_bottom_dual",
+      "expected": "reject",
+      "verdict": "pass",
+      "reasons": [],
+      "pred_slots": [
+        {
+          "role": "customer",
+          "signed": true,
+          "clarity": "pass",
+          "completeness": "pass"
+        },
+        {
+          "role": "driver",
+          "signed": true,
+          "clarity": "pass",
+          "completeness": "pass"
+        }
+      ],
+      "gt_slots": [
+        {
+          "role": "customer",
+          "signed": true,
+          "clarity": "clear",
+          "completeness": "complete"
+        },
+        {
+          "role": "driver",
+          "signed": true,
+          "clarity": "clear",
+          "completeness": "broken"
+        }
+      ]
+    }
+  ]
+}

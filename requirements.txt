@@ -34,3 +34,5 @@ pyarrow>=14.0
 
 # Web 演示（可选）
 gradio>=4.0
+# Python 3.13 移除了标准库 cgi；Web 服务在 3.13 下需要这个兼容包
+legacy-cgi>=2.6; python_version >= "3.13"

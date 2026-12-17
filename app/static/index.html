@@ -156,6 +156,14 @@
       <div class="quality-row" id="qualityList"></div>
     </div>
 
+    <div class="card" id="multisignCard" hidden>
+      <div class="card-head">
+        <h2>多方会签</h2>
+        <span class="hint" id="multisignHint"></span>
+      </div>
+      <div class="quality-row" id="multisignList"></div>
+    </div>
+
     <div class="card" id="metricsCard" hidden>
       <div class="card-head">
         <h2>传统指标</h2>
@@ -178,7 +186,7 @@
   <div class="cam-view-head">
     <div>
       <h2>实时摄像头</h2>
-      <span class="sub">签名栏特写 · 低分辨率预检 · 最新连续 3 帧综合</span>
+      <span class="sub">回单下半部分双签 · 低分辨率预检 · 最新连续 3 帧综合</span>
     </div>
     <span class="pill" id="camMetaPill">未连接</span>
   </div>
@@ -201,22 +209,28 @@
     <div class="cam-controls">
       <button class="chip-btn is-active" id="camStart" type="button">开启摄像头</button>
       <button class="chip-btn" id="camStop" type="button" disabled>停止</button>
+      <button class="chip-btn" id="camLock" type="button" disabled
+              title="把当前回单的签收框位置保存为参考，之后自动跟踪回单">锁定签收框</button>
       <label class="cam-check"><input type="checkbox" id="camAuto" checked> 自动实时</label>
       <label class="cam-check"><input type="checkbox" id="camAutoShot" checked> 自动采样</label>
-      <span class="pill" title="实时检测固定为签名栏特写">取景：签名栏特写</span>
+      <span class="pill" title="实时检测固定为回单下半部分双签">取景：回单下半部分（双签）</span>
       <select class="chip-select" id="camDevice" title="选择摄像头"><option value="">选择摄像头</option></select>
       <label class="cam-check" id="camZoomWrap" hidden>变焦 <input type="range" id="camZoom" min="1" max="1" step="0.1"></label>
     </div>
     <p class="cam-note">
-      实时检测固定为「签名栏特写」：请让签名栏和防伪码同时清晰入镜，不需要拍整张回单。
-      系统先以低分辨率做快速预检（反光/阴影/二维码/签名），预检就绪后持续采集高清帧；
+      实时检测固定为「回单下半部分（双签）」：请让客户签收、司机签字两个签名栏和防伪码同时清晰完整入镜，不需要拍整张回单。
+      系统先以低分辨率做快速预检（反光/阴影/二维码等），预检就绪后持续采集高清帧；
       服务端始终只保留并综合最近连续 3 帧：每来一帧窗口滑动一帧，而不是抓 3 帧后停下等下一批。
-      特写模式下位置校验跳过，避免局部取景被误判为“签名不在签名栏”。
-      画面按 1080p（1920×1080）采集，特写只需让签名栏与防伪码清晰占据画面，兼顾流畅度与识别。
+      每帧先做签名检测；检出两个签名时，橙色参考框会自动套在两个签名框上（左司机、右客户），
+      不再依赖固定模板坐标；只检出一个签名或需要严格按印刷栏位时，才回退到纸张四角/参考画面映射模板。
+      随后分别做清晰度/完整性评级，最后按与整页静态审核相同的多签规则判定（缺签、重复、偏离栏位、质量不合格都会给出原因）。
+      防伪码校验逻辑不变：仍需二维码有效并命中签发登记表。
+      画面按 1080p（1920×1080）采集，取景只需覆盖回单下半部分：两个签名栏和防伪码都要完整入镜并留一点边距。
       不要贴得过近：签名和防伪码要完整入镜并留一点边距，否则近距离失焦或裁切会造成逐帧漏检。手机/局域网无法使用浏览器权限时，
       改用本机脚本：<code>python scripts/camera_audit.py --source 0</code>（USB）或
       <code>--source http://手机IP:8080/video</code>（IP Webcam），详见 README。
-      <br>最新连续 3 帧逐帧完整审核，取判定最佳的一帧出结论；回单移走、空白或扫码/签名不再就绪时，旧结论会自动失效为“未就绪”，恢复后从新的连续 3 帧重新采样。
+      <br>最新连续 3 帧逐帧完整审核，取判定最佳的一帧出结论；回单移走、空白或防伪码不再就绪时，旧结论会自动失效为“未就绪”，恢复后从新的连续 3 帧重新采样。
+      <br>两个签名都检出时，参考框会自动跟着签名框移动；如果只检出一个签名，或想按印刷栏位固定参考，可先把回单与橙色框对齐，再点「锁定签收框」，之后会用画面特征匹配跟随回单。
     </p>
   </section>
 

@@ -175,11 +175,27 @@ def main() -> int:
             print(f"类别: {res.category}" + (f"（{res.category_detail}）" if res.category_detail else ""))
             print(f"阶段1 检测: {len(res.stage1.detections)} 个框, 最高分 {res.stage1.top_score:.3f}, "
                   f"{res.stage1.elapsed_ms:.0f}ms, 模型 {res.stage1.model}")
-            print(f"阶段2 位置: {res.stage2.status} (method={res.stage2.method}, "
-                  f"overlap={res.stage2.overlap:.3f}) {res.stage2.reason}")
+            if res.multisign.enabled:
+                print("阶段2 位置: 双签模式已跳过（由多方会签按栏位匹配）")
+            else:
+                print(f"阶段2 位置: {res.stage2.status} (method={res.stage2.method}, "
+                      f"overlap={res.stage2.overlap:.3f}) {res.stage2.reason}")
             print(f"阶段3 质量: 清晰度={res.stage3.clarity}({res.stage3.clarity_conf:.3f}) "
                   f"完整性={res.stage3.completeness}({res.stage3.completeness_conf:.3f}) "
                   f"评分器={res.stage3.grader}")
+            if res.multisign.enabled:
+                print("多方会签:")
+                for s in res.multisign.slots:
+                    state = "已签" if s.signed else "未签"
+                    detail = ""
+                    if s.signed:
+                        detail = (f", 清晰度={s.quality.clarity}({s.quality.clarity_conf:.3f}), "
+                                  f"完整性={s.quality.completeness}({s.quality.completeness_conf:.3f})")
+                    print(f"  - {s.role_label}({s.role}, {'必填' if s.required else '选填'}): "
+                          f"{state}{detail}")
+                if res.multisign.extras:
+                    for e in res.multisign.extras:
+                        print(f"  - 额外签名: {e.kind} {e.reason}")
             m = res.stage3.metrics
             print(f"        指标: lap_var={m.lap_var:.1f} fill={m.fill_ratio:.4f} "
                   f"largest_cc={m.largest_cc_ratio:.4f} small_cc={m.small_cc_count} "

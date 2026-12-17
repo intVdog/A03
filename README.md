@@ -45,8 +45,9 @@ python scripts/run_audit.py --input 回单.jpg --config configs/deploy_onnx.yaml
 
 环境说明：本机原本没有 conda，且 `$HOME` 在沙箱内只读，因此 conda 根前缀被重定向到
 `env/mamba`（micromamba 管理，环境名 `sigaudit`）。`scripts/env.sh` 已封装全部路径，
-`source` 一次即可，无需手工激活。多页 PDF 支持依赖系统 poppler-utils 的 `pdftoppm`
-（当前环境已安装；缺失时 PDF 入口会给出明确提示）。
+`source` 一次即可，无需手工激活。若没有 micromamba 环境、但项目内已有
+`env/venv`（Python venv），`scripts/env.sh` 会自动回退到该 venv。多页 PDF 支持依赖系统
+poppler-utils 的 `pdftoppm`（当前环境已安装；缺失时 PDF 入口会给出明确提示）。
 
 > 仓库说明：`env/` 与 `data/raw/` 不提交到 Git（分别用 `scripts/setup_env.sh` 和
 > `tools/fetch_datasets.py` 重建/下载）；构建好的训练/评测数据在 `data/`，权重在
@@ -65,6 +66,7 @@ configs/
 src/sigaudit/
   detector.py           # 阶段1：YOLO + SAHI 切片（自实现 NMS 合并 / 可选 sahi 库后端）
   position.py           # 阶段2：模板规则 + 版面分析（霍夫直线 + 形态学单元格）
+  multisign.py          # 阶段2.5：多方会签栏位分配 + 分栏汇总
   quality.py            # 阶段3：传统指标（拉普拉斯方差/填充率/连通域/笔画宽度）
   classifier.py         # 阶段3：MobileNetV3-Small + 手工特征融合，双分类头
   decision.py           # 决策层：双阈值三分判决（合格/不合格/转人工）
@@ -81,8 +83,10 @@ tools/
   fix_lfs.py            # 修复 git clone 得到的 LFS 指针文件
   gen_synthetic_receipts.py  # 合成回单：表格/红章/签名栏 + 质量标签
   gen_handwriting_receipts.py  # 中英文手写签名回单（训练/评测，带质量与位置标签）
+  gen_multisign_receipts.py     # 多方会签回单（客户/司机栏，中文为主 + 英文少量）
   gen_cn_signature_set.py    # 纯中文楷体签名评测集（80 张）
   eval_handwriting.py        # 中英文手写评测：按文种拆分 检测/位置/质量/端到端
+  eval_multisign.py          # 多方会签评测：分栏检测/缺签/质量/端到端
   prepare_dataset.py    # 汇总为 YOLO 检测数据集
   train_detector.py     # 阶段1 微调（yolov8n/s，CPU 可跑）
   build_quality_dataset.py   # ROI 裁剪 + 传统指标预标注
@@ -108,7 +112,8 @@ scripts/
   run_audit.py          # 批量审核 CLI
   camera_audit.py       # 实时摄像头：USB / 手机 IP Webcam / RTSP / 视频文件
 app/webapp.py           # 标准库 HTTP 服务（静态资源 + JSON API）
-app/static/             # 前端：index.html / style.css / app.js / camera.js / queue.js（单页切换上传审核/摄像头）
+app/static/             # 前端：index.html / style.css / app.js / camera.html / camera.js / queue.js（单页切换上传审核/摄像头）
+tests/                  # 单元测试（多方会签栏位分配/决策）
 environment.yml         # conda 环境定义
 weights/                # 权重（检测 + 质量分类器）
 data/                   # 数据集（raw / synthetic / detection / quality）
@@ -127,6 +132,8 @@ outputs/                # 评测结果 JSON / 打印测试单；大体积训练/
 | 合成中文签名回单（`data/cn_signature`） | 80 张，楷体中文姓名 | 纯中文评测集 |
 | 中英文手写签名回单（`data/handwriting`） | 800 张（中文 420 / 英文 289 / 无签名 91） | 检测 + 质量 + 位置 |
 | 中英文手写签名评测集（`data/handwriting_eval`） | 200 张（中文 99 / 英文 78 / 无签名 23） | 仅评测 |
+| 多方会签回单（`data/multisign`） | 800 张：客户/司机双栏，中文签名 851 / 英文 196 | 多签功能演示与后续检测微调 |
+| 多方会签评测集（`data/multisign_eval`） | 200 张：双签/单签/缺签/质量异常/栏外签名 | 多签评测（固定不参与训练） |
 
 合成回单刻意复现真实痛点：**红章与签名重叠**、细笔画、模糊、笔画断裂、签名签错位置。
 它同时输出三类真值标签（`data/synthetic/meta.jsonl`）：
@@ -159,6 +166,9 @@ outputs/                # 评测结果 JSON / 打印测试单；大体积训练/
   框几何取两次并集（切片框常只框住一条横画）；避免空白单据被切片误检。
 - **低置信增强**：原始分数 < `enhance_below`（默认 0.75）时再试灰度图 / BGR 最大通道，
   只有与原最佳框重叠且分数更高的候选才替换（真实手写拍照更稳；见 8.9）。
+- **零检测灰度兜底**：彩色图完全没有任何框时，用灰度图再试一次（红/彩笔签名在灰度下常更明显）；
+  仅当最高分 ≥ `empty_top`（默认 0.60），或至少 2 个框 ≥ `empty_two`（默认 0.50）时才采纳，
+  避免空白单据被误检。见 8.11。
 - **置信度校准**：`detector.calibration` 指向 Platt 参数文件；报告/决策使用校准后概率，
   原始 YOLO 分数保存在 `raw_score`。阈值仍按原始分数配置，流水线自动映射（见 8.9）。
 - **检测器可替换**：任何 ultralytics 权重或导出的 ONNX 都直接可用；换权重后重跑校准。
@@ -176,11 +186,65 @@ outputs/                # 评测结果 JSON / 打印测试单；大体积训练/
 
 3. **模板自动选择**（`position.template: auto`）：把版面分析的候选单元格与模板库逐个比
    IoU，≥0.9 才采用对应模板，否则回退 `default`。新版 A4 打印回单的客户签收栏模板是
-   `print_a4`（[0.379, 0.781, 0.710, 0.895]），旧合成版式仍用 `standard_bottom` /
-   `wide_table` / `compact`。Web 工具栏也有模板下拉，可手动指定。
+   `print_a4`（[0.379, 0.781, 0.710, 0.895]），双签版是 `print_a4_dual`
+   （客户中间、司机左侧）；旧合成版式仍用 `standard_bottom` / `wide_table` / `compact`。
+   Web 工具栏也有模板下拉，可手动指定。
 
 任一不可用（未配置模板 / 版面分析失败）时降级为 `skipped`，即"不做位置校验，只输出
 检测和质量结果"，不会阻塞后续流程。
+
+### 阶段2.5 多方会签（`multisign.py`）
+
+面向"客户签收 + 司机签字"等多栏回单：从"检查一个签名"扩展为"检查一次签收是否齐全"。
+
+- **模板驱动**：`configs/templates.yaml` 的每个 slot 可写 `roles` / `required`。
+  新增 `standard_bottom_dual` / `wide_table_dual` / `compact_dual` /
+  `print_a4_dual` 四种双签模板；
+  `auto` 模式在检测到多个签名且能填满某个多栏模板的全部必填栏时会自动选入多栏模板；
+  否则仍按原单签逻辑走，避免旧版式被误判缺签。
+- **自动贴框**：`position.auto_slots_from_detections: true`（默认开启）。仅实时模式
+  恰好检出两个签名时，直接用两个检测框（略外扩）作为客户/司机参考栏位，
+  左司机右客户；这样不需要先手动锁定参考画面，换新版式也不用反复调模板坐标。
+  静态上传不启用该逻辑，仍按表单印刷签收栏做位置校验；未检满两个签名时实时模式
+  仍走模板 / 参考画面跟踪逻辑。
+- **不再做独立签名栏位置阶段**：双签/会签模式跳过 stage2，前端也不显示"签名栏位置"；
+  角色由模板栏位归类，签名允许有一定偏移。
+- **50% 匹配规则**：检测框先一对一归到栏位；静态上传按表单的**原始印刷栏位**
+  （不额外外扩）计算交集，不足检测框面积的 50% 时判 `slot_mismatch_*`
+  （签名偏离签名栏超过 50%），不合格。实时取景的自动贴框/模板回退仍使用外扩后的
+  栏位，保持动态检测原有行为。
+  同一栏位多出的框判"重复签名"，所有栏位之外的额外框判 `extra_signature`。
+- **分栏质量**：每个已签栏位独立调用现有质量评分器（不重训），分别输出清晰度/完整性。
+- **汇总判决**：
+  - 必填栏缺签 → `missing_signature_customer` / `missing_signature_driver`，判不合格；
+  - 签名偏离所属栏位超过 50% → `slot_mismatch_customer` / `slot_mismatch_driver`，判不合格；
+  - 任一已签栏模糊/断裂 → 带角色的 `blur_*` / `broken_*`，判不合格；
+  - 重复签名、栏外签名 → 判不合格；
+  - 任一所签栏质量不确定 → `uncertain_quality` 转人工；
+  - 所有必填栏已签且质量合格 → 合格。
+- **数据**：`tools/gen_multisign_receipts.py` 复用现有回单底版、客户/司机栏坐标和字体，
+  生成中文为主的带真值多签数据；`slots` 字段记录每个角色的是否签名、清晰度、完整性和框。
+  不会覆盖原有 `data/synthetic`、`data/handwriting*`。
+- **不识别名字**：谁签的由模板栏位决定；本模块不做姓名 OCR，也不判断"是不是本人"。
+
+用法：
+
+```bash
+# 生成训练/评测数据
+python tools/gen_multisign_receipts.py --n 800 --out data/multisign --seed 101
+python tools/gen_multisign_receipts.py --n 200 --out data/multisign_eval --seed 202
+
+# 指定双签模板跑一张图（关闭防伪码仅用于演示）
+python scripts/run_audit.py --input data/multisign_eval/images/ms_00000.jpg \
+       --template wide_table_dual --no-provenance
+
+# 批量评测：分栏检测、缺签误放、质量、端到端
+python tools/eval_multisign.py --data data/multisign_eval \
+       --out outputs/eval_multisign.json
+
+# Web 演示：上传多签图片，工具栏选择对应双签模板
+python app/webapp.py --port 7860 --no-provenance
+```
 
 ### 阶段3 质量分级（`quality.py` + `classifier.py`）
 
@@ -216,6 +280,8 @@ python tools/fetch_datasets.py                 # 下载公开数据
 python tools/fix_lfs.py --root data/raw/libreyolo_signatures \
                        --repo datasets/LibreYOLO/signatures-xc8up
 python tools/gen_synthetic_receipts.py --n 1000
+python tools/gen_multisign_receipts.py --n 800 --out data/multisign --seed 101
+python tools/gen_multisign_receipts.py --n 200 --out data/multisign_eval --seed 202
 python tools/prepare_dataset.py                # -> data/detection（data.yaml）
 
 # 阶段1
@@ -230,6 +296,7 @@ python tools/calibrate_thresholds.py --write-ckpt --write-config
 # 评测
 python tools/evaluate.py detect --weights weights/signature_yolo_v2.pt
 python tools/evaluate.py audit  --config configs/default.yaml
+python tools/eval_multisign.py --data data/multisign_eval --out outputs/eval_multisign.json
 ```
 
 训练完成后把最优权重放到 `weights/signature_yolo_best.pt`（`configs/default.yaml` 的默认路径）。
@@ -282,6 +349,9 @@ python tools/evaluate.py audit  --config configs/default.yaml
 - **流水线**：每层显示状态（通过 / 不通过 / 跳过 / 待人工）与耗时；
   默认最前面有「防伪来源」行，关闭防伪码时少一行。
 - **质量分级**：清晰度、完整性的判定置信度进度条（tooltip 里是占位概率）。
+- **多方会签**：双签/会签模式不显示独立的"签名栏位置"阶段；「多方会签」卡片逐栏列出
+  客户/司机是否已签、与栏位匹配度（重叠不足 50% 显示不匹配）、清晰度/完整性；
+  缺签、偏离、模糊等原因按角色显示（如 `missing_signature_driver`）。
 - **传统指标**：拉普拉斯方差、填充率、最大连通域占比、碎连通域数、笔画宽度、墨迹占比。
 - **真值对照**：示例库 18 张（含 2 张已签发）。默认开启防伪码校验后，未签发样本的
   真值按当前策略显示为「·无防伪码（应拒）」，界面直接显示「真值 vs 预测」是否一致。
@@ -304,14 +374,16 @@ python tools/evaluate.py audit  --config configs/default.yaml
 | GET | `/sample/<name>` | 示例图片 |
 | GET | `/camera` | 统一前端的实时摄像头视图（与 `/` 同一份页面） |
 | GET | `/api/templates` | 模板列表（前端下拉用） |
-| POST | `/api/precheck` | 实时签名栏特写预检：反光/阴影/空白、二维码、签名与是否可开始滚动采样 |
-| POST | `/api/camera/frame` | 摄像头滚动窗口：每次上传 1 帧；服务端缓存逐帧结果、窗口始终滑动到最近连续 3 帧，返回综合结论（不足 3 帧返回 `sampling`）；实时窗口固定签名栏特写 |
-| POST | `/api/audit` | 审核：multipart `file=` 或 JSON `{"sample": "..."}`；`annotated=0` 跳过标注图；`position=template/layout/none`；`closeup=1` 启用签名栏特写策略（跳过位置校验并用多裁切质量 TTA）；`rectify=1` 自动裁边校正 |
+| POST | `/api/precheck` | 实时回单下半部分预检：反光/阴影/空白、二维码与是否可开始滚动采样；预检不强制必须已看到签名，便于两栏未签/缺签也能进入判定 |
+| POST | `/api/camera/frame` | 摄像头滚动窗口：每次上传 1 帧；服务端缓存逐帧结果、窗口始终滑动到最近连续 3 帧，返回综合结论（不足 3 帧返回 `sampling`）；实时窗口检出两个签名时自动贴框，否则按 `camera_lower_dual` 下半部分双签模板分配客户/司机栏位 |
+| POST | `/api/camera/reference` | 锁定当前实时画面为参考帧并保存两个签收栏；后续帧用特征匹配跟踪这张回单的位置 |
+| POST | `/api/audit` | 审核：multipart `file=` 或 JSON `{"sample": "..."}`；`annotated=0` 跳过标注图；`position=template/layout/none`；`closeup=1` 启用特写检测/质量 TTA，未指定模板时跳过位置校验；`rectify=1` 自动裁边校正 |
 | POST | `/api/audit_consensus` | 一次性上传 2~4 帧做多帧综合（离线队列/批处理/调试；摄像头在线实时模式走 `/api/camera/frame`） |
 | POST | `/api/jobs` | 提交图片/多页 PDF 异步批处理任务 |
 | GET | `/api/jobs/<id>` | 查询批处理进度与结果 |
 
-返回同时包含扁平字段（兼容）与分层结构：`detections` / `slot` / `quality` / `timings` / `gt`。
+返回同时包含扁平字段（兼容）与分层结构：`detections` / `slot` / `quality` /
+`multisign` / `timings` / `gt`。
 
 **UI 自动化测试**（开发用，需要 `puppeteer-core` 与 chrome-headless-shell）
 
@@ -510,6 +582,95 @@ python tools/benchmark.py --n 30 --compare-sahi
 > 注意：`configs/detector_calibration.json` 是针对当前权重拟合的。更换检测权重后请重跑
 > `python tools/fit_calibration.py`；若找不到校准文件，系统会自动退回原始分数。
 
+### 8.10 多方会签（本轮新增）
+
+**数据**：`tools/gen_multisign_receipts.py` 用现有客户/司机栏位渲染中英文姓名，
+生成 800 张训练集（中文签名 851 / 英文 196）和 200 张固定评测集（中文 199 / 英文 48）；
+包含双签、只签客户、只签司机、都未签、模糊/断裂和少量栏外额外签名。每张图带
+`slots` 真值（角色、是否签名、清晰度、完整性、框）。
+
+**200 张评测集结果（复用现有检测/质量权重，未重训；`outputs/eval_multisign.json`）**：
+
+| 指标 | 结果 |
+| --- | --- |
+| 客户栏位检测召回 | 132 / 132 = 100% |
+| 司机栏位检测召回 | 115 / 115 = 100% |
+| 缺必填栏时自动放行（bad pass） | 0 / 153 个缺签栏位 = 0% |
+| 含栏外额外签名样本 | 12 / 12 张均判不合格（额外签名或匹配度不足，不会自动放行） |
+| 自动判定准确率（pass/reject，排除转人工） | 193 / 194 = 99.48% |
+| 自动通过精确率 | 27 / 28 = 96.43% |
+| 转人工率 | 6 / 200 = 3% |
+| 客户栏质量准确率（清晰度 / 完整性） | 99.15% / 95.73% |
+| 司机栏质量准确率（清晰度 / 完整性） | 100% / 99.07% |
+| 稳态平均/P95 延迟 | 58.0 ms / 123.2 ms（CPU，不含首条模型加载） |
+
+逐栏检测与缺签判断达到目标；剩余 1 张误放来自原有质量模型把“司机栏断裂”判为完整
+（`ms_00185.jpg`），与多方逻辑无关，属于原有质量层误差。单签回归：
+`eval_handwriting.py` 在 `data/handwriting_eval` 上的结果与改动前一致
+（中文端到端 0.828 / 英文 0.910）。
+
+![多方会签示例：栏外签名 / 只签客户 / 质量不合格 / 只签司机 / 都未签 / 双签通过](docs/multisign-demo.jpg)
+
+### 8.11 彩色/红笔签名零检测兜底与 auto 多签
+
+**问题**：一张红笔双签回单（1133×1534）在前端显示
+“未检测到签名”。复现结果：彩色输入在 conf 0.01 下仍然是 **0 个框**；改为灰度图后能检出
+2 个签名框（原始分 0.578 / 0.506，校准后 0.768 / 0.631）。原 `enhance_below` 分支要求
+“已有候选框”才触发，因此彩色图零检测时不会尝试灰度；同时前端模板为“自动”，原 auto
+逻辑也不会选双签模板。
+
+**修复**：
+
+1. `SignatureDetector` 增加 `empty_fallback`（默认开启）：彩色图零检测时用灰度图重试，
+   仅在 `top ≥ 0.60` 或至少 2 个框 `≥ 0.50` 时采纳，避免空白单据误检；
+2. `auto` 模式在检测到多个签名且能填满某个多栏模板的全部必填栏时，自动选择多栏模板
+   （`select_multi_template`）；单签图片仍然走原 auto 单签逻辑。
+
+**验证**：
+
+- 原图使用 `--no-provenance` + `auto`：修复前 0 框、`未检测到签名`，修复后能检出
+  2 个签名框；最终结论还要经过 8.12 的模板选择与 50% 栏位匹配，本图最终因司机签名
+  偏离栏位判不合格；
+- 278 张现有无签名负样本（合成 164、手写 91、手写评测 23）回归：修复后仍有
+  **0 张**出现检测框；
+- 多方会签 200 张评测集与单签 `eval_handwriting` 回归结果不变。
+
+### 8.12 双签取消独立位置阶段，改为 50% 栏位匹配
+
+**需求**：双人签收时不再走"签名栏位置"阶段，但签名偏离所属栏位超过 50% 仍算不匹配；
+缺签、质量不合格也仍判不合格。
+
+**实现**：
+
+- 多签模式下 `stage2` 直接标记 `skipped`；前端流水线不显示"签名栏位置"这一行。
+- 多签模块先一对一分配栏位，允许签名框有偏移；静态上传随后按
+  `检测框与表单原始印刷栏位的交集 / 检测框面积` 计算匹配度（实时取景按外扩栏位）。
+- 匹配度 `< 0.50` → `slot_mismatch_customer` / `slot_mismatch_driver`，判不合格；
+  缺签 → `missing_signature_*`；质量不合格/不确定仍走原有 `blur_*` / `broken_*` /
+  `uncertain_quality`。同一栏位重复签名仍判不合格，所有栏位之外的额外框判 `extra_signature`。
+
+**验证**（auto 模板，按版面选择签收栏模板）：
+
+```text
+6.png：自动选择 wide_table_dual（旧的宽松 dual_sign 不参与自动选择）
+  客户签收：重叠超过 50%，匹配
+  司机签字：重叠 0.0%，不匹配
+  stage2：skipped
+  结论：不合格（slot_mismatch_driver）
+
+1.png：自动选择 standard_bottom_dual
+  客户签收：按原始栏位重叠不足 50%，不匹配
+  司机签字：重叠 85.0%，匹配
+  结论：不合格（slot_mismatch_customer）
+```
+
+说明：旧的通用 `dual_sign` 模板坐标过宽（包含标签区域），会让"整份签名签在栏外"
+也被算成高重叠；现在它只在显式指定时使用。自动模式先用"签名框能填满模板必填栏"
+严格匹配；匹配不上时再用版面分析选本项目的双签版式模板，最后才回退单签模板。
+50% 偏差规则因此能真正拦截偏栏签名。
+
+![6.png：司机签名在签收栏外，按 50% 匹配规则判不合格](docs/multisign-mismatch-6.jpg)
+
 ## 9. 防伪码校验（默认开启：无有效码即不合格）
 
 > 默认配置 `provenance.enabled=true`、`decision.require_provenance=true`、
@@ -609,29 +770,51 @@ python scripts/run_audit.py --input 照片.jpg --registry outputs/print/ledger.j
 1. 执行 `./start.sh`（或 `python app/webapp.py --port 7860`）；
 2. 打开 `http://127.0.0.1:7860`，点顶栏「实时摄像头」；也可直接打开 `http://127.0.0.1:7860/camera`
    （同一份前端，默认切到摄像头视图）；
-3. 点击「开启摄像头」并允许权限。实时检测**固定为签名栏特写**（不提供整张回单取景，
-   也不提供模板下拉）；请让签名栏和防伪码同时清晰入镜。实时模式采用**低分辨率预检 + 高清
-   滚动窗口**两段式：预检检查反光/阴影/空白、二维码和签名，并按特写提示调整；预检就绪后，
-   浏览器持续采集高清帧、每帧提交一次 `/api/camera/frame`，服务端把窗口滑动到**最近连续
-   3 帧**后逐帧审核、取判定最佳的一帧出结论，不做置信度/质量平均。每来一帧窗口就滑一帧，而不是抓 3 帧后停一段时间
-   再抓下一批；不足 3 帧时页面显示「采样中 n/3」。页面实时叠加签名框和防伪码框，右侧显示
-   结论/类别/原因/防伪状态；支持「停止」「自动实时」「自动采样」、切换摄像头。
-   特写模式不要求整页版面：**位置校验跳过**，避免局部画面被误判为“签名不在签名栏”；质量
-   分级采用多裁切 ROI TTA（默认裁切已明确通过时提前跳过，减少耗时的三倍质量推理）；检测低置信
-   时追加增强视图，低光下用 gamma/自动对比度多视图一致复核；滚动帧若偶发漏检，用预检刚给出的
-   签名框对当前高清帧做局部 ROI 复核（旧框不会直接充当当前结果，擦除签名也不会被误补）。
+3. 点击「开启摄像头」并允许权限。实时检测**固定为回单下半部分（双签）**（不提供整张回单
+   取景，也不提供模板下拉）；请让客户签收、司机签字两个签名栏和防伪码同时清晰入镜。
+   实时模式采用**低分辨率预检 + 高清滚动窗口**两段式：预检检查反光/阴影/空白、二维码，
+   防伪码仍按原来的逻辑校验（必须有效且命中签发登记表）；预检不再要求“必须先看到签名”，
+   因此两栏都未签/缺签也能进入最终判定。预检就绪后，浏览器持续采集高清帧、每帧提交一次
+   `/api/camera/frame`，服务端把窗口滑动到**最近连续 3 帧**后逐帧审核、取判定最佳的一帧
+   出结论，不做置信度/质量平均。每来一帧窗口就滑一帧，而不是抓 3 帧后停一段时间再抓下一批；
+   不足 3 帧时页面显示「采样中 n/3」。页面实时叠加双签栏位框、实际签名框和防伪码框，右侧
+   显示结论/类别/原因/防伪状态；支持「停止」「自动实时」「自动采样」、切换摄像头。
+
+   每帧先做签名检测：检出两个签名时直接**自动贴框**（见下）；只有没检满两个签名时，
+   才按下半部分双签模板（`configs/default.yaml` 的 `camera.dual_template`，默认
+   `camera_lower_dual`）把检测框分配给客户签收/司机签字栏位并检查位置重叠 →
+   逐栏做清晰度/完整性质量评级 → 调用与整页静态审核相同的多签决策规则（缺签、重复签名、
+   偏离栏位、质量不合格均给出角色级原因）。
+   **自动贴框**：实时帧里检出两个签名时，服务端直接以这两个签名框（外扩 15%）作为参考
+   栏位，左司机、右客户，橙色参考框随签名一起移动；这样不依赖固定模板坐标，换新版式
+   或回单摆放位置变化时无需重新标模板。该行为可由 `position.auto_slots_from_detections`
+   关闭。
+   自动贴框的帧不使用透视校正；回退到模板时，会先用纸张四角做透视校正，把可见下半部分
+   映射到固定宽高比，再把模板栏位反向映射回当前帧的源坐标；签名检测、防伪码校验和页面
+   叠加仍全部使用原始摄像头帧。
+   模板与判定逻辑不依赖 OCR。透视校正开关与下半部分宽高比可用
+   `camera.use_document_quad`、`camera.lower_half_aspect` 调整。
+   如果每次放置回单的位置差异很大，或者纸张四角不在画面里（只剩下半部分），
+   可先把回单摆到与画面中的橙色参考框对齐，再点「锁定签收框」。系统会把当前帧
+   保存为参考画面（`configs/camera_reference.jpg` + 同名 `.json`，本地运行状态已
+   gitignore），之后每帧用 SIFT（不可用时 ORB）匹配参考画面的表格/文字特征，把
+   参考框映射到当前帧；回单平移、缩放、旋转时参考框会自动跟随。换一张版式不同的
+   回单时重新锁定即可。
+   质量分级保留多裁切 ROI TTA（默认裁切已明确通过时提前跳过），检测低置信时追加增强视图、
+   低光下用多视图一致复核；滚动帧若偶发漏检，用预检刚给出的签名框对当前高清帧做局部 ROI
+   复核（旧框不会直接充当当前结果，擦除签名也不会被误补）。
    页面按 1920×1080 采集，持续尝试连续自动对焦/曝光控制，滚动帧约每 0.5 秒提交一次（视服务端
    推理速度而定），预检约每 0.45 秒一次；预检与滚动帧串行提交，避免并发导致旧预检覆盖新结论。
-   这些调整用于降低近距离特写时的帧间漏检和界面卡顿。
-   特写画面只需让签名栏与防伪码清晰占据画面；**不要贴得过近**，两项都要完整入镜并留一点边距，
+   取景只需覆盖回单下半部分：两个签名栏和防伪码都要完整入镜并留一点边距；**不要贴得过近**，
    否则近距离失焦或裁切会造成逐帧漏检。
    断网时预检循环会把每约 8 秒的一组高清帧保存到 IndexedDB 离线队列，联网后自动补传
    （页面右上角有队列计数）。
-   实时结论随滚动窗口持续刷新：回单移走、空白或二维码/签名不再就绪时，旧“合格”结论会先
+   实时结论随滚动窗口持续刷新：回单移走、空白或二维码不再就绪时，旧“合格”结论会先
    失效为「未就绪」；画面恢复后丢弃旧窗口，从新的连续 3 帧重新采样。
-   特写精度回归：12 张“签名+防伪码”特写帧（含中文/英文手写签名）检测 12/12、二维码有效
-   12/12、预检就绪 12/12、合格 12/12；同样 12 张走旧整页位置校验只有 8/12 合格（见
-   `tools/closeup_test.py`）。
+   多人会签模式下多数保护改为检查“两栏都有签名”的帧占比（单签模式仍按有签名帧多数保护）。
+   单人签名栏特写模式仍保留在 CLI 的 `--mode closeup`（旧 `--closeup`）；对应的
+   `tools/closeup_test.py` 继续覆盖 12 张“签名+防伪码”特写帧：检测 12/12、二维码有效
+   12/12、预检就绪 12/12、合格 12/12。
 
 浏览器摄像头要求**安全上下文**：`http://127.0.0.1` / `localhost` 或 HTTPS。手机用局域网 IP
 访问 `http://192.168.x.x:7860` 时浏览器会禁用摄像头，这时请用 10.2 的手机 IP 摄像头方案。
@@ -648,8 +831,11 @@ python scripts/camera_audit.py --source http://192.168.1.23:8080/video
 # 网络摄像头 RTSP
 python scripts/camera_audit.py --source "rtsp://user:pass@192.168.1.64:554/Streaming/Channels/101"
 
-# 实时摄像头固定签名栏特写：把签名栏和防伪码同时贴近镜头
+# 实时摄像头双签模式：让回单下半部分的客户/司机两个签名栏和防伪码同时入镜
 python scripts/camera_audit.py --source 0
+
+# 兼容旧版：单人签名栏特写
+python scripts/camera_audit.py --source 0 --mode closeup
 
 # 服务器/录制：不弹窗，逐帧写 JSONL，每 30 个结果存一张标注截图
 python scripts/camera_audit.py --source 0 --no-display --jsonl outputs/camera.jsonl --snapshot-every 30
@@ -659,7 +845,8 @@ python scripts/camera_audit.py --source 0 --no-provenance
 ```
 
 - 实时窗口：按 `q` / `ESC` 退出，按 `s` 保存当前帧（标注 jpg + 结果 json）；
-  检测权重同样可换 ONNX。实时模式固定为签名栏特写，位置校验跳过；`--closeup` 仅为兼容旧命令保留。
+  检测权重同样可换 ONNX。实时模式默认按回单下半部分双签模板判定；`--mode closeup`
+  （或旧 `--closeup`）切换回单人签名栏特写、位置校验跳过。
 - 实时性能：视画面分辨率与内容约 2~5 帧/秒。默认会请求高分辨率
   （`--width 1920 --height 1080`，摄像头不支持则自动取最接近的；需要更高分辨率可手动加大）；
   脚本会打印实际采集尺寸。
@@ -667,9 +854,10 @@ python scripts/camera_audit.py --source 0 --no-provenance
   浏览器摄像头页中实现。
 - 手机方案：把 `IP Webcam` 的 HTTP(MJPEG) 地址填到 `--source`；RTSP 摄像头直接填 URL。
   脚本通过 OpenCV 直接取流，不需要浏览器摄像头权限。
-- **实时特写 vs 整页上传**：实时摄像头/脚本固定拍签名栏特写，不再要求整张回单；批量上传和
-  `/api/audit` 仍可处理整页图。若整页图片在 1080p 下防伪码只有约 2 像素/模块，需要更高分辨率
-  （≥2560×1440 或 4K）、原生变焦，或使用实时特写让签名和防伪码贴近镜头。
+- **实时下半部分双签 vs 整页上传**：实时摄像头/脚本固定拍回单下半部分（两个签名栏 + 防伪码），
+  不再要求整张回单；批量上传和 `/api/audit` 仍可处理整页图。若整页图片在 1080p 下防伪码只有
+  约 2 像素/模块，需要更高分辨率（≥2560×1440 或 4K）、原生变焦，或使用实时取景让签名和
+  防伪码更靠近镜头。
 
 ---
 
@@ -698,13 +886,16 @@ python scripts/camera_audit.py --source 0 --no-provenance
   大角度倾斜、日韩等其他文字未覆盖；真实手机照片（有背景、低对比）仍建议人工复核
   （见 8.8）。
 - 位置模块的模板坐标需要针对实际回单版式重新标注（`templates.yaml` 当前含合成版式、
-  新版 A4 打印单模板 `print_a4` 与一个通用默认模板）。
+  新版 A4 打印单模板 `print_a4` / `print_a4_dual` 与一个通用默认模板）；实时摄像头
+  两个签名都检出时默认自动贴框，不依赖这些固定坐标；静态上传仍需要正确的模板坐标。
 - 摄像头实时模式受 CPU 推理速度和采集分辨率限制；浏览器摄像头仅在 localhost/HTTPS 下可用，
-  局域网手机摄像头请用 `camera_audit.py` 或配置 HTTPS。实时摄像头固定签名栏特写；整页图
+  局域网手机摄像头请用 `camera_audit.py` 或配置 HTTPS。实时摄像头默认取景回单下半部分；整页图
   防伪码物理像素不足时，需要更高的摄像头分辨率或原生变焦。
 - 手写检测的**原始 YOLO 分数**仍低于合成字（中文约 0.82、公开真实手写约 0.60~0.84）；
   当前界面显示的是校准后的概率。若要让原始模型分数本身更高，需要用真实手写签收单
   微调检测器（现有 800 张渲染手写数据只能覆盖到一定程度）。
+- 多方会签的“客户/司机”角色由模板栏位决定，**不识别签名人姓名，也不判断是否本人/代签**；
+  多签数据是本地字体渲染的课程演示集，真实回单需按实际版式补模板和真实样本。
 
 
 ---
@@ -719,11 +910,13 @@ python scripts/camera_audit.py --source 0 --no-provenance
   调整光线”的提示，不替代最终阶段3质量分级。
 - **二维码优先与自动放大**：预检先快速查二维码；低分辨率解不出时裁剪二维码区域放大重试；
   仍失败提示靠近/特写。空白帧和无码帧直接跳过重型签名检测，不反复跑完整流水线。
-- **仅签名栏特写 + 最新 3 帧滚动窗口**：浏览器摄像头固定签名栏特写（无整页/模板模式），
-  预检就绪后持续提交高清帧；服务端窗口始终只保留最近连续 3 帧，逐帧完整审核后**取最佳帧**
-  出结论（防伪码有效 > 有签名 > 合格 > 质量 > 置信度），不做三帧平均；保留签名多数保护
-  （少数帧有签名时合格降为待人工，但不会清空签名框）；不足 3 帧返回 `sampling`。特写跳过
-  位置校验和整页透视校正；质量分级使用多裁切 ROI TTA，检测低置信时追加增强视图，滚动帧
+- **回单下半部分双签 + 最新 3 帧滚动窗口**：浏览器摄像头固定取景回单下半部分（客户/司机
+  两个签名栏 + 防伪码），预检就绪后持续提交高清帧；服务端窗口始终只保留最近连续 3 帧，
+  逐帧完整审核后**取最佳帧**出结论（防伪码有效 > 有签名 > 多签栏位完整 > 合格 > 质量 >
+  置信度），不做三帧平均；保留多数保护（双签时检查“两栏都有签名”的帧占比，多数不足时
+  合格降为待人工，但不会清空签名框）；不足 3 帧返回 `sampling`。每帧按下半部分双签模板
+  分配客户/司机栏位（不再跳过位置判定），再做逐栏质量分级和与整页静态审核相同的多签决策；
+  不要求整页透视校正；质量分级使用多裁切 ROI TTA，检测低置信时追加增强视图，滚动帧
   漏检时用预检签名框做当前帧 ROI 复核。实时采集 1080p、连续自动对焦，滚动帧约 0.5 秒一帧。
 - **批处理入口**：CLI `run_audit.py` 支持图片/目录/**多页 PDF**，`--workers` 多进程、`--rectify`
   透视校正；Web 首页支持多张图片/PDF、来源选择（手机/扫描仪/高拍仪/PDF）、自动裁边。
@@ -738,8 +931,8 @@ python scripts/camera_audit.py --source 0 --no-provenance
   （或 `--quick` 复用现有结果），会重新拟合 Platt 校准并核对审核、手写、性能与 Brier 指标。
 - **测试**：`tools/input_offline_test.js` 覆盖多页 PDF 与离线队列补传；
   `tools/camera_offline_test.js` 覆盖摄像头断网抓拍/补传；`tools/camera_smoke_test.js`
-  覆盖摄像头实时滚动窗口/旧结论失效/仅特写界面；`tools/consensus_test.py` 覆盖多帧最佳帧与
-  签名多数保护；`tools/rolling_window_test.py` 直接验证窗口在
+  覆盖摄像头实时滚动窗口/旧结论失效/下半部分双签界面；`tools/consensus_test.py` 覆盖多帧
+  最佳帧与签名多数保护；`tools/rolling_window_test.py` 直接验证窗口在
   `[好,好,好] → [好,好,空] → [好,空,空] → …` 的每次滑动后都只保留最近连续 3 帧；
-  `tools/closeup_test.py` 验证 12 张特写帧在特写模式下
-  全部通过，并对照旧整页位置校验的误拒数；同时检查低光漏检救援与“擦除签名+旧框提示”不误检。
+  `tools/closeup_test.py` 保留验证 12 张单人特写帧在 `closeup` 模式下全部通过，并对照旧
+  整页位置校验的误拒数；同时检查低光漏检救援与“擦除签名+旧框提示”不误检。

@@ -6,6 +6,9 @@
   const video = $('#camVideo');
   const ov = $('#camOverlay');
   const placeholder = $('#camPlaceholder');
+  const STATUS_TEXT = {
+    pass: '通过', fail: '不通过', uncertain: '待人工', skipped: '跳过',
+  };
 
   const PRECHECK_INTERVAL = 450;
   const ROLL_INTERVAL = 500;
@@ -19,6 +22,8 @@
     lastPre: null,
     lastPreAt: 0,
     lastRollAt: 0,
+    lastPayload: null,
+    locking: false,
     offlineShotAt: 0,
     hasFinal: false,
     unreadyStreak: 0,
@@ -93,6 +98,9 @@
     s.textContent = text;
     $('#camReasons').appendChild(s);
   }
+  function roleLabel(role) {
+    return ({ customer: '客户签收', driver: '司机签字', signature: '签名' })[role] || role;
+  }
 
   // ------------------------------------------------------------ 设备
   async function refreshDevices() {
@@ -140,6 +148,7 @@
     $('#camFlow').innerHTML = '';
     $('#camMetrics').innerHTML = '';
     setTip('');
+    S.lastPayload = null;
     ov.innerHTML = '';
   }
 
@@ -154,6 +163,8 @@
     $('.cam-stage').classList.remove('has-video');
     $('#camStop').disabled = true;
     $('#camStart').disabled = false;
+    const lockBtn = $('#camLock');
+    if (lockBtn) lockBtn.disabled = true;
     ov.innerHTML = '';
     S.lastPre = null;
     S.offlineShotAt = 0;
@@ -219,6 +230,8 @@
     hidePlaceholder();
     $('#camStart').disabled = true;
     $('#camStop').disabled = false;
+    const lockBtn = $('#camLock');
+    if (lockBtn) lockBtn.disabled = false;
     S.running = true;
     S.sessionId = newSessionId();
     S.preReady = false;
@@ -232,7 +245,7 @@
     $('#camVerdict').textContent = '—';
     $('#camVerdict').className = 'cam-verdict';
     $('#camSub').textContent = '等待连续滚动采样结果…';
-    setTip('签名栏特写：签名和防伪码要完整入镜并留一点边距，不要贴得过近；保持对焦、避免反光。');
+    setTip('回单下半部分：请让客户签收、司机签字两个签名栏和防伪码同时完整入镜；保持对焦、避免反光，不要贴得过近。');
   }
 
   // ------------------------------------------------------------ 捕获与审核
@@ -261,6 +274,44 @@
     c.height = Math.max(1, Math.round(vh * scale));
     c.getContext('2d').drawImage(video, 0, 0, c.width, c.height);
     return new Promise((resolve) => c.toBlob(resolve, 'image/jpeg', quality));
+  }
+
+  async function lockReference() {
+    const btn = $('#camLock');
+    if (!S.running || !btn) return;
+    const p = S.lastPayload;
+    const ms = p && p.multisign;
+    if (!ms || !ms.enabled || !(ms.slots || []).length) {
+      setTip('请先让画面识别出两个签收栏（出现橙色参考框），再点「锁定签收框」。');
+      return;
+    }
+    if (S.locking) return;
+    S.locking = true;
+    btn.disabled = true;
+    try {
+      const blob = await captureBlob(1920, 0.95);
+      if (!blob) throw new Error('无法获取当前画面');
+      const fd = new FormData();
+      fd.append('file', blob, 'camera_reference.jpg');
+      await postJson('/api/camera/reference', fd);
+      S.sessionId = newSessionId();
+      S.hasFinal = false;
+      S.sampling = false;
+      S.preReady = false;
+      S.unreadyStreak = 0;
+      S.lastPre = null;
+      resetResult();
+      $('#camVerdict').textContent = '已锁定';
+      $('#camVerdict').className = 'cam-verdict idle';
+      $('#camSub').textContent = '已保存当前回单位置；之后移动回单，参考框会自动跟随。换版式不同的回单时重新锁定。';
+      setTip('已锁定当前回单。现在可以移动、缩放或旋转回单，橙色参考框会跟着走。');
+      setMeta('实时 · 已锁定回单');
+    } catch (err) {
+      setTip('锁定失败：' + (err && err.message ? err.message : String(err)));
+    } finally {
+      S.locking = false;
+      btn.disabled = !S.running;
+    }
   }
 
   function precheckHint() {
@@ -303,9 +354,9 @@
     resetResult();
     $('#camVerdict').textContent = '未就绪';
     $('#camVerdict').className = 'cam-verdict idle';
-    $('#camSub').textContent = '当前画面未就绪，上次审核结论已失效；请把回单、签名和防伪码放入画面。';
+    $('#camSub').textContent = '当前画面未就绪，上次审核结论已失效；请把回单下半部分（两个签名栏）和防伪码放入画面。';
     $('#camGuide').className = 'cam-guide warn';
-    $('#camGuide').textContent = '当前画面未通过预检：旧结论已失效，等待回单/签名/防伪码就绪。';
+    $('#camGuide').textContent = '当前画面未通过预检：旧结论已失效，等待回单下半部分/防伪码就绪。';
     setMeta('实时 · 等待画面');
   }
 
@@ -472,6 +523,8 @@
 
   $('#camStart').addEventListener('click', () => startCamera($('#camDevice').value || ''));
   $('#camStop').addEventListener('click', () => stopCamera(true));
+  const lockBtnTop = $('#camLock');
+  if (lockBtnTop) lockBtnTop.addEventListener('click', lockReference);
   $('#camDevice').addEventListener('change', async () => {
     const id = $('#camDevice').value;
     if (S.running && id) await startCamera(id);
@@ -485,14 +538,35 @@
     if (p.provenance?.bbox) items.push({
       cls: 'qr-box', rect: p.provenance.bbox, label: '防伪码 ' + (p.provenance.status || ''),
     });
-    (p.detections || []).forEach((d, i) => items.push({
-      cls: i === 0 ? 'box' : 'box secondary', rect: d.box,
-      label: '签名 ' + Number(d.score).toFixed(2),
-    }));
+    const ms = p.multisign || {};
+    if (ms.enabled) {
+      // 双签：先画模板栏位，再画实际签名框，标签直接带客户/司机角色。
+      (ms.slots || []).forEach((s) => {
+        const role = s.role_label || s.role || '签名';
+        if (s.rect) items.push({
+          cls: 'slot-box', rect: s.rect,
+          label: role + (s.signed ? '' : '（未签）'),
+        });
+        if (s.box) items.push({
+          cls: 'box' + (s.position_ok === false ? ' secondary' : ''),
+          rect: s.box,
+          label: `${role} ${Number(s.det_score || 0).toFixed(2)}`,
+        });
+      });
+      (ms.extras || []).forEach((e) => {
+        if (e.box) items.push({ cls: 'box secondary', rect: e.box, label: '额外签名' });
+      });
+    } else {
+      (p.detections || []).forEach((d, i) => items.push({
+        cls: i === 0 ? 'box' : 'box secondary', rect: d.box,
+        label: '签名 ' + Number(d.score).toFixed(2),
+      }));
+    }
     drawOverlay(p.image.width, p.image.height, items);
   }
 
   function render(p) {
+    S.lastPayload = p;
     S.hasFinal = true;
     S.sampling = false;
     S.unreadyStreak = 0;
@@ -503,7 +577,9 @@
     setMeta('实时 · ' + (p.verdict_text || verdict));
     const cons = p.consensus || {};
     const multi = !!(cons.n_frames && cons.n_frames > 1);
-    $('#camSub').textContent = '特写模式 · 类别：' + (p.category || '—') +
+    const ms = p.multisign || {};
+    const dual = !!ms.enabled;
+    $('#camSub').textContent = (dual ? '双签模式 · ' : '特写模式 · ') + '类别：' + (p.category || '—') +
       (p.category_detail ? ' · ' + p.category_detail : '') + ' · ' +
       (multi ? '最佳帧置信度（校准） ' : '检测置信度（校准） ') +
       (p.best_score != null ? Number(p.best_score).toFixed(2) : '—');
@@ -513,7 +589,9 @@
     if (reasons.length) {
       reasons.forEach((r) => chip(r, p.verdict === 'manual' ? 'warn' : ''));
     } else {
-      chip('清晰度 / 完整性 / 防伪码 全部通过（特写模式跳过位置）', 'ok');
+      chip(dual
+        ? '双签栏位 / 清晰度 / 完整性 / 防伪码 全部通过'
+        : '清晰度 / 完整性 / 防伪码 全部通过（特写模式跳过位置）', 'ok');
     }
 
     // 防伪
@@ -551,6 +629,10 @@
         setTip('清晰度/完整性不确定：请保持稳定、对焦后再拍，或稍微靠近一点。');
       } else if (reasonSet.has('no_signature')) {
         setTip('未检测到签名：请让签名栏和防伪码同时完整入镜，避免裁切。');
+      } else if (dual && Array.from(reasonSet).some((r) => r.startsWith('missing_signature'))) {
+        setTip('缺少必填签名栏：请让客户签收、司机签字两个签名栏都完整入镜；若回单本身缺签，将按不合格判定。');
+      } else if (dual && Array.from(reasonSet).some((r) => r.startsWith('slot_mismatch'))) {
+        setTip('签名偏离签名栏：请让两个签名都落在各自的签名栏内。');
       }
     }
 
@@ -562,30 +644,61 @@
       ? `${dets.length} 个框 · 最高分（校准） ${Number(p.best_score || 0).toFixed(2)}`
       : '未检测到签名',
       dets.length ? 'ok' : 'bad');
-    row(flow, '签名栏位置', '特写模式跳过', 'warn');
-    const q = p.quality || {};
-    row(flow, '清晰度', `${q.clarity || '—'} (${q.clarity_conf != null ? Number(q.clarity_conf).toFixed(2) : '—'})`,
-      q.clarity === 'pass' ? 'ok' : (q.clarity === 'fail' ? 'bad' : 'warn'));
-    row(flow, '完整性', `${q.completeness || '—'} (${q.completeness_conf != null ? Number(q.completeness_conf).toFixed(2) : '—'})`,
-      q.completeness === 'pass' ? 'ok' : (q.completeness === 'fail' ? 'bad' : 'warn'));
+    if (dual) {
+      row(flow, '双签模板', ms.template || '—', 'ok');
+      for (const s of (ms.slots || [])) {
+        const name = s.role_label || roleLabel(s.role);
+        if (!s.signed) {
+          row(flow, name, '未签' + (s.required ? '（必填）' : ''), s.required ? 'bad' : 'warn');
+          continue;
+        }
+        const posOk = s.position_ok !== false;
+        const qOk = s.clarity === 'pass' && s.completeness === 'pass';
+        const qBad = s.clarity === 'fail' || s.completeness === 'fail';
+        const cls = (!posOk || qBad) ? 'bad' : (qOk ? 'ok' : 'warn');
+        row(flow, name,
+          `位置${posOk ? '匹配' : '偏离'}(${Math.round(Number(s.overlap || 0) * 100)}%) · ` +
+          `清晰度 ${STATUS_TEXT[s.clarity] || s.clarity || '—'} · ` +
+          `完整性 ${STATUS_TEXT[s.completeness] || s.completeness || '—'}`,
+          cls);
+      }
+      if ((ms.extras || []).length) {
+        row(flow, '额外签名', ms.extras.map((e) => e.reason || e.kind || '额外').join('；'), 'bad');
+      }
+      if ((ms.missing_roles || []).length) {
+        row(flow, '缺少必填栏', ms.missing_roles.map(roleLabel).join(' / '), 'bad');
+      }
+    } else {
+      row(flow, '签名栏位置', '特写模式跳过', 'warn');
+      const q = p.quality || {};
+      row(flow, '清晰度', `${q.clarity || '—'} (${q.clarity_conf != null ? Number(q.clarity_conf).toFixed(2) : '—'})`,
+        q.clarity === 'pass' ? 'ok' : (q.clarity === 'fail' ? 'bad' : 'warn'));
+      row(flow, '完整性', `${q.completeness || '—'} (${q.completeness_conf != null ? Number(q.completeness_conf).toFixed(2) : '—'})`,
+        q.completeness === 'pass' ? 'ok' : (q.completeness === 'fail' ? 'bad' : 'warn'));
+    }
 
     // 指标
     const metrics = $('#camMetrics');
     metrics.innerHTML = '';
     if (cons.n_frames && cons.n_frames > 1) {
       const sigVotes = (cons.signature_votes || []).filter(Boolean).length;
+      const msVotes = (cons.multisign_votes || []).filter(Boolean).length;
       const qrVotes = (cons.qr_valid_votes || []).filter(Boolean).length;
       const vc = cons.verdict_counts || {};
       const winLabel = (p.window && p.window.rolling) ? '最新连续 3 帧' : '多帧投票';
       row(metrics, winLabel,
         `${cons.n_frames} 帧 · 合格 ${vc.pass || 0} / 不合格 ${vc.reject || 0} / 待人工 ${vc.manual || 0}` +
-        ` · 签名 ${sigVotes}/${cons.n_frames} · 防伪有效 ${qrVotes}/${cons.n_frames}`,
-        cons.signature_majority && cons.qr_valid_any && cons.verdict_counts && (vc.reject || 0) === 0 ? 'ok' : 'warn');
+        ` · ${cons.dual_mode ? '双签' : '签名'} ${cons.dual_mode ? msVotes : sigVotes}/${cons.n_frames}` +
+        ` · 防伪有效 ${qrVotes}/${cons.n_frames}`,
+        (cons.dual_mode ? cons.multisign_majority : cons.signature_majority) &&
+        cons.qr_valid_any && cons.verdict_counts && (vc.reject || 0) === 0 ? 'ok' : 'warn');
       const details = cons.frame_details || [];
       if (details.length) {
         row(metrics, '逐帧状态', details.map((d) => {
           const vt = d.verdict_text || d.verdict || '—';
-          const q = d.signature ? '有签名' : '无签名';
+          const q = cons.dual_mode
+            ? `双签 ${d.ms_signed != null ? d.ms_signed : 0}/${d.ms_required != null ? d.ms_required : 0}`
+            : (d.signature ? '有签名' : '无签名');
           return `${vt} ${q} ${Number(d.score || 0).toFixed(2)}`;
         }).join(' · '));
       }

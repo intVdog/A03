@@ -63,18 +63,91 @@ class TemplateStore:
 
     def __init__(self, path: str | Path | None = None, templates: dict | None = None) -> None:
         self.templates: dict[str, list[SlotRect]] = {}
+        # 每个栏位的角色和是否必填。旧模板没有这两个字段时：
+        #   roles 全部为 "signature"，required 全部为 True，
+        # 单栏模板行为与原来完全一致。
+        self.roles: dict[str, list[str]] = {}
+        self.required: dict[str, list[bool]] = {}
         if path and Path(path).exists():
             with open(path, "r", encoding="utf-8") as f:
                 data = yaml.safe_load(f) or {}
             for name, spec in (data.get("templates") or {}).items():
                 slots = spec.get("slots", spec) if isinstance(spec, dict) else spec
-                self.templates[name] = [tuple(float(v) for v in s) for s in slots]
+                slot_list = [tuple(float(v) for v in s) for s in slots]
+                self.templates[name] = slot_list
+                self._set_meta(name, slot_list, spec)
         if templates:
-            self.templates.update({k: [tuple(s) for s in v] for k, v in templates.items()})
+            for k, v in templates.items():
+                slot_list = [tuple(s) for s in v]
+                self.templates[k] = slot_list
+                self._set_meta(k, slot_list, None)
         if not self.templates:
             # 兜底默认模板：右下角签名栏（多数物流回单的客户签名位置）
             self.templates["default"] = [(0.45, 0.62, 0.97, 0.86)]
+            self.roles["default"] = ["signature"]
+            self.required["default"] = [True]
 
+    def _set_meta(self, name: str, slots: list[SlotRect], spec: object) -> None:
+        """解析可选的 roles / required；缺失时按旧模板默认行为补齐。"""
+        n = len(slots)
+        roles: list[str] = ["signature"] * n
+        required: list[bool] = [True] * n
+        if isinstance(spec, dict):
+            raw_roles = spec.get("roles")
+            raw_required = spec.get("required")
+            if isinstance(raw_roles, (list, tuple)):
+                values = [str(v) for v in raw_roles]
+                if len(values) == n:
+                    roles = values
+            elif isinstance(raw_roles, str) and n == 1:
+                roles = [raw_roles]
+            if isinstance(raw_required, (list, tuple)):
+                values = [bool(v) for v in raw_required]
+                if len(values) == n:
+                    required = values
+            elif isinstance(raw_required, bool) and n == 1:
+                required = [raw_required]
+        self.roles[name] = roles
+        self.required[name] = required
+
+    def is_multi(self, name: str | None) -> bool:
+        """是否是多栏（多方会签）模板。
+
+        只有显式配置了多个 slot 才走多签；单栏模板即使写了 roles 也保持单签。
+        """
+        if not name or name not in self.templates:
+            return False
+        return len(self.templates[name]) > 1
+
+    def set_template(self, name: str, slots: list[SlotRect],
+                     roles: list[str] | None = None,
+                     required: list[bool] | None = None) -> None:
+        """注册/覆盖一个运行时模板（例如实时画面映射到源图坐标后的模板）。"""
+        slot_list = [tuple(float(v) for v in s) for s in slots]
+        spec: dict = {}
+        if roles is not None:
+            spec["roles"] = list(roles)
+        if required is not None:
+            spec["required"] = list(required)
+        self.templates[name] = slot_list
+        self._set_meta(name, slot_list, spec)
+
+    def get_slot_meta(self, name: str | None, w: int, h: int):
+        """返回 (模板名, 每个栏位的像素矩形/角色/是否必填)。"""
+        tname, slots = self.get(name)
+        if tname is None or slots is None:
+            return None, None
+        roles = self.roles.get(tname, ["signature"] * len(slots))
+        required = self.required.get(tname, [True] * len(slots))
+        metas = []
+        for i, s in enumerate(slots):
+            metas.append({
+                "index": i,
+                "rect": (s[0] * w, s[1] * h, s[2] * w, s[3] * h),
+                "role": roles[i] if i < len(roles) else "signature",
+                "required": required[i] if i < len(required) else True,
+            })
+        return tname, metas
     def get(self, name: str | None) -> tuple[str, list[SlotRect]] | tuple[None, None]:
         if name and name in self.templates:
             return name, self.templates[name]
@@ -316,9 +389,52 @@ class PositionValidator:
         for name, slots in self.template_checker.store.templates.items():
             if name == "default":
                 continue
+            # 多栏模板不参与这里的版式匹配；pipeline 会在检测到多个签名后另行选择，
+            # 避免单签图片仅凭版式被误判缺签。
+            if self.template_checker.store.is_multi(name):
+                continue
             for s in slots:
                 for c in cands:
                     v = _iou((c[0] / sw, c[1] / sh, c[2] / sw, c[3] / sh), s)
                     if v > best:
                         best, best_name = v, name
         return best_name if best >= self.auto_min_iou else "default"
+
+    def auto_multi_template(
+        self,
+        img: np.ndarray | None,
+        min_iou: float = 0.25,
+        exclude: tuple[str, ...] = ("dual_sign",),
+    ) -> str | None:
+        """版面分析辅助选择多栏模板（用于检测到多签名但不完全贴合栏位的场景）。
+
+        与单签 `_auto_template` 不同，这里允许较低的版面 IoU，并且只考虑
+        带 roles/required 的多栏模板；宽松通用模板 dual_sign 不参与自动选择。
+        """
+        if img is None:
+            return None
+        h, w = img.shape[:2]
+        scale = min(1.0, 1100.0 / float(max(h, w)))
+        small = img if scale >= 1.0 else cv2.resize(
+            img, (max(1, int(w * scale)), max(1, int(h * scale))),
+            interpolation=cv2.INTER_AREA,
+        )
+        try:
+            cands = self.layout_checker.candidate_slots(small)
+        except Exception:  # noqa: BLE001
+            return None
+        if not cands:
+            return None
+        sh, sw = small.shape[:2]
+        store = self.template_checker.store
+        best_name: str | None = None
+        best = 0.0
+        for name, slots in store.templates.items():
+            if not store.is_multi(name) or name in exclude or name.startswith("camera_"):
+                continue
+            for s in slots:
+                for c in cands:
+                    v = _iou((c[0] / sw, c[1] / sh, c[2] / sw, c[3] / sh), s)
+                    if v > best:
+                        best, best_name = v, name
+        return best_name if best >= min_iou else None

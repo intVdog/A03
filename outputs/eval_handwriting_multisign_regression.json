@@ -1,0 +1,38 @@
+{
+  "unsigned": {
+    "n": 23,
+    "presence_acc": 1.0,
+    "box_recall": 0.0,
+    "fp": 0,
+    "mean_conf": 0.0,
+    "mean_conf_raw": 0.0,
+    "position_acc": null,
+    "clarity_acc": null,
+    "completeness_acc": null,
+    "verdict_acc": 1.0
+  },
+  "en": {
+    "n": 78,
+    "presence_acc": 1.0,
+    "box_recall": 1.0,
+    "fp": 0,
+    "mean_conf": 0.975,
+    "mean_conf_raw": 0.815,
+    "position_acc": 1.0,
+    "clarity_acc": 1.0,
+    "completeness_acc": 0.987,
+    "verdict_acc": 0.91
+  },
+  "cn": {
+    "n": 99,
+    "presence_acc": 1.0,
+    "box_recall": 1.0,
+    "fp": 0,
+    "mean_conf": 0.978,
+    "mean_conf_raw": 0.822,
+    "position_acc": 1.0,
+    "clarity_acc": 0.989,
+    "completeness_acc": 0.938,
+    "verdict_acc": 0.828
+  }
+}

@@ -5,6 +5,7 @@
 
 用法:
     python app/webapp.py --config configs/default.yaml --port 7860
+    python app/webapp.py --port 7860 --no-provenance   # 课程演示：关闭防伪码门控
     浏览器打开 http://127.0.0.1:7860
 
 接口:
@@ -18,6 +19,7 @@
          application/json: {"sample": "syn_00010.jpg"}  （示例库）
     POST /api/precheck          摄像头低分辨率预检（边缘/质量/二维码/低置信门控）
     POST /api/camera/frame      摄像头滚动窗口：每提交 1 帧，返回最近连续 3 帧的综合结果
+    POST /api/camera/reference  锁定一帧参考画面 + 两个签收栏，后续特征匹配跟踪回单
     POST /api/audit_consensus   一次性提交 2~4 帧做综合（批处理/离线补传/调试）
     POST /api/jobs              批量/多页 PDF 异步任务，返回 job_id
     GET  /api/jobs/<id>         轮询任务进度与结果
@@ -428,6 +430,47 @@ def build_payload(res, img: np.ndarray, *, name: str, image_url: str | None = No
                 "noise": _r(m.noise, 2),
             },
         },
+        "multisign": {
+            "enabled": res.multisign.enabled,
+            "template": res.multisign.template,
+            "n_required": res.multisign.n_required,
+            "n_signed_required": res.multisign.n_signed_required,
+            "missing_roles": list(res.multisign.missing_roles),
+            "slot_mismatch_roles": list(res.multisign.slot_mismatch_roles),
+            "quality_fail_roles": list(res.multisign.quality_fail_roles),
+            "quality_uncertain_roles": list(res.multisign.quality_uncertain_roles),
+            "slots": [
+                {
+                    "index": s.index,
+                    "role": s.role,
+                    "role_label": s.role_label,
+                    "required": s.required,
+                    "signed": s.signed,
+                    "rect": [_r(v, 1) for v in s.rect] if s.rect else None,
+                    "box": [_r(v, 1) for v in s.box] if s.box else None,
+                    "det_score": _r(s.det_score),
+                    "position_ok": s.position_ok,
+                    "overlap": _r(s.overlap),
+                    "clarity": s.quality.clarity,
+                    "completeness": s.quality.completeness,
+                    "clarity_conf": _r(s.quality.clarity_conf),
+                    "completeness_conf": _r(s.quality.completeness_conf),
+                    "grader": s.quality.grader,
+                    "reason": s.reason,
+                }
+                for s in res.multisign.slots
+            ],
+            "extras": [
+                {
+                    "box": [_r(v, 1) for v in e.box] if e.box else None,
+                    "score": _r(e.score),
+                    "kind": e.kind,
+                    "slot_index": e.slot_index,
+                    "reason": e.reason,
+                }
+                for e in res.multisign.extras
+            ],
+        },
         "timings": {
             "detect": _r(s1.elapsed_ms, 1),
             "position": _r(s2.elapsed_ms, 1),
@@ -520,10 +563,17 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/templates":
                 names = ["auto"]
                 try:
-                    names += sorted(PIPE.position.template_checker.store.templates) if PIPE else []
+                    names += sorted(
+                        n for n in PIPE.position.template_checker.store.templates
+                        if not n.startswith("camera_")
+                    ) if PIPE else []
                 except Exception:  # noqa: BLE001
                     pass
-                self._json({"templates": names, "default": (CFG.position.template if CFG else None)})
+                self._json({
+                    "templates": names,
+                    "default": (CFG.position.template if CFG else None),
+                    "camera_template": (CFG.camera.dual_template if CFG else None),
+                })
                 return
             if path.startswith("/sample/"):
                 name = Path(unquote(path[len("/sample/"):])).name
@@ -651,6 +701,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._post_precheck()
             elif path == "/api/camera/frame":
                 self._post_camera_frame()
+            elif path == "/api/camera/reference":
+                self._post_camera_reference()
             elif path == "/api/audit_consensus":
                 self._post_consensus()
             elif path == "/api/jobs":
@@ -738,8 +790,17 @@ class Handler(BaseHTTPRequestHandler):
         if PIPE is None:
             raise ServiceUnavailable("模型尚未加载")
         with LOCK:
-            payload = PIPE.precheck(image)
+            require_signature = bool(CFG.camera.precheck_require_signature) if CFG else True
+            payload = PIPE.precheck(image, require_signature=require_signature)
         self._json(payload)
+
+    @staticmethod
+    def _camera_template(requested: str | None) -> str | None:
+        """实时摄像头使用下半部分专用双签模板（客户端可覆盖）。"""
+        requested = (requested or "").strip()
+        if requested and requested != "auto":
+            return requested
+        return CFG.camera.dual_template if CFG is not None else None
 
     def _post_camera_frame(self) -> None:
         """滚动窗口：每请求一帧，窗口 = 最近连续 3 帧；不足 3 帧返回 sampling。"""
@@ -755,8 +816,11 @@ class Handler(BaseHTTPRequestHandler):
             raise ServiceUnavailable("模型尚未加载")
         sid = str(form.getvalue("session") or "").strip()[:128] or uuid.uuid4().hex
         hint = self._hint_box(form.getvalue("hint"))
+        template = self._camera_template(form.getvalue("template"))
         with LOCK:
-            res = PIPE.run(image, image_name=image_name, closeup=True, hint_box=hint)
+            res = PIPE.run(image, template=template, image_name=image_name,
+                           position_method="template", closeup=True, hint_box=hint,
+                           camera_view=True)
         frames = append_camera_frame(sid, res)
         if len(frames) < CAMERA_WINDOW:
             self._json({"session_id": sid, "sampling": True,
@@ -770,6 +834,36 @@ class Handler(BaseHTTPRequestHandler):
         payload["window"] = {"size": CAMERA_WINDOW, "filled": len(frames), "rolling": True}
         self._json(payload)
 
+    def _post_camera_reference(self) -> None:
+        """锁定当前摄像头画面：保存参考帧和两个签收栏，供后续特征跟踪。"""
+        form = self._form(MAX_UPLOAD)
+        up = self._form_upload(form, "file")
+        if up is None:
+            raise BadRequest("缺少 file 字段")
+        image_name, data = up
+        if is_pdf(image_name):
+            raise BadRequest("参考画面不支持 PDF")
+        image = self._img(data)
+        if image is None:
+            raise BadRequest("无法读取参考画面")
+        if PIPE is None or CFG is None:
+            raise ServiceUnavailable("模型尚未加载")
+        with LOCK:
+            slots = PIPE.camera_reference_slots(image)
+            path = Path(CFG.camera.reference_image)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            meta = {
+                "image": path.name,
+                "width": int(image.shape[1]),
+                "height": int(image.shape[0]),
+                "slots": slots,
+            }
+            path.with_suffix(".json").write_text(
+                json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+            PIPE.invalidate_reference()
+        self._json({"ok": True, "slots": slots, "reference": str(path)})
+
     def _post_consensus(self) -> None:
         form = self._form(MAX_FRAME_UPLOAD)
         files = self._form_files(form)
@@ -782,11 +876,22 @@ class Handler(BaseHTTPRequestHandler):
         if PIPE is None:
             raise ServiceUnavailable("模型尚未加载")
         opts = self._req_options(form)
+        template = opts.get("template")
+        # 摄像头离线队列补传：沿用实时下半部分双签模板。
+        if (template is None and opts.get("closeup")
+                and (opts.get("source") or "") == "camera"):
+            template = CFG.camera.dual_template if CFG is not None else None
+        position_method = "template" if (template and CFG
+                                         and template == CFG.camera.dual_template) \
+            else opts.get("position")
         frames = [self._img(data) for _, data in files]
+        camera_view = bool(template and opts.get("closeup")
+                           and (opts.get("source") or "") == "camera")
         with LOCK:
-            results = [PIPE.run(img, template=opts.get("template"), image_name=name,
-                                position_method=opts.get("position"), rectify=opts["rectify"],
-                                closeup=bool(opts.get("closeup")))
+            results = [PIPE.run(img, template=template, image_name=name,
+                                position_method=position_method, rectify=opts["rectify"],
+                                closeup=bool(opts.get("closeup")),
+                                camera_view=camera_view)
                        for (name, _), img in zip(files, frames)]
         best = combine_frames(results)
         selected_idx = int(best.consensus.get("selected_frame", 0))
@@ -829,9 +934,14 @@ def main() -> int:
     ap.add_argument("--config", default="configs/default.yaml")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=7860)
+    ap.add_argument("--no-provenance", action="store_true",
+                    help="关闭防伪码校验（仅课程演示/调试；默认开启）")
     args = ap.parse_args()
 
     CFG = PipelineConfig.from_yaml(args.config)
+    if args.no_provenance:
+        CFG.provenance.enabled = False
+        CFG.decision.require_provenance = False
     PIPE = SignatureAuditPipeline(CFG)
     _ = PIPE.detector  # 预热：提前加载检测权重
     _ = PIPE.grader    # 预热：提前加载质量分类器

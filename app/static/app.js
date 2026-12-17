@@ -130,7 +130,15 @@
       const sel = $('#templateSel');
       if (!sel) return;
       sel.innerHTML = '';
-      const labels = { auto: '模板：自动', default: '模板：default' };
+      const labels = {
+        auto: '模板：自动', default: '模板：default',
+        standard_bottom_dual: '模板：标准版双签（客户+司机）',
+        wide_table_dual: '模板：宽表双签（客户+司机）',
+        compact_dual: '模板：紧凑版双签（客户+司机）',
+        dual_sign: '模板：双人签收',
+        print_a4: '模板：A4打印单（客户签收）',
+        print_a4_dual: '模板：A4打印双签（客户+司机）',
+      };
       (j.templates || ['auto']).forEach((t) => {
         const o = document.createElement('option');
         o.value = t;
@@ -306,6 +314,7 @@
     renderGt(p);
     renderFlow(p);
     renderQuality(p);
+    renderMultisign(p);
     renderMetrics(p);
     renderJson(p);
     renderOverlay();
@@ -392,12 +401,32 @@
         : '未检测到签名',
       t.detect));
 
-    // 阶段2
-    const posStatus = slot.status === 'pass' ? 'pass' : slot.status === 'skipped' ? 'skipped' : 'fail';
-    const methodText = slot.method === 'layout' ? '版面分析' : slot.method === 'template' ? '模板规则' : '未启用';
-    list.appendChild(flowItem(next(), '签名栏位置', posStatus,
-      `${methodText}${slot.template ? ' · 模板 ' + slot.template : ''} · 重叠 ${(Number(slot.overlap || 0) * 100).toFixed(0)}%${slot.reason ? ' · ' + slot.reason : ''}`,
-      t.position));
+    // 阶段2：单签才显示独立位置校验；双签由"多方会签"内部按栏位匹配，
+    // 不再走/显示签名栏位置阶段。
+    if (!(p.multisign && p.multisign.enabled)) {
+      const posStatus = slot.status === 'pass' ? 'pass' : slot.status === 'skipped' ? 'skipped' : 'fail';
+      const methodText = slot.method === 'layout' ? '版面分析' : slot.method === 'template' ? '模板规则' : '未启用';
+      list.appendChild(flowItem(next(), '签名栏位置', posStatus,
+        `${methodText}${slot.template ? ' · 模板 ' + slot.template : ''} · 重叠 ${(Number(slot.overlap || 0) * 100).toFixed(0)}%${slot.reason ? ' · ' + slot.reason : ''}`,
+        t.position));
+    }
+
+    // 阶段2.5：多方会签（显式选择多栏模板时）
+    if (p.multisign && p.multisign.enabled) {
+      const ms = p.multisign;
+      let mStatus = 'pass';
+      if ((ms.missing_roles && ms.missing_roles.length) ||
+          (ms.slot_mismatch_roles && ms.slot_mismatch_roles.length) ||
+          (ms.quality_fail_roles && ms.quality_fail_roles.length)) mStatus = 'fail';
+      else if (ms.quality_uncertain_roles && ms.quality_uncertain_roles.length) mStatus = 'manual';
+      const desc = (ms.slots || []).map((s) => {
+        const state = s.signed ? '已签' : '未签';
+        return `${s.role_label || s.role}：${state}`;
+      }).join(' · ')
+        + ((ms.missing_roles || []).length ? ` · 缺少必填栏：${ms.missing_roles.map(roleLabel).join('/')}` : '')
+        + ((ms.slot_mismatch_roles || []).length ? ` · 签名偏离栏位：${ms.slot_mismatch_roles.map(roleLabel).join('/')}` : '');
+      list.appendChild(flowItem(next(), '多方会签', mStatus, desc, null));
+    }
 
     // 阶段3
     let qStatus = 'pass';
@@ -455,6 +484,70 @@
       pk != null ? `P(完整) = ${pct(pk)}%` : ''));
   }
 
+  function roleLabel(role) {
+    return ({ customer: '客户签收', driver: '司机签字', signature: '签名' })[role] || role;
+  }
+
+  function renderMultisign(p) {
+    const ms = p.multisign || {};
+    const card = $('#multisignCard');
+    if (!card) return;
+    if (!ms.enabled) {
+      card.hidden = true;
+      return;
+    }
+    card.hidden = false;
+    $('#multisignHint').textContent = ms.template ? ('模板 ' + ms.template) : '';
+    const box = $('#multisignList');
+    box.innerHTML = '';
+    for (const s of (ms.slots || [])) {
+      const item = document.createElement('div');
+      item.className = 'q-item';
+      const head = document.createElement('div');
+      head.className = 'q-head';
+      const name = document.createElement('span');
+      name.className = 'q-name';
+      name.textContent = `${s.role_label || roleLabel(s.role)}${s.required ? '（必填）' : ''}`;
+      const val = document.createElement('span');
+      val.className = 'q-val';
+      if (!s.signed) {
+        val.textContent = '未签';
+      } else {
+        const qState = (s.clarity === 'fail' || s.completeness === 'fail')
+          ? '不合格'
+          : (s.clarity === 'uncertain' || s.completeness === 'uncertain' ? '待人工' : '合格');
+        const matchState = (s.position_ok === false) ? `不匹配(重叠 ${pct(s.overlap)}%)` : `匹配(重叠 ${pct(s.overlap)}%)`;
+        val.textContent = `已签 · ${matchState} · 质量${qState} · 清晰度 ${STATUS_TEXT[s.clarity] || s.clarity} / 完整性 ${STATUS_TEXT[s.completeness] || s.completeness}`;
+      }
+      head.append(name, val);
+      item.appendChild(head);
+      if (s.signed) {
+        const bar = document.createElement('div');
+        bar.className = 'bar ' + (s.clarity === 'fail' || s.completeness === 'fail' ? 'fail' : 'pass');
+        const fill = document.createElement('i');
+        fill.style.width = pct(Math.min(Number(s.clarity_conf || 0), Number(s.completeness_conf || 0))) + '%';
+        bar.appendChild(fill);
+        item.appendChild(bar);
+      }
+      box.appendChild(item);
+    }
+    for (const e of (ms.extras || [])) {
+      const item = document.createElement('div');
+      item.className = 'q-item';
+      const head = document.createElement('div');
+      head.className = 'q-head';
+      const name = document.createElement('span');
+      name.className = 'q-name';
+      name.textContent = e.kind === 'duplicate' ? '重复签名' : '签名栏外签名';
+      const val = document.createElement('span');
+      val.className = 'q-val';
+      val.textContent = e.reason || '';
+      head.append(name, val);
+      item.appendChild(head);
+      box.appendChild(item);
+    }
+  }
+
   function renderMetrics(p) {
     const m = (p.quality && p.quality.metrics) || {};
     const rows = [
@@ -500,7 +593,22 @@
     const W = img.naturalWidth;
     const H = img.naturalHeight;
 
-    if (S.showSlot && p.slot && p.slot.rect) {
+    const multiSlots = (p.multisign && p.multisign.enabled && p.multisign.slots) || [];
+    if (S.showSlot && multiSlots.length) {
+      multiSlots.forEach((s) => {
+        if (!s.rect) return;
+        const [x1, y1, x2, y2] = s.rect;
+        const box = document.createElement('div');
+        box.className = 'slot-box';
+        place(box, x1, y1, x2, y2, W, H);
+        const label = document.createElement('div');
+        label.className = 'box-label slot-label';
+        label.textContent = `签名栏 · ${roleLabel(s.role)}`;
+        label.style.left = pctPos(x1, W);
+        label.style.top = pctPos(y1, H);
+        ov.append(box, label);
+      });
+    } else if (S.showSlot && p.slot && p.slot.rect) {
       const [x1, y1, x2, y2] = p.slot.rect;
       const box = document.createElement('div');
       box.className = 'slot-box';
