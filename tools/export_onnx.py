@@ -23,7 +23,7 @@ def main() -> int:
     ap.add_argument("--detector", default="weights/signature_yolo_best.pt")
     ap.add_argument("--quality", default="weights/quality_mobilenetv3s.pt")
     ap.add_argument("--outdir", default="weights")
-    ap.add_argument("--imgsz", type=int, default=512)
+    ap.add_argument("--imgsz", type=int, default=640)
     args = ap.parse_args()
 
     outdir = Path(args.outdir)

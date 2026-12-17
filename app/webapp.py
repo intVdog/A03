@@ -91,6 +91,7 @@ META: dict[str, dict] = {}
 SAMPLE_PATHS: dict[str, Path] = {}
 LOCK = threading.Lock()
 ORDER_CACHE_PATH = ROOT / "data" / "order_no_cache.json"
+SAMPLE_FIELD_CACHE_PATH = ROOT / "data" / "sample_fields_cache.json"
 ORDER_CACHE: dict[str, str] = {}
 ORDER_RECOGNIZER: OrderNoRecognizer | None = None
 ORDER_LOCK = threading.Lock()
@@ -354,6 +355,30 @@ def recognize_receipt_fields(image: np.ndarray | None) -> dict[str, str]:
     except Exception as exc:  # noqa: BLE001
         print(f"[webapp] 回单抬头识别失败: {exc}", flush=True)
         return {"order_no": "", "company": "", "order_time": ""}
+
+
+def load_sample_field_cache() -> None:
+    """加载示例库抬头 OCR 缓存；仅接受图片内容哈希一致的条目。"""
+    try:
+        data = json.loads(SAMPLE_FIELD_CACHE_PATH.read_text(encoding="utf-8"))
+        entries = data.get("fields", {}) if isinstance(data, dict) else {}
+        if not isinstance(entries, dict):
+            return
+        for name, item in entries.items():
+            p = SAMPLE_PATHS.get(name)
+            if p is None or not isinstance(item, dict):
+                continue
+            try:
+                digest = hashlib.sha1(p.read_bytes()).hexdigest()
+            except OSError:
+                continue
+            if str(item.get("sha1") or "") != digest:
+                continue
+            fields = {k: str(item.get(k) or "") for k in ("order_no", "company", "order_time")}
+            if fields["order_no"]:
+                RECEIPT_FIELD_CACHE[name] = fields
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def sample_receipt_fields(name: str, image: np.ndarray | None) -> dict[str, str]:
@@ -1031,19 +1056,31 @@ class Handler(BaseHTTPRequestHandler):
             raise ServiceUnavailable("模型尚未加载")
         template = opts.get("template") or meta_template
         position_method = opts.get("position")
+        header_fields = {"order_no": "", "company": "", "order_time": ""}
+        header_holder: dict[str, dict] = {}
+        header_thread: threading.Thread | None = None
+        # 抬头 OCR 与检测/质量推理互不依赖：并行执行，避免把两次 CPU 等待串行相加。
+        if with_order_no:
+            def _read_header() -> None:
+                try:
+                    header_holder["fields"] = (
+                        sample_receipt_fields(sample_name, image)
+                        if sample_name else recognize_receipt_fields(image)
+                    )
+                except Exception:  # noqa: BLE001
+                    header_holder["fields"] = {"order_no": "", "company": "", "order_time": ""}
+
+            header_thread = threading.Thread(target=_read_header, name="receipt-header-ocr", daemon=True)
+            header_thread.start()
         with LOCK:
             res = PIPE.run(image, template=template, image_name=image_name,
                            position_method=position_method, rectify=opts["rectify"],
                            closeup=bool(opts.get("closeup")),
                            enhance_mode=opts.get("enhance"))
-
-        header_fields = {"order_no": "", "company": "", "order_time": ""}
-        if with_order_no:
-            header_fields = (
-                sample_receipt_fields(sample_name, image)
-                if sample_name else recognize_receipt_fields(image)
-            )
-        elif sample_name:
+        if header_thread is not None:
+            header_thread.join()
+            header_fields = header_holder.get("fields", header_fields)
+        if not with_order_no and sample_name:
             header_fields["order_no"] = sample_order_no(sample_name)
 
         sign_text = {"customer": ""}
@@ -1253,6 +1290,14 @@ def main() -> int:
     _ = PIPE.detector  # 预热：提前加载检测权重
     _ = PIPE.grader    # 预热：提前加载质量分类器
     _ = PIPE.position  # 预热：模板库
+    # 预热两种 OCR 配置，避免第一张回单额外承担模型加载时间。
+    try:
+        from sigaudit.ocr import get_engine, get_fast_engine
+
+        get_engine()
+        get_fast_engine()
+    except Exception as exc:  # noqa: BLE001
+        print(f"[webapp] OCR 预热失败（首次识别时会再尝试）: {exc}", flush=True)
     start_job_worker()
     META = load_meta()
     load_order_cache()
@@ -1262,8 +1307,9 @@ def main() -> int:
             if (img_dir / name).is_file():
                 SAMPLE_PATHS[name] = img_dir / name
     SAMPLES = curate_samples()
-    # 示例标签先用缓存/元数据，避免启动时对 40 张图逐张跑 OCR 拖慢服务；
-    # 真正审核时再由 sample_receipt_fields 识别并写入缓存。
+    load_sample_field_cache()
+    # 示例标签先用缓存/元数据，避免启动时对 40 张图逐张跑 OCR；
+    # 抬头 OCR 命中 data/sample_fields_cache.json 时直接复用，未命中再实时识别。
     for sample in SAMPLES:
         p = SAMPLE_PATHS.get(sample["name"])
         key = _order_cache_key(p) if p else ""

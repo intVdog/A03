@@ -243,7 +243,9 @@ python tools/evaluate.py detect --weights weights/signature_yolo_v2.pt
 python tools/evaluate.py audit  --config configs/default.yaml
 ```
 
-训练完成后把最优权重放到 `weights/signature_yolo_best.pt`（`configs/default.yaml` 的默认路径）。
+训练完成后把最优权重放到 `weights/signature_yolo_best.pt`，再执行
+`python tools/export_onnx.py` 生成默认配置使用的 `weights/signature_yolo_best.onnx`
+（640 输入，直接 onnxruntime 推理）。默认质量分类器仍使用 `weights/quality_mobilenetv3s.pt`。
 
 ---
 
@@ -262,7 +264,7 @@ python tools/evaluate.py audit  --config configs/default.yaml
 | 双阈值 | 跑 `calibrate_thresholds.py`，或改权重里的 `thresholds` |
 | 收紧/放宽审核 | `decision.*`（`position_fail_is_manual`、`manual_below_score`、`weights`） |
 | 防伪码校验 | 默认开启；`--no-provenance` 关闭；`provenance.enabled` / `decision.require_provenance` / `registry`；见第 9 节 |
-| 模型格式 | `--config configs/deploy_onnx.yaml`（检测 + 质量均走 ONNX；先跑 `tools/export_onnx.py`） |
+| 模型格式 | 检测默认 ONNX 640、质量默认 PyTorch；`configs/deploy_onnx.yaml` 提供检测 + 质量全 ONNX；改 `detector.weights` 可切回 `.pt` |
 | 大模型复核 | `llm.enabled: true` + `llm.base_url` / `llm.model`（OpenAI 兼容接口，默认关闭） |
 | 多类别输出 | 结果里的 `category`（无签名/合格/不合格/待人工）与 `category_detail`；`has_signature` 表示有/无签名 |
 | 标注工具 | `tools/export_annotation.py`（Label Studio JSON + VOC）、`tools/import_labelstudio.py` |
@@ -418,9 +420,13 @@ node tools/camera_smoke_test.js http://127.0.0.1:7860
 
 ### 8.5 推理性能（25 张合成回单，空闲 12 核 CPU）
 
+> 下表为原 PyTorch 检测基线的实测位置，便于与 SAHI 对照；当前默认检测已切换为
+> ONNX 640（直接 onnxruntime，避免首次导入 ultralytics 约 30s，启动由约半分钟降到数秒），
+> 质量分类器仍为 PyTorch MobileNet。
+
 | 推理模式 | 阶段1 检测 | 阶段3 质量 | 端到端均值 | P95 | 吞吐 |
 | --- | --- | --- | --- | --- | --- |
-| **默认配置（含防伪码校验）** | 50.8 ms | 7.3 ms | **512.6 ms** | 622.4 ms | **1.95 张/秒** |
+| **PyTorch 检测基线（含防伪码校验）** | 50.8 ms | 7.3 ms | **512.6 ms** | 622.4 ms | **1.95 张/秒** |
 | 强制 SAHI 切片（含防伪码校验） | 793.7 ms | 9.7 ms | 1251.1 ms | 1732.9 ms | 0.8 张/秒 |
 | 关闭防伪码（`--no-provenance`） | 54.1 ms | 8.7 ms | **91.9 ms** | 110.8 ms | **10.9 张/秒** |
 
@@ -433,9 +439,21 @@ node tools/camera_smoke_test.js http://127.0.0.1:7860
 无码样本因要搜兜底路径约 0.2~0.6 s。批量 1000 张约 9~10 分钟；如果历史回单都已确认带码，
 把 `provenance.enabled` 关闭可回到 ~92 ms/张。
 
-ONNX 导出链路已验证（检测 + 质量，质量输出与 PyTorch 最大误差 1.6e-5）。本机 CPU 上
-PyTorch 端到端约 71 ms、ONNX 约 97 ms（检测 ONNX 较慢、质量 ONNX 较快）；ONNX 主要用于
-跨平台/边缘部署，速度取决于 ONNX Runtime 后端，配置见 `configs/deploy_onnx.yaml`。
+ONNX 导出链路已验证（检测 + 质量，质量输出与 PyTorch 最大误差 1.6e-5）。默认检测改用
+ONNX 640 后可直接由 onnxruntime 运行，不再触发 ultralytics 首次导入的长等待；`quality`
+默认仍走 PyTorch MobileNet，若把 `quality.checkpoint` 改为 `.onnx` 可进一步缩短启动。
+`configs/deploy_onnx.yaml` 提供检测 + 质量全 ONNX 的部署配置。
+
+### 8.5.1 界面交互加速
+
+- 抬头 OCR：快速引擎限制检测长边 1280、关闭方向分类器、4 线程；字段缺失才回退默认
+  引擎/整图。40 张示例平均抬头 OCR 从约 1.99s 降到约 0.66s。示例库的抬头结果按图片
+  内容哈希缓存在 `data/sample_fields_cache.json`，启动时校验哈希后加载，示例点击不再
+  重复跑抬头 OCR。上传审核时抬头 OCR 与检测/质量推理并行，减少串行等待。
+- OCR 结果按图片内容缓存；`data/sample_fields_cache.json` 只缓存固定示例，上传图片不会
+  写入磁盘。服务启动时会预热两套 OCR 引擎，避免第一张回单额外承担模型加载。
+- 检测默认 ONNX 640：服务启动不再导入 ultralytics；40 张示例首张结果（含防伪码/信息
+  比对）通常约 0.3s，上传首张约 1s 量级，第二张起明显更快。
 
 ### 8.6 训练耗时（CPU）
 

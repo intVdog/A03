@@ -5,8 +5,9 @@
 active_roles: [customer]
 
 detector:
-  # 检测器可替换：换成任意 ultralytics 权重或导出的 .onnx 即可
-  weights: weights/signature_yolo_best.pt
+  # 检测器可替换：任意 ultralytics 权重或导出的 .onnx 均可
+  # 默认用 ONNX（直接 onnxruntime，避免首次导入 ultralytics 约 30s）；改回 .pt 即用 PyTorch 权重
+  weights: weights/signature_yolo_best.onnx
   conf: 0.25
   iou: 0.5
   imgsz: 640

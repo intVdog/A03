@@ -70,6 +70,98 @@ def union_box(a: tuple, b: tuple) -> tuple[float, float, float, float]:
     return (min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3]))
 
 
+class _BoxArrays:
+    """轻量 boxes 容器，形状/属性对齐 ultralytics 的 Results.boxes。"""
+
+    def __init__(self, xyxy: np.ndarray, conf: np.ndarray) -> None:
+        self.xyxy = np.asarray(xyxy)
+        self.conf = np.asarray(conf)
+
+    def __len__(self) -> int:
+        return int(len(self.xyxy))
+
+
+class _ResultArrays:
+    def __init__(self, boxes: _BoxArrays) -> None:
+        self.boxes = boxes
+
+
+class _OnnxYolo:
+    """直接运行导出的 YOLOv8/YOLO11 ONNX 检测模型。
+
+    避免为了 ONNX 推理导入 ultralytics（该包在本机首次导入约 30 秒）。
+    输出按 YOLOv8 的 ``[1, 4+nc, N]``（xywh + class score）解码。
+    """
+
+    def __init__(self, path: str) -> None:
+        import onnxruntime as ort
+
+        self.session = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
+        inp = self.session.get_inputs()[0]
+        out = self.session.get_outputs()[0]
+        self.input_name = inp.name
+        self.output_name = out.name
+        self.input_h = int(inp.shape[2])
+        self.input_w = int(inp.shape[3])
+        self.names = {0: "signature"}
+
+    def _predict_one(self, img: np.ndarray, conf: float, iou: float,
+                     max_det: int) -> _ResultArrays:
+        h, w = img.shape[:2]
+        scale = min(self.input_h / float(h), self.input_w / float(w))
+        nw, nh = max(1, round(w * scale)), max(1, round(h * scale))
+        resized = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_LINEAR)
+        dw, dh = self.input_w - nw, self.input_h - nh
+        left, top = dw // 2, dh // 2
+        padded = cv2.copyMakeBorder(resized, top, dh - top, left, dw - left,
+                                    cv2.BORDER_CONSTANT, value=(114, 114, 114))
+        blob = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB).astype(np.float32)
+        blob = np.ascontiguousarray(blob.transpose(2, 0, 1)[None] / 255.0)
+        out = self.session.run([self.output_name], {self.input_name: blob})[0]
+        if out.ndim == 3:
+            out = out[0]
+        if out.ndim != 2 or out.shape[0] < 5:
+            return _ResultArrays(_BoxArrays(np.zeros((0, 4), np.float32),
+                                            np.zeros((0,), np.float32)))
+        # [4+nc, N] -> [N, 4+nc]
+        pred = out.T
+        boxes = pred[:, :4]
+        cls_scores = pred[:, 4:]
+        scores = cls_scores.max(axis=1) if cls_scores.shape[1] > 0 else np.zeros((len(pred),), np.float32)
+        mask = scores >= conf
+        boxes = boxes[mask]
+        scores = scores[mask]
+        if len(boxes) == 0:
+            return _ResultArrays(_BoxArrays(np.zeros((0, 4), np.float32),
+                                            np.zeros((0,), np.float32)))
+        xyxy = np.stack([
+            boxes[:, 0] - boxes[:, 2] / 2.0,
+            boxes[:, 1] - boxes[:, 3] / 2.0,
+            boxes[:, 0] + boxes[:, 2] / 2.0,
+            boxes[:, 1] + boxes[:, 3] / 2.0,
+        ], axis=1).astype(np.float32)
+        keep = nms_boxes(xyxy, scores.astype(np.float32), float(iou))[:int(max_det)]
+        if not keep:
+            return _ResultArrays(_BoxArrays(np.zeros((0, 4), np.float32),
+                                            np.zeros((0,), np.float32)))
+        xyxy = xyxy[keep]
+        scores = scores[keep]
+        xyxy[:, [0, 2]] = (xyxy[:, [0, 2]] - left) / max(scale, 1e-6)
+        xyxy[:, [1, 3]] = (xyxy[:, [1, 3]] - top) / max(scale, 1e-6)
+        xyxy[:, [0, 2]] = xyxy[:, [0, 2]].clip(0, w)
+        xyxy[:, [1, 3]] = xyxy[:, [1, 3]].clip(0, h)
+        return _ResultArrays(_BoxArrays(xyxy.astype(np.float32),
+                                        scores.astype(np.float32)))
+
+    def predict(self, images, conf: float = 0.25, iou: float = 0.5,
+                imgsz: int | None = None, device: str | None = None,
+                verbose: bool = False, max_det: int = 30, **kwargs):
+        single = isinstance(images, np.ndarray)
+        items = [images] if single else list(images)
+        return [self._predict_one(img, float(conf), float(iou), int(max_det))
+                for img in items]
+
+
 def make_tiles(h: int, w: int, slice_wh: tuple[int, int], overlap: float) -> list[tuple[int, int, int, int]]:
     """生成带重叠的切片坐标 (x1, y1, x2, y2)。
 
@@ -116,8 +208,6 @@ class SignatureDetector:
         backend: str = "native",
         enhance: EnhanceConfig | None = None,
     ) -> None:
-        from ultralytics import YOLO  # 延迟导入，便于无依赖时读文档
-
         self.weights = str(weights)
         self.conf = conf
         self.iou = iou
@@ -147,9 +237,16 @@ class SignatureDetector:
         # 检测前低光增强：auto 模式只在偏暗/低对比图像上生效，正常图直通
         self.enhancer = LowLightEnhancer(enhance or EnhanceConfig())
 
-        self.model = YOLO(self.weights)
-        self.names = getattr(self.model, "names", {0: "signature"})
-        self.task = getattr(self.model, "task", "detect")
+        if self.weights.lower().endswith(".onnx"):
+            self.model = _OnnxYolo(self.weights)
+            self.names = {0: "signature"}
+            self.task = "detect"
+        else:
+            from ultralytics import YOLO  # PT 权重才需要导入 ultralytics
+
+            self.model = YOLO(self.weights)
+            self.names = getattr(self.model, "names", {0: "signature"})
+            self.task = getattr(self.model, "task", "detect")
         # 切片推理时把 imgsz 对齐到切片尺寸，避免 512 切片被额外放大到 640 的浪费
         self._slice_imgsz = int(max(self.slice_wh)) if self.slice_wh else self.imgsz
         self._sahi_model: Any = None
@@ -238,8 +335,10 @@ class SignatureDetector:
         out: list[Detection] = []
         if res is None or res.boxes is None or len(res.boxes) == 0:
             return out
-        xyxy = res.boxes.xyxy.cpu().numpy()
-        confs = res.boxes.conf.cpu().numpy()
+        xyxy = res.boxes.xyxy
+        confs = res.boxes.conf
+        xyxy = xyxy.cpu().numpy() if hasattr(xyxy, "cpu") else np.asarray(xyxy)
+        confs = confs.cpu().numpy() if hasattr(confs, "cpu") else np.asarray(confs)
         ox, oy = offset
         for (x1, y1, x2, y2), c in zip(xyxy, confs):
             out.append(

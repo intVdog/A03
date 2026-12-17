@@ -75,16 +75,21 @@ def handcraft_normalize(vec: np.ndarray, mean: np.ndarray, std: np.ndarray) -> n
     return (vec - mean) / std
 
 
-def prepare_input(roi_bgr: np.ndarray, size: int = 224):
-    """BGR ROI -> 归一化 CHW 张量（与训练保持一致）。"""
+def prepare_input_numpy(roi_bgr: np.ndarray, size: int = 224) -> np.ndarray:
+    """BGR ROI -> float32 NCHW（ONNX 路径使用，不导入 torch）。"""
     import cv2
-    import torch
 
     img = cv2.resize(roi_bgr, (size, size), interpolation=cv2.INTER_AREA)
     rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
     rgb = (rgb - IMAGENET_MEAN) / IMAGENET_STD
-    chw = np.transpose(rgb, (2, 0, 1))
-    return torch.from_numpy(np.ascontiguousarray(chw)).unsqueeze(0)
+    return np.ascontiguousarray(np.transpose(rgb, (2, 0, 1))[None]).astype(np.float32)
+
+
+def prepare_input(roi_bgr: np.ndarray, size: int = 224):
+    """BGR ROI -> 归一化 CHW 张量（与训练保持一致，PyTorch 模型使用）。"""
+    import torch
+
+    return torch.from_numpy(prepare_input_numpy(roi_bgr, size))
 
 
 # ------------------------------------------------------------------ 评分器
@@ -239,7 +244,7 @@ class OnnxMobileNetGrader(MobileNetGrader):
             "labels", {"clarity": ["clear", "blur"], "completeness": ["complete", "broken"]})
 
     def _probs(self, roi_bgr: np.ndarray, metrics: QualityMetrics) -> tuple[float, float]:
-        x = prepare_input(roi_bgr, self.size).numpy().astype(np.float32)
+        x = prepare_input_numpy(roi_bgr, self.size)
         hand = handcraft_normalize(np.asarray(metrics.vector(), dtype=np.float32),
                                    self.feat_mean, self.feat_std).astype(np.float32)[None, :]
         logit_c, logit_k = self.session.run(None, {"image": x, "handcraft": hand})
