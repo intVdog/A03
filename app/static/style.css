@@ -219,6 +219,16 @@ html[data-theme="dark"] .icon-moon { display: none; }
   margin-bottom: 12px;
 }
 .card-head h2 { margin: 0; font-size: 13px; font-weight: 600; letter-spacing: .3px; }
+.card-head.card-toggle { align-items: center; cursor: pointer; user-select: none; }
+.card-head.card-toggle .chev {
+  width: 8px; height: 8px; margin-left: auto; flex: none;
+  border-right: 1.6px solid var(--text-faint); border-bottom: 1.6px solid var(--text-faint);
+  transform: rotate(45deg); transition: transform .18s ease;
+}
+.card.is-open .card-head.card-toggle .chev { transform: rotate(-135deg); }
+.card.is-collapsed .card-head.card-toggle { margin-bottom: 0; }
+.card.is-collapsed > .info-list,
+.card.is-collapsed > .cmp-list { display: none; }
 .hint { font-size: 11.5px; color: var(--text-faint); }
 .dim { color: var(--text-dim); }
 
@@ -369,9 +379,9 @@ html[data-theme="dark"] .icon-moon { display: none; }
 .col-right .flow-title { font-size: 14px; }
 .col-right .flow-ms { font-size: 12px; }
 .col-right .badge { font-size: 11.5px; padding: 3px 8px; }
-#infoCard { flex: none; display: flex; flex-direction: column; min-height: 0; }
-#infoCard .card-head { flex: none; }
-#compareCard { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+#infoCard, #compareCard { flex: none; display: flex; flex-direction: column; min-height: 0; }
+#infoCard.is-open, #compareCard.is-open { flex: 1; }
+#infoCard .card-head, #compareCard .card-head { flex: none; }
 #compareCard .cmp-list { flex: 1; overflow-y: auto; }
 
 .viewer-head {
@@ -588,7 +598,7 @@ html[data-theme="dark"] .icon-moon { display: none; }
   right: calc(100% + 14px);
   top: 0;
   z-index: 40;
-  width: 520px;
+  width: 320px;
   padding: 16px 18px;
   border-radius: 16px;
   border: 1px solid var(--border);
@@ -610,7 +620,7 @@ html[data-theme="dark"] .icon-moon { display: none; }
   transform: translateX(0);
 }
 .mh-head { font-size: 14px; font-weight: 600; margin-bottom: 12px; }
-.mh-body { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+.mh-body { display: block; }
 .mh-title { font-size: 12.5px; font-weight: 600; color: var(--text-dim); margin-bottom: 8px; }
 .mh-list { display: flex; flex-direction: column; gap: 5px; }
 .mh-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 11.5px; }

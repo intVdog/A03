@@ -305,6 +305,19 @@
     alignRightColumn();
   }
 
+  function setOpenPanel(panelId) {
+    ['infoCard', 'compareCard'].forEach((id) => {
+      const card = document.getElementById(id);
+      if (!card) return;
+      const open = id === panelId;
+      card.classList.toggle('is-open', open);
+      card.classList.toggle('is-collapsed', !open);
+      const head = card.querySelector('.card-toggle');
+      if (head) head.setAttribute('aria-expanded', open ? 'true' : 'false');
+    });
+    alignRightColumn();
+  }
+
   function pct(v) { return (Math.max(0, Math.min(1, Number(v) || 0)) * 100).toFixed(1); }
 
   function renderPayload(p) {
@@ -340,6 +353,8 @@
     renderFlow(p);
     renderInfoCard(p);
     renderInfoMatch(p);
+    const infoFields = (p.info_match && Array.isArray(p.info_match.fields)) ? p.info_match.fields : [];
+    setOpenPanel(infoFields.length ? 'compareCard' : 'infoCard');
     renderMetricsHover(p);
     renderOverlay();
     $('#zoomBtn').disabled = !p.annotated;
@@ -359,6 +374,7 @@
     });
     renderInfoCard(null);
     renderInfoMatch(null);
+    setOpenPanel('infoCard');
     renderMetricsHover(null);
   }
 
@@ -1000,6 +1016,21 @@
 
   function bind() {
     $('#themeBtn').addEventListener('click', toggleTheme);
+
+    document.querySelectorAll('.card-toggle').forEach((head) => {
+      const card = head.closest('.card');
+      if (!card) return;
+      const activate = () => {
+        if (!card.classList.contains('is-open')) setOpenPanel(card.id);
+      };
+      head.addEventListener('click', activate);
+      head.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          activate();
+        }
+      });
+    });
 
     const sourceSel = $('#sourceSel');
     if (sourceSel) {

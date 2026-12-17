@@ -149,11 +149,13 @@
       <ol class="flow" id="flowList"></ol>
     </div>
 
-    <div class="card" id="infoCard">
-      <div class="card-head">
+    <div class="card is-collapsible is-open" id="infoCard">
+      <div class="card-head card-toggle" id="infoToggle" role="button" tabindex="0"
+           aria-expanded="true" aria-controls="infoList">
         <h2>识别信息</h2>
+        <span class="chev" aria-hidden="true"></span>
       </div>
-      <div class="info-list">
+      <div class="info-list" id="infoList">
         <div class="info-row">
           <span class="info-label">时间</span>
           <span class="info-value" id="infoTime">—</span>
@@ -173,9 +175,11 @@
       </div>
     </div>
 
-    <div class="card" id="compareCard">
-      <div class="card-head">
+    <div class="card is-collapsible is-collapsed" id="compareCard">
+      <div class="card-head card-toggle" id="compareToggle" role="button" tabindex="0"
+           aria-expanded="false" aria-controls="compareList">
         <h2>信息比对</h2>
+        <span class="chev" aria-hidden="true"></span>
       </div>
       <div class="cmp-list" id="compareList" hidden></div>
     </div>
