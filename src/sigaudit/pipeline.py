@@ -27,7 +27,7 @@ from .config import PipelineConfig
 from .decision import DecisionMaker, derive_category
 from .detector import SignatureDetector, _load_image
 from .enhance import LowLightEnhancer
-from .position import PositionValidator
+from .position import PositionValidator, point_in_box
 from .llm import LLMReviewer
 from .multisign import (MultiSignValidator, filter_boxes_in_slots,
                         select_multi_template)
@@ -291,6 +291,8 @@ class SignatureAuditPipeline:
         requested_template = template or self.cfg.position.template
         resolved_template = requested_template
         store = position.template_checker.store if position.method == "template" else None
+        active_roles = [str(r) for r in (self.cfg.active_roles or [])]
+        active_set = set(active_roles)
         if position.method == "template" and resolved_template == "auto":
             assert store is not None
             multi_template = select_multi_template(
@@ -314,11 +316,29 @@ class SignatureAuditPipeline:
                     if len(result.stage1.detections) >= 2:
                         multi_template = position.auto_multi_template(work)
                     resolved_template = multi_template or position._auto_template(work)
+                    # 只有一个签名框、但落在某个多签模板的未启用角色栏（如司机栏）
+                    # 时，仍切换到该多签模板，让下面的 active_roles 把它过滤掉；
+                    # 否则它会以单签结果进入 OCR 和界面。
+                    if (active_set and not closeup and resolved_template
+                            and not store.is_multi(resolved_template)
+                            and len(result.stage1.detections) == 1):
+                        det = result.stage1.detections[0]
+                        for tname, _slots in store.templates.items():
+                            if (not store.is_multi(tname) or tname == "dual_sign"
+                                    or tname.startswith("camera_")):
+                                continue
+                            _, metas = store.get_slot_meta(tname, work.shape[1], work.shape[0])
+                            active_rects = [m["rect"] for m in metas if m["role"] in active_set]
+                            inactive_rects = [m["rect"] for m in metas
+                                              if m["role"] not in active_set]
+                            if (active_rects and inactive_rects
+                                    and any(point_in_box(det.center, r) for r in inactive_rects)
+                                    and not any(point_in_box(det.center, r) for r in active_rects)):
+                                resolved_template = tname
+                                break
         multi_mode = bool(
             store is not None and resolved_template and store.is_multi(resolved_template)
         )
-        active_roles = [str(r) for r in (self.cfg.active_roles or [])]
-        active_set = set(active_roles)
         prune_to_active = False
         if multi_mode and store is not None:
             _, slot_metas = store.get_slot_meta(
