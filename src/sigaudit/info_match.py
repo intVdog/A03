@@ -48,7 +48,10 @@ def _field_row(key: str, label: str, recognized: Any, database: Any) -> dict[str
     rec = str(recognized or "").strip()
     db = str(database or "").strip()
     if not db:
-        status = "ignored"
+        # 库侧没有该字段时，按识别结果区分：
+        #   识别也没有 → 未检测到该字段；
+        #   识别有内容 → 与库中记录不匹配。
+        status = "mismatch" if rec else "ignored"
     elif not rec:
         status = "unverified"
     else:
@@ -73,6 +76,10 @@ def ensure_local_record(record: dict[str, Any], cfg: DatabaseConfig) -> bool:
         return False
     order_no = str(record.get("order_no") or "").strip()
     if not order_no:
+        return False
+    # 物流库中每条记录都要求字段齐全；缺客户名/日期/公司的记录不写入。
+    if not all(str(record.get(k) or "").strip()
+               for k in ("company", "order_no", "order_time", "customer_name")):
         return False
     key = _norm_text(order_no).upper()
     path = Path(cfg.path)
@@ -191,7 +198,7 @@ def match_info(recognized: dict[str, Any], cfg: DatabaseConfig) -> dict[str, Any
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1)}
 
     if record is None:
-        return {**base, "status": "not_found", "summary": "数据库未找到该单号",
+        return {**base, "status": "not_found", "summary": "单号无效",
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1)}
 
     fields = [
@@ -202,7 +209,7 @@ def match_info(recognized: dict[str, Any], cfg: DatabaseConfig) -> dict[str, Any
     unverified = [f["label"] for f in fields if f["status"] == "unverified"]
     if mismatched:
         status = "mismatch"
-        summary = "、".join(mismatched) + "不一致"
+        summary = "、".join(mismatched) + "不匹配"
     elif unverified:
         status = "partial"
         summary = "无法比对：" + "、".join(unverified)

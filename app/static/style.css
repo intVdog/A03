@@ -365,12 +365,14 @@ html[data-theme="dark"] .icon-moon { display: none; }
 .col-right .verdict-ms { font-size: 13px; }
 .col-right .reasons { margin-top: 14px; }
 .col-right .reason-chip { font-size: 12.5px; padding: 5px 11px; }
-.col-right .flow li { --flow-pad-y: 18px; }
+.col-right .flow li { --flow-pad-y: 12px; }
 .col-right .flow-title { font-size: 14px; }
 .col-right .flow-ms { font-size: 12px; }
 .col-right .badge { font-size: 11.5px; padding: 3px 8px; }
 #infoCard { flex: none; display: flex; flex-direction: column; min-height: 0; }
 #infoCard .card-head { flex: none; }
+#compareCard { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+#compareCard .cmp-list { flex: 1; overflow-y: auto; }
 
 .viewer-head {
   display: flex; align-items: center; justify-content: space-between;
@@ -630,7 +632,6 @@ html[data-theme="dark"] .icon-moon { display: none; }
   font-size: 12.5px; font-weight: 600; color: var(--text);
 }
 
-.cmp-summary { font-size: 12px; color: var(--text-dim); line-height: 1.65; padding: 2px 0 4px; }
 .cmp-list { display: flex; flex-direction: column; gap: 10px; margin-top: 6px; }
 .cmp-row { padding-top: 9px; border-top: 1px dashed var(--border); }
 .cmp-row:first-child { padding-top: 0; border-top: 0; }
@@ -638,8 +639,8 @@ html[data-theme="dark"] .icon-moon { display: none; }
 .cmp-label { font-size: 12px; font-weight: 600; color: var(--text); }
 .cmp-vals { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .cmp-val { min-width: 0; font-size: 11.5px; line-height: 1.5; color: var(--text); overflow-wrap: anywhere; }
-.cmp-val span { display: block; color: var(--text-faint); font-size: 10.5px; margin-bottom: 1px; }
 .cmp-val strong { display: block; font-weight: 600; }
+.cmp-val.database { color: var(--text-dim); }
 
 .modal {
   position: fixed; inset: 0; z-index: 50;
@@ -683,7 +684,7 @@ html[data-theme="dark"] .icon-moon { display: none; }
   .col-right .verdict-ms { font-size: 12px; }
   .col-right .reasons { margin-top: 12px; }
   .col-right .reason-chip { font-size: 11.5px; padding: 4px 10px; }
-  .col-right .flow li { --flow-pad-y: 13px; }
+  .col-right .flow li { --flow-pad-y: 10px; }
   .col-right .flow-title { font-size: 12.5px; }
   .col-right .flow-ms { font-size: 11px; }
   .col-right .badge { font-size: 10.5px; padding: 2px 7px; }
@@ -695,7 +696,7 @@ html[data-theme="dark"] .icon-moon { display: none; }
 @media (max-height: 820px) and (min-width: 1101px) {
   .col-right .card { padding: 14px 16px; }
   .col-right .card-head { margin-bottom: 10px; }
-  .col-right .flow li { --flow-pad-y: 12px; }
+  .col-right .flow li { --flow-pad-y: 9px; }
   .col-right .info-list { gap: 6px; }
   .col-right .info-label { width: 34px; font-size: 10.5px; }
   .col-right .info-value { font-size: 11px; }

@@ -37,6 +37,7 @@ import json
 import mimetypes
 import queue
 import random
+import re
 import sys
 import threading
 import time
@@ -213,9 +214,8 @@ def _run_job(job_id: str) -> None:
                                closeup=bool(opt.get("closeup")),
                                enhance_mode=opt.get("enhance"))
             header_fields = recognize_receipt_fields(img)
+            header_fields = _merge_qr_header(res, header_fields)
             sign_text = recognize_sign_names(img, res)
-            sign_text = fill_customer_from_qr(res, sign_text)
-            res.sign_text = sign_text
             if CFG is not None and CFG.database.enabled:
                 info = match_info({
                     "company": header_fields.get("company", ""),
@@ -223,6 +223,8 @@ def _run_job(job_id: str) -> None:
                     "order_time": header_fields.get("order_time", ""),
                     "customer_name": sign_text.get("customer", ""),
                 }, CFG.database)
+                header_fields, sign_text, info = _info_match_fallback(
+                    img, res, header_fields, sign_text, info)
                 apply_info_match(res, info)
             else:
                 info = {
@@ -231,6 +233,7 @@ def _run_job(job_id: str) -> None:
                     "summary": "信息比对未启用",
                     "fields": [],
                 }
+            res.sign_text = sign_text
             res.info_match = info
             payload = build_payload(
                 res, img, name=name, with_annotated=bool(opt.get("annotated", True)),
@@ -358,26 +361,52 @@ def recognize_order_no(image: np.ndarray | None) -> str:
         return ""
 
 
-def recognize_receipt_fields(image: np.ndarray | None) -> dict[str, str]:
+_HEADER_FIELDS = ("order_no", "company", "order_time")
+# 本地 PP-OCRv4 已经完成识别，但这些比对结果说明识别结果不可信，
+# 需要用 Qwen3-VL-Plus 重新识别后再比对。db_error 属于数据库故障，不触发 OCR 回退；
+# no_order_no 已在抬头识别阶段触发过 Qwen 回退，不重复处理。
+_INFO_FALLBACK_STATUSES = {"not_found", "mismatch", "partial"}
+
+
+def _header_fields_complete(fields: dict) -> bool:
+    return all(str(fields.get(k) or "").strip() for k in _HEADER_FIELDS)
+
+
+def _merge_header_fallback(local: dict, qwen_fields: dict) -> dict[str, str]:
+    merged = {k: str(local.get(k) or "") for k in _HEADER_FIELDS}
+    for key in _HEADER_FIELDS:
+        value = str(qwen_fields.get(key) or "").strip()
+        if value:
+            merged[key] = value
+    return merged
+
+
+def recognize_receipt_fields(image: np.ndarray | None, *, allow_qwen: bool = True) -> dict[str, str]:
+    """PP-OCRv4 识别抬头；字段缺失/无返回时回退 Qwen3-VL-Plus。"""
+    empty = {k: "" for k in _HEADER_FIELDS}
     if image is None:
-        return {"order_no": "", "company": "", "order_time": ""}
+        return empty
+
+    local = empty
+    if OCR_AVAILABLE:
+        try:
+            with ORDER_LOCK:
+                local = _order_recognizer().recognize_fields(image)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[webapp] 回单抬头本地 OCR 失败: {exc}", flush=True)
+    local = {k: str(local.get(k) or "") for k in _HEADER_FIELDS}
+
+    if _header_fields_complete(local) or not allow_qwen:
+        return local
+
     qwen = _qwen_ocr()
-    if qwen is not None and qwen.ready:
-        fields = qwen.recognize(image)
-        if fields is not None:
-            return {
-                "order_no": fields.get("order_no", ""),
-                "company": fields.get("company", ""),
-                "order_time": fields.get("order_time", ""),
-            }
-    if not OCR_AVAILABLE:
-        return {"order_no": "", "company": "", "order_time": ""}
-    try:
-        with ORDER_LOCK:
-            return _order_recognizer().recognize_fields(image)
-    except Exception as exc:  # noqa: BLE001
-        print(f"[webapp] 回单抬头识别失败: {exc}", flush=True)
-        return {"order_no": "", "company": "", "order_time": ""}
+    if qwen is None or not qwen.ready:
+        return local
+    fields = qwen.recognize(image)
+    if fields is None:
+        return local
+    print("[webapp] PP-OCRv4 抬头字段缺失，回退 Qwen3-VL-Plus", flush=True)
+    return _merge_header_fallback(local, fields)
 
 
 def load_sample_field_cache() -> None:
@@ -405,11 +434,9 @@ def load_sample_field_cache() -> None:
 
 
 def sample_receipt_fields(name: str, image: np.ndarray | None) -> dict[str, str]:
-    qwen = _qwen_ocr()
-    if qwen is None or not qwen.ready:
-        cached = RECEIPT_FIELD_CACHE.get(name)
-        if cached is not None:
-            return dict(cached)
+    cached = RECEIPT_FIELD_CACHE.get(name)
+    if cached is not None and _header_fields_complete(cached):
+        return dict(cached)
     fields = recognize_receipt_fields(image)
     if not fields.get("order_no"):
         fields["order_no"] = sample_order_no(name)
@@ -424,47 +451,133 @@ def _sign_text_recognizer() -> SignatureTextRecognizer:
     return SIGN_TEXT_RECOGNIZER
 
 
-def recognize_sign_names(image: np.ndarray, result) -> dict[str, str]:
-    """识别签收姓名；优先使用 Qwen3-VL-Plus，失败时回退本地 OCR。"""
+def _apply_sign_names(result, names: dict[str, str]) -> None:
+    multisign = getattr(result, "multisign", None)
+    if multisign is not None and multisign.enabled:
+        for slot in multisign.slots:
+            if slot.role in names:
+                slot.text = names.get(slot.role, "")
+
+
+def recognize_sign_names(image: np.ndarray, result, *,
+                         allow_qwen: bool = True) -> dict[str, str]:
+    """PP-OCRv4 识别签名姓名；识别为空时回退 Qwen3-VL-Plus。"""
     names = {"customer": "", "driver": ""}
-    qwen = _qwen_ocr()
-    if qwen is not None and qwen.ready:
-        fields = qwen.recognize(image)
-        if fields is not None:
-            names["customer"] = fields.get("customer_name", "")
-            names["driver"] = fields.get("driver_name", "")
-            multisign = getattr(result, "multisign", None)
+    multisign = getattr(result, "multisign", None)
+    if OCR_AVAILABLE:
+        try:
+            recognizer = _sign_text_recognizer()
             if multisign is not None and multisign.enabled:
                 for slot in multisign.slots:
+                    if not (slot.signed and slot.box):
+                        continue
+                    text = recognizer.recognize(image, slot.box)
+                    slot.text = text
                     if slot.role in names:
-                        slot.text = names[slot.role]
-            return names
-    if not OCR_AVAILABLE:
+                        names[slot.role] = text
+            elif result.stage1.best is not None:
+                names["customer"] = recognizer.recognize(image, result.stage1.best.box)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[webapp] 签名文字本地 OCR 失败: {exc}", flush=True)
+
+    if not allow_qwen:
         return names
-    try:
-        recognizer = _sign_text_recognizer()
-        if result.multisign.enabled:
-            for slot in result.multisign.slots:
-                if slot.role != "customer" or not (slot.signed and slot.box):
-                    continue
-                text = recognizer.recognize(image, slot.box)
-                slot.text = text
-                names["customer"] = text
-        elif result.stage1.best is not None:
-            names["customer"] = recognizer.recognize(image, result.stage1.best.box)
-    except Exception as exc:  # noqa: BLE001
-        print(f"[webapp] 签名文字识别失败: {exc}", flush=True)
+    needs_qwen = False
+    if multisign is not None and multisign.enabled:
+        needs_qwen = any(s.signed and not names.get(s.role, "") for s in multisign.slots)
+    elif result.stage1.best is not None:
+        needs_qwen = not names.get("customer")
+    if not needs_qwen:
+        return names
+
+    qwen = _qwen_ocr()
+    if qwen is None or not qwen.ready:
+        return names
+    fields = qwen.recognize(image)
+    if fields is None:
+        return names
+    changed = False
+    for role, key in (("customer", "customer_name"), ("driver", "driver_name")):
+        value = str(fields.get(key) or "").strip()
+        if value and not names.get(role):
+            names[role] = value
+            changed = True
+    if changed:
+        print("[webapp] PP-OCRv4 签名识别失败，回退 Qwen3-VL-Plus", flush=True)
+        _apply_sign_names(result, names)
     return names
 
 
-def fill_customer_from_qr(res, sign_text: dict[str, str]) -> dict[str, str]:
-    """签名 OCR 没有得到客户名时，用 SR2 二维码里的已签客户名补位。"""
-    if not sign_text.get("customer"):
-        payload = getattr(getattr(res, "provenance", None), "payload", {}) or {}
-        qr_customer = str(payload.get("customer_name") or "").strip()
-        if qr_customer:
-            sign_text["customer"] = qr_customer
-    return sign_text
+def _qr_header_fields(res) -> dict[str, str]:
+    """从已验签的二维码读取抬头字段；客户名不采用二维码。"""
+    prov = getattr(res, "provenance", None)
+    if prov is None or getattr(prov, "status", "") != "valid":
+        return {}
+    payload = getattr(prov, "payload", None) or {}
+    fields: dict[str, str] = {}
+    order_no = str(payload.get("id") or payload.get("order_no") or "").strip()
+    company = str(payload.get("company") or "").strip()
+    date = str(payload.get("date") or payload.get("order_time") or "").strip()
+    if order_no:
+        fields["order_no"] = order_no
+    if company:
+        fields["company"] = company
+    if date:
+        match = re.search(r"(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})", date)
+        if match:
+            year, month, day = (int(v) for v in match.groups())
+            fields["order_time"] = f"{year:04d}-{month:02d}-{day:02d}"
+    return fields
+
+
+def _merge_qr_header(res, header_fields: dict[str, str]) -> dict[str, str]:
+    merged = dict(header_fields)
+    merged.update(_qr_header_fields(res))
+    return merged
+
+
+def _qwen_recognition_fallback(image: np.ndarray, res, header_fields: dict[str, str],
+                               sign_text: dict[str, str]):
+    """PP-OCRv4 结果触发回退时，用 Qwen 整图结果补正抬头和签名。"""
+    qwen = _qwen_ocr()
+    if qwen is None or not qwen.ready:
+        return header_fields, sign_text, False
+    fields = qwen.recognize(image)
+    if fields is None:
+        return header_fields, sign_text, False
+
+    new_header = _merge_header_fallback(header_fields, fields)
+    new_header = _merge_qr_header(res, new_header)
+    new_sign = dict(sign_text)
+    for role, key in (("customer", "customer_name"), ("driver", "driver_name")):
+        value = str(fields.get(key) or "").strip()
+        if value:
+            new_sign[role] = value
+    _apply_sign_names(res, new_sign)
+    return new_header, new_sign, True
+
+
+def _info_match_fallback(image: np.ndarray, res, header_fields: dict[str, str],
+                         sign_text: dict[str, str], info: dict):
+    """信息比对失败时，用 Qwen 重新识别并重新比对一次。"""
+    if CFG is None or not CFG.database.enabled:
+        return header_fields, sign_text, info
+    if info.get("status") not in _INFO_FALLBACK_STATUSES:
+        return header_fields, sign_text, info
+
+    header_fields, sign_text, used = _qwen_recognition_fallback(
+        image, res, header_fields, sign_text)
+    if not used:
+        return header_fields, sign_text, info
+    print(f"[webapp] 信息比对失败（{info.get('status')}），回退 Qwen3-VL-Plus 重新识别",
+          flush=True)
+    info = match_info({
+        "company": header_fields.get("company", ""),
+        "order_no": header_fields.get("order_no", ""),
+        "order_time": header_fields.get("order_time", ""),
+        "customer_name": sign_text.get("customer", ""),
+    }, CFG.database)
+    return header_fields, sign_text, info
 
 
 def sample_order_no(name: str) -> str:
@@ -649,10 +762,12 @@ def build_payload(res, img: np.ndarray, *, name: str, image_url: str | None = No
         ok, enc = cv2.imencode(".jpg", annotate(img, res), [int(cv2.IMWRITE_JPEG_QUALITY), 90])
         annotated = "data:image/jpeg;base64," + base64.b64encode(enc.tobytes()).decode() if ok else ""
 
+    info_state = (getattr(res, "info_match", None) or {}).get("status")
+    verdict_text = "单号无效" if info_state == "not_found" else VERDICT_TEXT.get(res.verdict, res.verdict)
     payload = {
         # ---- 兼容旧字段
         "verdict": res.verdict,
-        "verdict_text": VERDICT_TEXT.get(res.verdict, res.verdict),
+        "verdict_text": verdict_text,
         "category": res.category,
         "category_detail": res.category_detail,
         "reasons": list(res.reasons),
@@ -1123,12 +1238,11 @@ class Handler(BaseHTTPRequestHandler):
             header_fields = header_holder.get("fields", header_fields)
         if not with_order_no and sample_name:
             header_fields["order_no"] = sample_order_no(sample_name)
+        header_fields = _merge_qr_header(res, header_fields)
 
         sign_text = {"customer": ""}
         if with_names:
             sign_text = recognize_sign_names(image, res)
-        sign_text = fill_customer_from_qr(res, sign_text)
-        res.sign_text = sign_text
 
         if with_order_no and CFG.database.enabled:
             info = match_info({
@@ -1137,6 +1251,8 @@ class Handler(BaseHTTPRequestHandler):
                 "order_time": header_fields.get("order_time", ""),
                 "customer_name": sign_text.get("customer", ""),
             }, CFG.database)
+            header_fields, sign_text, info = _info_match_fallback(
+                image, res, header_fields, sign_text, info)
             apply_info_match(res, info)
         else:
             info = {
@@ -1145,6 +1261,7 @@ class Handler(BaseHTTPRequestHandler):
                 "summary": "信息比对未启用",
                 "fields": [],
             }
+        res.sign_text = sign_text
         res.info_match = info
 
         payload = build_payload(
@@ -1338,9 +1455,9 @@ def main() -> int:
     _ = PIPE.position  # 预热：模板库
     qwen = _qwen_ocr()
     if qwen is not None and qwen.ready:
-        print(f"[webapp] 文字识别: Qwen {CFG.ocr.model}（单号/公司/日期/签名）", flush=True)
+        print(f"[webapp] 文字识别: PP-OCRv4 为主，失败时回退 Qwen {CFG.ocr.model}", flush=True)
     elif CFG.ocr.provider == "qwen":
-        print("[webapp] 文字识别: 未配置 ocr.api_key，回退本地 RapidOCR", flush=True)
+        print("[webapp] 文字识别: PP-OCRv4（未配置 ocr.api_key，无 Qwen 保底）", flush=True)
     # 预热两种本地 OCR 配置，避免第一张回单额外承担模型加载时间。
     try:
         from sigaudit.ocr import get_engine, get_fast_engine

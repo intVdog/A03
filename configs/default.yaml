@@ -118,7 +118,7 @@ decision:
     invalid_provenance: 1.0
 
 ocr:
-  provider: qwen                    # qwen | local；缺少 API Key 时自动回退本地 RapidOCR
+  provider: qwen                    # qwen=PP-OCRv4 失败时回退 Qwen3-VL-Plus；local=仅本地
   model: qwen3-vl-plus
   base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
   api_key: "sk-89d767d58cf4443cafaba5078460eff2"

@@ -81,13 +81,24 @@ def _b64d(s: str) -> bytes:
 
 
 def make_token(order_id: str, key: bytes, *, issued_at: float | None = None,
-               nonce: str | None = None) -> str:
-    """生成防伪令牌：SR1.<payload>.<hmac>。payload 含订单号、签发时间、随机数。"""
+               nonce: str | None = None,
+               extra: dict[str, Any] | None = None) -> str:
+    """生成防伪令牌：SR1.<payload>.<hmac>。
+
+    payload 含订单号、签发时间、随机数；extra 可附加公司、日期等已签名
+    字段（用于识别信息优先从二维码读取）。
+    """
     payload = {
         "id": str(order_id),
         "t": int(time.time() if issued_at is None else issued_at),
         "n": nonce or _b64e(os.urandom(6)),
     }
+    for key_name, value in (extra or {}).items():
+        if key_name in ("id", "t", "n"):
+            continue
+        if value is None or str(value).strip() == "":
+            continue
+        payload[key_name] = str(value).strip()
     body = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
     sig = hmac.new(key, body, hashlib.sha256).digest()[:SIG_BYTES]
     return f"{TOKEN_PREFIX}.{_b64e(body)}.{_b64e(sig)}"
@@ -106,14 +117,19 @@ def _receipt_fields(customer_name: str, order_no: str, date: str) -> tuple[str, 
 
 
 def receipt_verification_code(customer_name: str, order_no: str, date: str,
-                              key: bytes) -> str:
-    """客户名、单号、日期的 HMAC 校验码（24 位十六进制）。"""
+                              key: bytes, *, company: str = "") -> str:
+    """客户名、单号、日期（以及可选公司名）的 HMAC 校验码。"""
     customer_name, order_no, date = _receipt_fields(customer_name, order_no, date)
+    company = str(company or "").strip()
+    if any(ch in company for ch in ("\r", "\n")):
+        raise ValueError("公司名不能包含换行")
     payload = {
         "customer_name": customer_name,
         "order_no": order_no,
         "date": date,
     }
+    if company:
+        payload["company"] = company
     body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"),
                       sort_keys=True).encode("utf-8")
     sig = hmac.new(key, TOKEN_PREFIX_V2.encode("ascii") + b"|" + body,
@@ -122,21 +138,26 @@ def receipt_verification_code(customer_name: str, order_no: str, date: str,
 
 
 def make_receipt_token(customer_name: str, order_no: str, date: str,
-                       key: bytes) -> str:
-    """生成可读的二维码内容：客户名、单号、日期和校验码。
-
-    格式保持人可读，扫描后可直接看到字段；校验码是字段的 HMAC，审核端
-    仍会验签并查签发登记表。
-    """
+                       key: bytes, *, company: str = "") -> str:
+    """生成可读的二维码内容：客户名、公司、单号、日期和校验码。"""
     customer_name, order_no, date = _receipt_fields(customer_name, order_no, date)
-    code = receipt_verification_code(customer_name, order_no, date, key)
-    return (
-        f"{TOKEN_PREFIX_V2}\n"
-        f"客户名: {customer_name}\n"
-        f"单号: {order_no}\n"
-        f"日期: {date}\n"
-        f"校验码: {code}"
-    )
+    company = str(company or "").strip()
+    if any(ch in company for ch in ("\r", "\n")):
+        raise ValueError("公司名不能包含换行")
+    code = receipt_verification_code(customer_name, order_no, date, key,
+                                     company=company)
+    lines = [
+        f"{TOKEN_PREFIX_V2}",
+        f"客户名: {customer_name}",
+    ]
+    if company:
+        lines.append(f"公司: {company}")
+    lines.extend([
+        f"单号: {order_no}",
+        f"日期: {date}",
+        f"校验码: {code}",
+    ])
+    return "\n".join(lines)
 
 
 def _parse_receipt_token(token: str) -> tuple[dict[str, str] | None, str]:
@@ -147,7 +168,7 @@ def _parse_receipt_token(token: str) -> tuple[dict[str, str] | None, str]:
     for line in lines[1:]:
         if not line.strip():
             continue
-        m = re.match(r"^\s*(客户名|单号|日期|校验码)\s*[:：]\s*(.*?)\s*$", line)
+        m = re.match(r"^\s*(客户名|公司|单号|日期|校验码)\s*[:：]\s*(.*?)\s*$", line)
         if not m:
             return None, "令牌字段无效"
         key, value = m.group(1), m.group(2).strip()
@@ -170,8 +191,10 @@ def _verify_receipt_token(token: str, key: bytes, *,
     order_no = values["单号"]
     date = values["日期"]
     code = values["校验码"]
+    company = values.get("公司", "")
     try:
-        expected = receipt_verification_code(customer_name, order_no, date, key)
+        expected = receipt_verification_code(customer_name, order_no, date, key,
+                                             company=company)
     except ValueError as exc:
         return False, None, str(exc)
     if not re.fullmatch(r"[0-9A-Fa-f]{%d}" % (SIG_BYTES * 2), code):
@@ -185,6 +208,7 @@ def _verify_receipt_token(token: str, key: bytes, *,
     payload = {
         "id": order_no,
         "customer_name": customer_name,
+        "company": company,
         "date": date,
         "t": t,
         "code": code.upper(),

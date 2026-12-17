@@ -15,6 +15,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from sigaudit.order_no import OrderNoRecognizer  # noqa: E402
 from sigaudit.provenance import load_or_create_key, make_token, stamp_qr  # noqa: E402
 
 
@@ -74,6 +75,7 @@ def main() -> int:
     pass_metas: list[dict] = []
     ledger_rows: list[dict] = []
     new_registry_rows: list[dict] = []
+    date_reader = OrderNoRecognizer()
 
     for line in (source / "meta.jsonl").read_text(encoding="utf-8").splitlines():
         if not line.strip():
@@ -89,7 +91,10 @@ def main() -> int:
         if image is None:
             continue
         order_id = order_no
-        token = make_token(order_id, key)
+        company = str(meta.get("company") or "").strip()
+        date = date_reader.recognize_order_time(image)
+        token = make_token(order_id, key,
+                           extra={"company": company, "date": date})
         stamped, box = stamp_qr(
             image, token, ratio=args.ratio, corner=args.corner, label="防伪码"
         )
@@ -100,6 +105,8 @@ def main() -> int:
             "token": token,
             "source": name,
             "image": name,
+            "company": company,
+            "date": date,
             "qr_box": [int(v) for v in box],
             "sha256": hashlib.sha256(stamped.tobytes()).hexdigest()[:16],
         }
@@ -110,6 +117,7 @@ def main() -> int:
         new_meta = dict(meta)
         new_meta["issued"] = True
         new_meta["order_id"] = order_id
+        new_meta["order_time"] = date
         new_meta["qr_box"] = rec["qr_box"]
         pass_metas.append(new_meta)
 

@@ -84,8 +84,15 @@ def _collect(root: Path, limit: int | None, names: set[str] | None = None) -> li
     return records
 
 
+_REQUIRED_FIELDS = ("company", "order_no", "order_time", "customer_name")
+
+
+def _record_complete(row: dict) -> bool:
+    return all(str(row.get(k) or "").strip() for k in _REQUIRED_FIELDS)
+
+
 def _write_local(path: Path, records: list[dict]) -> int:
-    """合并写入 JSONL 本地物流库；保留已有记录，非空字段覆盖。"""
+    """合并写入 JSONL 本地物流库；只保留字段齐全的记录。"""
     existing: dict[str, dict] = {}
     if path.is_file():
         for line in path.read_text(encoding="utf-8").splitlines():
@@ -99,6 +106,7 @@ def _write_local(path: Path, records: list[dict]) -> int:
             if key:
                 existing[key] = rec
     changed = 0
+    skipped = 0
     for r in records:
         key = str(r.get("order_no") or "").strip().upper()
         if not key:
@@ -110,15 +118,20 @@ def _write_local(path: Path, records: list[dict]) -> int:
             "order_time": r.get("order_time") or old.get("order_time") or "",
             "customer_name": r.get("customer_name") or old.get("customer_name") or "",
         }
+        if not _record_complete(row):
+            skipped += 1
+            continue
         existing[key] = row
         changed += 1
+    # 用户要求物流库中每个字段都必须有值：历史缺字段记录也一并剔除。
+    existing = {k: v for k, v in existing.items() if _record_complete(v)}
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     with tmp.open("w", encoding="utf-8") as f:
         for key in sorted(existing):
             f.write(json.dumps(existing[key], ensure_ascii=False) + "\n")
     tmp.replace(path)
-    print(f"[db] 本地库写入 {len(existing)} 条（本次更新 {changed} 条）-> {path}")
+    print(f"[db] 本地库写入 {len(existing)} 条（本次更新 {changed} 条，跳过缺字段 {skipped} 条）-> {path}")
     return 0
 
 
@@ -172,6 +185,10 @@ def main() -> int:
             skipped += 1
             continue
         if not re.match(r"^\d{4}-\d{2}-\d{2}$", date):
+            skipped += 1
+            continue
+        if not str(r.get("company") or "").strip() or not str(r.get("customer_name") or "").strip():
+            skipped += 1
             continue
         rows.append((
             r["company"], r["order_no"], f"{date} 00:00:00",

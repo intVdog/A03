@@ -211,7 +211,7 @@ REASON_TEXT = {
     "broken_customer": "客户签收不完整、笔画断裂或缺失",
     "broken_driver": "司机签字不完整、笔画断裂或缺失",
     "info_mismatch": "回单信息与数据库不匹配",
-    "info_not_found": "数据库未找到该单号",
+    "info_not_found": "单号无效",
     "no_order_no": "未识别到单号",
     "db_error": "数据库比对失败",
     "info_partial": "部分信息无法比对",

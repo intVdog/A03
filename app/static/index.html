@@ -3,7 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>回单签名审核 · 级联四层</title>
+<title>回单签名审核</title>
+<link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body data-verdict="idle">
@@ -20,13 +21,11 @@
     </div>
     <div class="brand-text">
       <h1>回单签名审核</h1>
-      <p>级联四层 · 检测 → 位置 → 质量 → 决策</p>
     </div>
   </div>
   <div class="topbar-right">
     <a class="pill pill-link" id="viewSwitchLink" href="/camera" title="切换浏览器实时摄像头">实时摄像头</a>
     <a class="pill pill-link" href="/generator" title="生成带防伪二维码的回单 PDF">二维码生成器</a>
-    <span class="pill" id="modelPill">加载模型…</span>
     <span class="pill" id="queuePill" hidden>离线队列 0</span>
     <button class="icon-btn" id="themeBtn" type="button" aria-label="切换亮暗主题" title="切换主题（快捷键 T）">
       <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
@@ -45,7 +44,6 @@
     <div class="card">
       <div class="card-head">
         <h2>上传回单</h2>
-        <span class="hint">jpg / png / pdf</span>
       </div>
       <label class="dropzone" id="dropzone" for="fileInput">
         <input type="file" id="fileInput" accept="image/*,application/pdf,.pdf" multiple hidden>
@@ -54,7 +52,6 @@
           <path d="M4.5 15.5v2.3A2.7 2.7 0 0 0 7.2 20.5h9.6a2.7 2.7 0 0 0 2.7-2.7v-2.3"/>
         </svg>
         <strong>拖拽回单到这里</strong>
-        <span>或点击选择文件 · 支持多张图片 / 多页 PDF 批量</span>
       </label>
       <div class="upload-tools">
         <select class="chip-select" id="sourceSel" title="输入来源">
@@ -64,7 +61,6 @@
           <option value="pdf">多页 PDF</option>
         </select>
         <label class="upload-check"><input type="checkbox" id="autoRectify" checked> 自动裁边/透视校正</label>
-        <span class="upload-hint" id="sourceHint"></span>
       </div>
     </div>
 
@@ -173,7 +169,6 @@
         <div class="info-row">
           <span class="info-label">客户</span>
           <span class="info-value" id="infoCustomer">—</span>
-          <span class="sign-state" id="infoCustomerState">—</span>
         </div>
       </div>
     </div>
@@ -181,9 +176,7 @@
     <div class="card" id="compareCard">
       <div class="card-head">
         <h2>信息比对</h2>
-        <span class="hint" id="compareHint">—</span>
       </div>
-      <div class="cmp-summary" id="compareSummary">审核后在此显示物流信息比对结果</div>
       <div class="cmp-list" id="compareList" hidden></div>
     </div>
   </section>

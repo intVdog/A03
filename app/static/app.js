@@ -15,12 +15,6 @@
     previewAnnotated: false,
   };
 
-  const SOURCE_HINT = {
-    phone: '手机拍照：上传照片即可；现场实时取景请点顶部「实时摄像头」',
-    scanner: '扫描仪：上传扫描的 JPG/PDF；默认不做透视校正',
-    overhead: '高拍仪：上传高拍仪导出的图片/PDF；默认自动裁边校正',
-    pdf: '多页 PDF：选择 PDF 后会按页拆分，逐页审核',
-  };
   const isPdfName = (name) => /\.pdf$/i.test(name || '');
 
   const STATUS_TEXT = {
@@ -47,7 +41,7 @@
     blur_customer: '客户签收模糊',
     broken_customer: '客户签收不完整',
     info_mismatch: '回单信息与数据库不匹配',
-    info_not_found: '数据库未找到该单号',
+    info_not_found: '单号无效',
     no_order_no: '未识别到单号',
     db_error: '数据库比对失败',
     info_partial: '部分信息无法比对',
@@ -115,7 +109,7 @@
       link.title = cam ? '返回上传审核' : '切换浏览器实时摄像头';
       link.classList.toggle('is-current', cam);
     }
-    document.title = cam ? '实时摄像头检测 · 回单签名审核' : '回单签名审核 · 级联四层';
+    document.title = cam ? '实时摄像头检测 · 回单签名审核' : '回单签名审核';
     document.body.dataset.view = view;
     if (!cam) {
       const stop = $('#camStop');
@@ -135,18 +129,6 @@
       });
     }
     window.addEventListener('popstate', () => setView(isCameraPath() ? 'camera' : 'audit', false));
-  }
-
-  // ------------------------------------------------------------ 模型信息
-  async function loadHealth() {
-    try {
-      const r = await fetch('/api/health');
-      const j = await r.json();
-      $('#modelPill').textContent = `检测 ${j.detector} · 质量 ${j.grader}`;
-      $('#modelPill').title = `SAHI: ${j.sahi}`;
-    } catch (e) {
-      $('#modelPill').textContent = '模型状态未知';
-    }
   }
 
   async function loadTemplates() {
@@ -334,7 +316,7 @@
     $('#fileName').textContent = p.order_no || '未识别单号';
 
     $('#verdictIcon').innerHTML = icon(p.verdict);
-    $('#verdictTitle').textContent = p.verdict_text || p.verdict;
+    $('#verdictTitle').textContent = (p.info_match && p.info_match.status === 'not_found') ? '单号无效' : (p.verdict_text || p.verdict);
     $('#verdictMs').textContent = `${Number(p.total_ms || 0).toFixed(0)} ms`;
 
     const chips = $('#reasonChips');
@@ -430,7 +412,7 @@
   function infoTip(info) {
     if (!info || !info.status) return '';
     if (info.status === 'disabled') return '信息比对未启用';
-    if (info.status === 'not_found') return '数据库未找到该单号';
+    if (info.status === 'not_found') return '单号无效';
     if (info.status === 'no_order_no') return '未识别到单号';
     if (info.status === 'db_error') return '数据库连接失败';
     if (info.status === 'partial') {
@@ -445,38 +427,23 @@
       const bad = (info.fields || []).filter((f) => f.status === 'mismatch');
       if (bad.length === 1) {
         const f = bad[0];
-        return `${f.label}不一致：识别 ${f.recognized || '—'} / 库 ${f.database || '—'}`;
+        return `${f.label}不匹配：识别 ${f.recognized || '—'} / 库 ${f.database || '—'}`;
       }
-      return bad.length ? bad.map((f) => f.label).join('、') + '不一致' : (info.summary || '信息不一致');
+      return bad.length ? bad.map((f) => f.label).join('、') + '不匹配' : (info.summary || '信息不匹配');
     }
     return info.summary || '';
   }
 
   function renderInfoMatch(p) {
-    const hint = $('#compareHint');
-    const summary = $('#compareSummary');
     const list = $('#compareList');
-    if (!hint || !summary || !list) return;
+    if (!list) return;
     list.innerHTML = '';
-    list.hidden = true;
     const info = (p && p.info_match) || {};
-    if (!p || !info.status) {
-      hint.textContent = '等待审核';
-      summary.textContent = '审核后在此显示物流信息比对结果';
+    const fields = Array.isArray(info.fields) ? info.fields : [];
+    if (!fields.length) {
+      list.hidden = true;
       return;
     }
-    const status = info.status;
-    const statusText = {
-      match: '一致', mismatch: '不一致', partial: '部分无法比对',
-      not_found: '未找到单号', no_order_no: '未识别到单号',
-      db_error: '数据库错误', disabled: '未启用',
-    }[status] || status;
-    const backend = info.backend === 'mysql' ? 'MySQL' : '本地物流库';
-    hint.textContent = `${backend} · ${statusText}`;
-    summary.textContent = info.summary || (status === 'disabled' ? '信息比对未启用' : info.reason || '');
-
-    const fields = Array.isArray(info.fields) ? info.fields : [];
-    if (!fields.length) return;
     fields.forEach((field) => {
       const row = document.createElement('div');
       row.className = 'cmp-row';
@@ -487,11 +454,12 @@
       label.textContent = field.label || field.key || '';
       const state = document.createElement('span');
       const fstatus = field.status || 'ignored';
+      const missingLabel = `未检测到${field.label || ''}`;
       const stateInfo = {
         match: ['一致', 'pass'],
-        mismatch: ['不一致', 'fail'],
-        unverified: ['无法比对', 'manual'],
-        ignored: ['库中无值', ''],
+        mismatch: ['不匹配', 'fail'],
+        unverified: [missingLabel, 'manual'],
+        ignored: [missingLabel, ''],
       }[fstatus] || [fstatus, ''];
       state.className = 'sign-state ' + stateInfo[1];
       state.textContent = stateInfo[0];
@@ -500,16 +468,14 @@
       vals.className = 'cmp-vals';
       const recognized = document.createElement('div');
       recognized.className = 'cmp-val';
-      const rLabel = document.createElement('span'); rLabel.textContent = '识别';
       const rValue = document.createElement('strong');
-      rValue.textContent = String(field.recognized || '').trim() || '未识别';
-      recognized.append(rLabel, rValue);
+      rValue.textContent = String(field.recognized || '').trim() || '—';
+      recognized.appendChild(rValue);
       const database = document.createElement('div');
-      database.className = 'cmp-val';
-      const dLabel = document.createElement('span'); dLabel.textContent = '物流库';
+      database.className = 'cmp-val database';
       const dValue = document.createElement('strong');
-      dValue.textContent = String(field.database || '').trim() || '库中无值';
-      database.append(dLabel, dValue);
+      dValue.textContent = String(field.database || '').trim() || '—';
+      database.appendChild(dValue);
       vals.append(recognized, database);
       row.append(head, vals);
       list.appendChild(row);
@@ -522,19 +488,12 @@
     const company = $('#infoCompany');
     const orderNo = $('#infoOrderNo');
     const customer = $('#infoCustomer');
-    const customerState = $('#infoCustomerState');
     if (!time || !company || !orderNo || !customer) return;
-
-    const setState = (el, text) => {
-      el.textContent = text;
-      el.className = 'sign-state ' + outcomeClass(text);
-    };
     if (!p) {
       time.textContent = '—';
       company.textContent = '—';
       orderNo.textContent = '—';
       customer.textContent = '—';
-      setState(customerState, '—');
       return;
     }
 
@@ -545,21 +504,16 @@
     orderNo.title = orderNo.textContent;
 
     const ms = p.multisign || {};
-    let customerName = (p.sign_text && p.sign_text.customer) || '未识别';
-    let customerLabel = '—';
+    let customerName = (p.sign_text && p.sign_text.customer) || '未检测到客户名';
     if (ms.enabled) {
       const c = (ms.slots || []).find((s) => s.role === 'customer');
-      customerLabel = c ? slotOutcome(c) : '—';
       if (c && c.text) customerName = c.text;
       if (!c || !c.signed) customerName = '—';
-    } else {
-      const q = p.quality || {};
-      customerLabel = (p.detections || []).length ? outcomeLabel(q.clarity, q.completeness) : '未签';
-      if (!p.detections || !p.detections.length) customerName = '未检测到签名';
+    } else if (!p.detections || !p.detections.length) {
+      customerName = '未检测到签名';
     }
     customer.textContent = customerName;
     customer.title = customerName;
-    setState(customerState, customerLabel);
   }
 
   function metricRows(metrics) {
@@ -1056,8 +1010,6 @@
         const rect = $('#autoRectify');
         if (rect) rect.checked = auto;
         S.rectify = !!auto;
-        const hint = $('#sourceHint');
-        if (hint) hint.textContent = SOURCE_HINT[S.source] || '';
       };
       sourceSel.addEventListener('change', applySource);
       const rect = $('#autoRectify');
@@ -1136,7 +1088,6 @@
     bind();
     bindViewSwitch();
     bindQueue();
-    loadHealth();
     renderWaiting();
     window.addEventListener('resize', alignColumns);
     window.addEventListener('load', alignColumns);

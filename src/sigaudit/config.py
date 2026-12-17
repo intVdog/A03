@@ -106,9 +106,9 @@ class ProvenanceConfig:
 
 @dataclass
 class OCRConfig:
-    """文字识别配置；默认用 Qwen3-VL-Plus，缺少 API Key 时回退本地 RapidOCR。"""
+    """文字识别配置：PP-OCRv4 为主，失败时回退 Qwen3-VL-Plus。"""
 
-    provider: str = "qwen"                 # qwen | local
+    provider: str = "qwen"                 # qwen=失败时回退 Qwen；local=仅本地
     model: str = "qwen3-vl-plus"
     base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     api_key: str = ""

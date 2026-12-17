@@ -58,8 +58,10 @@ def build_receipt(customer_name: str, order_no: str, date: str,
                   key: bytes) -> dict[str, Any]:
     """生成带防伪二维码的回单，返回 PDF/PNG/二维码和已签字段。"""
     customer_name, order_no, date = _validate(customer_name, order_no, date)
-    token = make_receipt_token(customer_name, order_no, date, key)
-    code = receipt_verification_code(customer_name, order_no, date, key)
+    token = make_receipt_token(customer_name, order_no, date, key,
+                               company=_COMPANY_NAME)
+    code = receipt_verification_code(customer_name, order_no, date, key,
+                                     company=_COMPANY_NAME)
 
     tools = _tools_module()
     with _GEN_LOCK:
