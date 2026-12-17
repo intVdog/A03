@@ -189,13 +189,15 @@ class MobileNetGrader:
             return "fail", 1.0 - prob
         return "uncertain", max(prob, 1.0 - prob) * 0.5 + 0.25
 
-    def grade(self, roi_bgr: np.ndarray, metrics: QualityMetrics | None = None) -> Stage3Result:
+    def grade(self, roi_bgr: np.ndarray, metrics: QualityMetrics | None = None,
+              thresholds: dict[str, float] | None = None) -> Stage3Result:
         t0 = time.perf_counter()
         m = metrics or compute_metrics(roi_bgr)
         p_clear, p_complete = self._probs(roi_bgr, m)
-        clarity, c_conf = self._map(p_clear, self.thresholds["clarity_hi"], self.thresholds["clarity_lo"])
+        thr = thresholds or self.thresholds
+        clarity, c_conf = self._map(p_clear, thr["clarity_hi"], thr["clarity_lo"])
         completeness, k_conf = self._map(
-            p_complete, self.thresholds["completeness_hi"], self.thresholds["completeness_lo"]
+            p_complete, thr["completeness_hi"], thr["completeness_lo"]
         )
         return Stage3Result(
             clarity=clarity,
@@ -259,9 +261,13 @@ class QualityGrader:
         rule_thresholds: dict[str, Any] | None = None,
         device: str = "cpu",
         pad_ratio: float = 0.10,
+        enhanced_clarity_hi: float | None = None,
     ) -> None:
         self.mode = mode
         self.pad_ratio = pad_ratio
+        # 增强图的清晰度概率整体下移（质量模型没见过增强域），
+        # 用低光标定的 pass 阈值覆盖默认值；None = 不改。
+        self.enhanced_clarity_hi = enhanced_clarity_hi
         self.rule = RuleGrader(rule_thresholds or {})
         self.model: MobileNetGrader | None = None
         self.loaded_from = ""
@@ -283,15 +289,20 @@ class QualityGrader:
         return self.model.name if self.model else self.rule.name
 
     def grade_box(self, img: np.ndarray, box, pad_ratio: float | None = None,
-                  pad_ratios=None) -> Stage3Result:
+                  pad_ratios=None, enhanced: bool = False) -> Stage3Result:
         """质量分级。
 
         pad_ratios 非空且 MobileNet 可用时启用多 ROI 裁切 TTA：
         同一检测框按若干外扩比例分别裁切，对清晰度/完整性概率取平均后再进双阈值。
         特写画面里签名框通常刚好卡住笔画，单次裁切稍微宽/窄就可能翻转边界；
         多比例平均能降低这种波动，同时不会像单纯放宽阈值那样放过模糊签名。
+        增强图的清晰度阈值按配置覆盖，避免增强域概率整体下移后误判。
         """
         use_model = bool(self.model and self.mode in ("auto", "mobilenet"))
+        thresholds = None
+        if use_model and enhanced and self.enhanced_clarity_hi is not None:
+            thresholds = dict(self.model.thresholds)  # type: ignore[union-attr]
+            thresholds["clarity_hi"] = float(self.enhanced_clarity_hi)
         if use_model and pad_ratios:
             pads = [float(p) for p in pad_ratios if p >= 0]
             if pads:
@@ -300,18 +311,21 @@ class QualityGrader:
                 roi0 = crop_roi(img, box, self.pad_ratio)
                 if roi0.size:
                     metrics0 = compute_metrics(roi0)
-                    first = self.model.grade(roi0, metrics0)  # type: ignore[union-attr]
+                    first = self.model.grade(roi0, metrics0, thresholds=thresholds)  # type: ignore[union-attr]
                     if first.clarity == "pass" and first.completeness == "pass":
                         return first
-                return self._grade_box_tta(img, box, pads)
+                return self._grade_box_tta(img, box, pads, thresholds=thresholds)
         roi = crop_roi(img, box, self.pad_ratio if pad_ratio is None else pad_ratio)
         if roi.size == 0:
             return Stage3Result(clarity="skipped", completeness="skipped", grader=self.backend)
         metrics = compute_metrics(roi)
         grader = self.model if use_model else self.rule
+        if use_model and thresholds is not None:
+            return grader.grade(roi, metrics, thresholds=thresholds)  # type: ignore[union-attr]
         return grader.grade(roi, metrics)
 
-    def _grade_box_tta(self, img: np.ndarray, box, pads: list[float]) -> Stage3Result:
+    def _grade_box_tta(self, img: np.ndarray, box, pads: list[float],
+                       thresholds: dict[str, float] | None = None) -> Stage3Result:
         import time
         t0 = time.perf_counter()
         samples: list[tuple[np.ndarray, object]] = []
@@ -330,9 +344,9 @@ class QualityGrader:
             p_complete.append(float(k))
         c_avg = float(np.mean(p_clear))
         k_avg = float(np.mean(p_complete))
-        thresholds = self.model.thresholds  # type: ignore[union-attr]
-        clarity, c_conf = self.model._map(c_avg, thresholds["clarity_hi"], thresholds["clarity_lo"])  # type: ignore[union-attr]
-        completeness, k_conf = self.model._map(k_avg, thresholds["completeness_hi"], thresholds["completeness_lo"])  # type: ignore[union-attr]
+        thr = thresholds or self.model.thresholds  # type: ignore[union-attr]
+        clarity, c_conf = self.model._map(c_avg, thr["clarity_hi"], thr["clarity_lo"])  # type: ignore[union-attr]
+        completeness, k_conf = self.model._map(k_avg, thr["completeness_hi"], thr["completeness_lo"])  # type: ignore[union-attr]
         # 显示用的传统指标取默认 pad（中间值）对应的 ROI，避免多组指标来回跳变
         mid_idx = min(range(len(samples)), key=lambda i: abs(pads[i] - self.pad_ratio)) if len(samples) == len(pads) else len(samples) // 2
         metrics = samples[mid_idx][1]

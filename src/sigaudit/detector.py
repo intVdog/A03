@@ -19,6 +19,7 @@ import cv2
 import numpy as np
 
 from .calibration import calibrate_score, load_calibrator
+from .enhance import EnhanceConfig, LowLightEnhancer
 from .schema import Detection, Stage1Result
 
 
@@ -116,6 +117,7 @@ class SignatureDetector:
         max_det: int = 30,
         min_area: float = 0.0,
         backend: str = "native",
+        enhance: EnhanceConfig | None = None,
     ) -> None:
         from ultralytics import YOLO  # 延迟导入，便于无依赖时读文档
 
@@ -149,6 +151,8 @@ class SignatureDetector:
         self.max_det = max_det
         self.min_area = min_area
         self.backend = backend
+        # 检测前低光增强：auto 模式只在偏暗/低对比图像上生效，正常图直通
+        self.enhancer = LowLightEnhancer(enhance or EnhanceConfig())
 
         self.model = YOLO(self.weights)
         self.names = getattr(self.model, "names", {0: "signature"})
@@ -255,9 +259,18 @@ class SignatureDetector:
         return out
 
     # ------------------------------------------------------------ 推理入口
-    def detect(self, image: str | Path | np.ndarray, closeup: bool = False) -> Stage1Result:
+    def detect(self, image: str | Path | np.ndarray, closeup: bool = False,
+               pre_enhanced: bool = False) -> Stage1Result:
+        """检测签名。
+
+        pre_enhanced=True 表示调用方已经做过低光增强，这里不再重复处理。
+        """
         t0 = time.perf_counter()
         img = _load_image(image)
+        enhanced = bool(pre_enhanced)
+        if not pre_enhanced:
+            img, einfo = self.enhancer(img)
+            enhanced = bool(einfo.get("applied"))
         h, w = img.shape[:2]
 
         use_sahi = self._sahi_active((h, w))
@@ -268,7 +281,6 @@ class SignatureDetector:
         else:
             dets = self._detect_native(img)
 
-        enhanced = False
         # 特写低光兜底：自动曝光偏暗时，单帧可能完全检测不到签名。用多种
         # 亮度/对比度增强视图再推理，至少两个视图给出同一个框才接受，避免误检。
         if closeup and not dets:
@@ -297,7 +309,7 @@ class SignatureDetector:
                 dets = alt
                 enhanced = True
 
-        if (not use_sahi) and dets and self.enhance_below > 0:
+        if (not use_sahi) and dets and self.enhance_below > 0 and not enhanced:
             top0 = max(d.score for d in dets)
             if top0 < self.enhance_below:
                 base_best = max(dets, key=lambda d: d.score)

@@ -174,7 +174,8 @@ def main() -> int:
             print(f"结论: {explain(res.decision)}  ({res.verdict})")
             print(f"类别: {res.category}" + (f"（{res.category_detail}）" if res.category_detail else ""))
             print(f"阶段1 检测: {len(res.stage1.detections)} 个框, 最高分 {res.stage1.top_score:.3f}, "
-                  f"{res.stage1.elapsed_ms:.0f}ms, 模型 {res.stage1.model}")
+                  f"{res.stage1.elapsed_ms:.0f}ms, 模型 {res.stage1.model}"
+                  + ("（低光增强）" if res.stage1.enhanced else ""))
             if res.multisign.enabled:
                 print("阶段2 位置: 双签模式已跳过（由多方会签按栏位匹配）")
             else:

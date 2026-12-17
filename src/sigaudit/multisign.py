@@ -136,6 +136,8 @@ class MultiSignValidator:
         template: str | None,
         shape: tuple[int, int],
         grader: Any,
+        pad_ratios=None,
+        enhanced: bool = False,
     ) -> MultiSignResult:
         """执行多签核验。shape = (h, w)。"""
         t0 = time.perf_counter()
@@ -174,7 +176,8 @@ class MultiSignValidator:
                 slot.position_ok = slot.overlap >= self.min_overlap
                 slot.box = det.box
                 slot.det_score = float(det.score)
-                slot.quality = grader.grade_box(img, det.box)
+                slot.quality = grader.grade_box(
+                    img, det.box, pad_ratios=pad_ratios, enhanced=enhanced)
             else:
                 slot.signed = False
                 slot.reason = "缺签" if slot.required else "未签（非必填）"
