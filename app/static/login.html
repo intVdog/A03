@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>登录 · 回单签名审核</title>
+<link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+<link rel="stylesheet" href="/static/style.css">
+<link rel="stylesheet" href="/static/login.css">
+</head>
+<body class="auth-page">
+<div class="aurora" aria-hidden="true"></div>
+
+<header class="topbar">
+  <div class="brand">
+    <div class="logo" aria-hidden="true">
+      <svg viewBox="0 0 32 32" fill="none">
+        <rect x="3" y="5" width="26" height="22" rx="6" stroke="currentColor" stroke-width="1.6" opacity=".55"/>
+        <path d="M9 13c2.2-2 3.6 2.4 5.4.4 1.8-2 3 2.2 5 0" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+        <circle cx="23.4" cy="9.4" r="2.4" fill="currentColor" opacity=".8"/>
+      </svg>
+    </div>
+    <div class="brand-text">
+      <h1>回单签名审核</h1>
+    </div>
+  </div>
+  <div class="topbar-right">
+    <button class="icon-btn" id="themeBtn" type="button" aria-label="切换亮暗主题" title="切换主题">
+      <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+        <circle cx="12" cy="12" r="4.2"/>
+        <path d="M12 2.6v2.4M12 19v2.4M2.6 12H5M19 12h2.4M5.4 5.4l1.7 1.7M16.9 16.9l1.7 1.7M18.6 5.4l-1.7 1.7M7.1 16.9l-1.7 1.7"/>
+      </svg>
+      <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M20.5 14.2A8.4 8.4 0 1 1 9.8 3.5a6.8 6.8 0 0 0 10.7 10.7Z"/>
+      </svg>
+    </button>
+  </div>
+</header>
+
+<main class="auth-main">
+  <section class="card auth-card">
+    <div class="auth-tabs" role="tablist" aria-label="登录或注册">
+      <button class="auth-tab is-active" id="loginTab" type="button" data-mode="login" role="tab" aria-selected="true">登录</button>
+      <button class="auth-tab" id="registerTab" type="button" data-mode="register" role="tab" aria-selected="false">注册</button>
+    </div>
+    <div class="auth-error" id="authError" role="alert" hidden></div>
+
+    <form class="auth-form" id="loginForm" autocomplete="on">
+      <label class="auth-field">
+        账号
+        <input id="loginUsername" name="username" type="text" maxlength="32" required autocomplete="username" spellcheck="false" autofocus>
+      </label>
+      <label class="auth-field">
+        密码
+        <input id="loginPassword" name="password" type="password" maxlength="128" required autocomplete="current-password">
+      </label>
+      <button class="auth-submit" id="loginSubmit" type="submit">登录</button>
+    </form>
+
+    <form class="auth-form" id="registerForm" autocomplete="on" hidden>
+      <label class="auth-field">
+        账号
+        <input id="registerUsername" name="username" type="text" minlength="2" maxlength="32" required autocomplete="username" spellcheck="false">
+      </label>
+      <label class="auth-field">
+        密码
+        <input id="registerPassword" name="password" type="password" minlength="6" maxlength="128" required autocomplete="new-password">
+      </label>
+      <label class="auth-field">
+        确认密码
+        <input id="registerConfirm" name="confirm" type="password" minlength="6" maxlength="128" required autocomplete="new-password">
+      </label>
+      <button class="auth-submit" id="registerSubmit" type="submit">注册并登录</button>
+    </form>
+  </section>
+</main>
+
+<script src="/static/login.js"></script>
+</body>
+</html>

@@ -23,6 +23,18 @@
     ['customer_name', '客户名'],
   ];
 
+  const QWEN_PROMPT = `你是物流回单视觉检测与文字识别引擎。请读取回单图片并返回一个 JSON 对象，不要解释，不要 Markdown：
+{
+  "order_time": "YYYY-MM-DD",
+  "company": "公司名称",
+  "order_no": "单号",
+  "customer_name": "客户签收栏中的手写签名姓名",
+  "driver_name": "司机签字栏中的手写签名姓名",
+  "customer_box": [x1, y1, x2, y2],
+  "driver_box": [x1, y1, x2, y2]
+}
+customer_box、driver_box 分别是客户签名和司机签名在图片中的矩形框，坐标按图片宽高归一化到 0~1：x1,y1 左上，x2,y2 右下。字段无法识别时返回空字符串；签名不存在时框返回 []。只输出 JSON。`;
+
   const state = {
     initPromise: null,
     cfg: null,
@@ -302,21 +314,18 @@
 
   function normalizeEnhanceMode(value) {
     const raw = String(value || '').trim().toLowerCase();
-    return {
-      '1': 'always', true: 'always', yes: 'always', on: 'always',
-      '0': 'off', false: 'off', no: 'off',
-    }[raw] || (['auto', 'always', 'off'].includes(raw) ? raw : '');
+    return ['0', 'false', 'no', 'off'].includes(raw) ? 'off' : 'auto';
   }
 
-  function autoGamma(mean, target) {
+  function autoGamma(mean, target, min, max) {
     const m = clamp(mean, 1, 254);
     const t = clamp(target, 1, 254);
-    return clamp(Math.log(t / 255) / Math.log(m / 255), 0.45, 2.2);
+    return clamp(Math.log(t / 255) / Math.log(m / 255), min, max);
   }
 
   function enhanceSource(source, requestedMode) {
     const cfg = state.cfg.enhance || {};
-    const mode = normalizeEnhanceMode(requestedMode) || normalizeEnhanceMode(cfg.mode) || 'auto';
+    const mode = normalizeEnhanceMode(requestedMode || cfg.mode);
     const info = { mode, applied: false, reason: mode === 'off' ? 'off' : 'normal' };
     if (mode === 'off') return { canvas: source, enhanced: false, info };
     const stats = imageStats(source);
@@ -331,7 +340,7 @@
     const overbright = stats.mean >= brightLuma && stats.darkRatio <= brightDarkRatio;
     const dark = stats.mean < darkLuma;
     const washed = stats.contrast < lowContrast && stats.mean < lowContrastLuma;
-    if (!overbright && !dark && !washed && mode !== 'always') {
+    if (!overbright && !dark && !washed) {
       return { canvas: source, enhanced: false, info };
     }
     let gamma = 1.0;
@@ -340,16 +349,13 @@
       gamma = brightGamma;
       info.reason = 'overexposed';
     } else if (dark) {
-      gamma = autoGamma(stats.mean, targetLuma);
+      gamma = autoGamma(stats.mean, targetLuma,
+        Number(cfg.gamma_min ?? 0.45), Number(cfg.gamma_max ?? 2.2));
       info.reason = 'low_light';
-    } else if (washed) {
-      stretch = true;
-      info.reason = 'low_contrast';
     } else {
       stretch = true;
-      info.reason = 'always';
+      info.reason = 'low_contrast';
     }
-    if (mode === 'always' && dark) stretch = false;
     const lo = stats.p5;
     const hi = stats.p95;
     const { canvas, ctx } = makeCanvas(source.width, source.height);
@@ -394,6 +400,15 @@
     ];
   }
 
+  function qrCorners(location) {
+    if (!location) return null;
+    const pts = ['topLeft', 'topRight', 'bottomRight', 'bottomLeft']
+      .map((key) => location[key]).filter(Boolean);
+    if (pts.length !== 4) return null;
+    const out = pts.map((p) => [Number(p.x), Number(p.y)]);
+    return out.every((p) => Number.isFinite(p[0]) && Number.isFinite(p[1])) ? out : null;
+  }
+
   async function detectQr(source) {
     if (!window.ZXingWASM || !ZXingWASM.readBarcodes) return null;
     const ctx = source.getContext('2d', { willReadFrequently: true });
@@ -407,6 +422,7 @@
     return {
       data: first.text,
       location: first.position || first.location || null,
+      version: Number(first.version || 0) || 0,
     };
   }
 
@@ -483,18 +499,21 @@
   async function scanProvenance(source) {
     const qr = await detectQr(source);
     if (!qr || !qr.data) {
-      return { status: 'missing', reason: '未检测到防伪码', bbox: null, payload: null };
+      return { status: 'missing', reason: '未检测到防伪码', bbox: null, corners: null, version: 0, payload: null };
     }
     const bbox = qrBBox(qr.location, source.width, source.height);
+    const corners = qrCorners(qr.location);
+    const version = Number(qr.version || 0) || 0;
     const checked = await verifyToken(qr.data);
     if (!checked.valid) {
       return {
         status: 'invalid', reason: checked.reason || '防伪码校验失败',
-        bbox, payload: checked.payload, format: checked.format,
+        bbox, corners, version, payload: checked.payload, format: checked.format,
       };
     }
     return {
-      status: 'valid', reason: '', bbox, payload: checked.payload, format: checked.format,
+      status: 'valid', reason: '', bbox, corners, version,
+      payload: checked.payload, format: checked.format,
     };
   }
 
@@ -503,6 +522,108 @@
     const m = raw.match(/(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})/);
     if (!m) return '';
     return `${m[1].padStart(4, '0')}-${String(m[2]).padStart(2, '0')}-${String(m[3]).padStart(2, '0')}`;
+  }
+
+  function qwenBox(value) {
+    if (!Array.isArray(value) || value.length !== 4) return null;
+    const nums = value.map((v) => Number(v));
+    if (!nums.every(Number.isFinite)) return null;
+    const out = [clamp(Math.min(nums[0], nums[2]), 0, 1), clamp(Math.min(nums[1], nums[3]), 0, 1),
+      clamp(Math.max(nums[0], nums[2]), 0, 1), clamp(Math.max(nums[1], nums[3]), 0, 1)];
+    return (out[2] - out[0]) > 0.005 && (out[3] - out[1]) > 0.005 ? out : null;
+  }
+
+  function qwenJson(text) {
+    let s = String(text || '').trim();
+    s = s.replace(/^```(?:json)?\s*|\s*```$/gi, '').trim();
+    try { return JSON.parse(s); } catch (e) { /* 继续尝试提取 */ }
+    const m = s.match(/\{[\s\S]*\}/);
+    if (!m) return null;
+    try { return JSON.parse(m[0]); } catch (e) { return null; }
+  }
+
+  function qwenDetections(fields, width, height) {
+    const out = [];
+    const push = (box, source) => {
+      if (!box) return;
+      const x1 = clamp(box[0] * width, 0, width);
+      const y1 = clamp(box[1] * height, 0, height);
+      const x2 = clamp(box[2] * width, 0, width);
+      const y2 = clamp(box[3] * height, 0, height);
+      if (x2 - x1 < 4 || y2 - y1 < 4) return;
+      out.push({
+        box: [x1, y1, x2, y2],
+        center: [(x1 + x2) / 2, (y1 + y2) / 2],
+        score: 0.86, rawScore: 0.86, source: 'qwen',
+      });
+    };
+    push(fields.customer_box, 'customer');
+    push(fields.driver_box, 'driver');
+    return out;
+  }
+
+  async function qwenRecognize(work) {
+    const cfg = state.cfg.qwen || {};
+    if (cfg.enabled === false || !cfg.api_key || !cfg.base_url || !cfg.model) {
+      return { ok: false, error: 'qwen 未配置' };
+    }
+    try {
+      let img = work;
+      const maxSide = Number(cfg.max_side ?? 1800);
+      if (maxSide > 0 && Math.max(work.width, work.height) > maxSide) {
+        const scale = maxSide / Math.max(work.width, work.height);
+        img = areaResizeCanvas(work, Math.max(1, Math.round(work.width * scale)),
+          Math.max(1, Math.round(work.height * scale)));
+      }
+      const dataUrl = img.toDataURL('image/jpeg', 0.9);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), Number(cfg.timeout_ms ?? 60000));
+      let response;
+      try {
+        response = await fetch(String(cfg.base_url).replace(/\/$/, '') + '/chat/completions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer ' + cfg.api_key,
+          },
+          body: JSON.stringify({
+            model: cfg.model,
+            messages: [{
+              role: 'user',
+              content: [
+                { type: 'image_url', image_url: { url: dataUrl } },
+                { type: 'text', text: QWEN_PROMPT },
+              ],
+            }],
+            temperature: Number(cfg.temperature ?? 0.01),
+            max_tokens: Number(cfg.max_tokens ?? 900),
+          }),
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+      if (!response.ok) throw new Error(`Qwen HTTP ${response.status}`);
+      const body = await response.json();
+      let content = body && body.choices && body.choices[0]
+        && body.choices[0].message && body.choices[0].message.content;
+      if (Array.isArray(content)) content = content.map((p) => (p && p.text) || '').join('');
+      const obj = qwenJson(content);
+      if (!obj || typeof obj !== 'object') throw new Error('Qwen 返回无法解析');
+      const txt = (v) => String(v ?? '').trim();
+      return {
+        ok: true,
+        order_time: normalizeDate(txt(obj.order_time || obj.date || obj.time)),
+        company: txt(obj.company || obj.company_name),
+        order_no: txt(obj.order_no || obj.order_number || obj.tracking_no),
+        customer_name: cleanName(txt(obj.customer_name || obj.customer || obj.customer_signature)),
+        driver_name: cleanName(txt(obj.driver_name || obj.driver || obj.driver_signature)),
+        customer_box: qwenBox(obj.customer_box || obj.customer_signature_box),
+        driver_box: qwenBox(obj.driver_box || obj.driver_signature_box),
+      };
+    } catch (err) {
+      return { ok: false, error: String(err && err.message ? err.message : err) };
+    }
   }
 
   function qrHeaderFields(provenance) {
@@ -676,6 +797,123 @@
     });
   }
 
+  function expandRect(r, w, h, margin = 0) {
+    const dx = (r[2] - r[0]) * margin;
+    const dy = (r[3] - r[1]) * margin;
+    return [Math.max(0, r[0] - dx), Math.max(0, r[1] - dy), Math.min(w, r[2] + dx), Math.min(h, r[3] + dy)];
+  }
+
+  function solveLinearSystem(matrix, vector) {
+    const n = vector.length;
+    const a = matrix.map((row, i) => [...row, vector[i]]);
+    for (let col = 0; col < n; col += 1) {
+      let pivot = col;
+      for (let row = col + 1; row < n; row += 1) {
+        if (Math.abs(a[row][col]) > Math.abs(a[pivot][col])) pivot = row;
+      }
+      if (Math.abs(a[pivot][col]) < 1e-9) return null;
+      [a[col], a[pivot]] = [a[pivot], a[col]];
+      const div = a[col][col];
+      for (let c = col; c <= n; c += 1) a[col][c] /= div;
+      for (let row = 0; row < n; row += 1) {
+        if (row === col) continue;
+        const factor = a[row][col];
+        if (!factor) continue;
+        for (let c = col; c <= n; c += 1) a[row][c] -= factor * a[col][c];
+      }
+    }
+    return a.map((row) => row[n]);
+  }
+
+  function homographyFromCorners(src, dst) {
+    const rows = [];
+    const rhs = [];
+    for (let i = 0; i < 4; i += 1) {
+      const [x, y] = src[i];
+      const [u, v] = dst[i];
+      rows.push([x, y, 1, 0, 0, 0, -u * x, -u * y]); rhs.push(u);
+      rows.push([0, 0, 0, x, y, 1, -v * x, -v * y]); rhs.push(v);
+    }
+    const h = solveLinearSystem(rows, rhs);
+    if (!h) return null;
+    return [[h[0], h[1], h[2]], [h[3], h[4], h[5]], [h[6], h[7], 1]];
+  }
+
+  function project(h, x, y) {
+    const z = h[2][0] * x + h[2][1] * y + h[2][2];
+    if (!Number.isFinite(z) || Math.abs(z) < 1e-9) return null;
+    return [
+      (h[0][0] * x + h[0][1] * y + h[0][2]) / z,
+      (h[1][0] * x + h[1][1] * y + h[1][2]) / z,
+    ];
+  }
+
+  // 用二维码四角与模板 qr_square 求页面单应，把签名栏从模板投到照片。
+  // 生成器的 QR 图片带 6 个模块的静区，ZXing 返回的是码符号四角；
+  // 因此先用版本号推算参考图里码符号的四角，再做透视映射。
+  function qrMappedSlots(template, provenance, w, h) {
+    if (!template || !template.qrSquare || !template.qrSide || !provenance) return null;
+    const corners = provenance.corners;
+    const version = Number(provenance.version || 0);
+    if (!Array.isArray(corners) || corners.length !== 4 || !version) return null;
+    const side = Number(template.qrSide);
+    const square = template.qrSquare;
+    const sqw = square[2] - square[0];
+    const sqh = square[3] - square[1];
+    if (!(side > 0) || !(sqw > 0) || !(sqh > 0)) return null;
+    const modules = 4 * version + 17;
+    const quietModules = 6;
+    const inset = side * quietModules / (modules + quietModules * 2);
+    const ref = [
+      [inset, inset], [side - inset, inset],
+      [side - inset, side - inset], [inset, side - inset],
+    ];
+    const H = homographyFromCorners(ref, corners);
+    if (!H) return null;
+    const pageW = side / sqw;
+    const pageH = side / sqh;
+    const qx = square[0] * pageW;
+    const qy = square[1] * pageH;
+    const mapped = [];
+    for (const slot of template.slots) {
+      const x1 = slot.norm[0] * pageW - qx;
+      const y1 = slot.norm[1] * pageH - qy;
+      const x2 = slot.norm[2] * pageW - qx;
+      const y2 = slot.norm[3] * pageH - qy;
+      const pts = [];
+      for (const [x, y] of [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]) {
+        const p = project(H, x, y);
+        if (!p) return null;
+        pts.push(p);
+      }
+      const xs = pts.map((p) => p[0]);
+      const ys = pts.map((p) => p[1]);
+      mapped.push({
+        ...slot,
+        rect: [
+          Math.max(0, Math.min(w, Math.min(...xs))),
+          Math.max(0, Math.min(h, Math.min(...ys))),
+          Math.max(0, Math.min(w, Math.max(...xs))),
+          Math.max(0, Math.min(h, Math.max(...ys))),
+        ],
+      });
+    }
+    const usable = mapped.some((s) => (s.rect[2] - s.rect[0]) > w * 0.02
+      && (s.rect[3] - s.rect[1]) > h * 0.01);
+    return usable ? mapped : null;
+  }
+
+  function slotsWithQr(template, provenance, w, h, margin = 0) {
+    const mapped = qrMappedSlots(template, provenance, w, h);
+    if (mapped) {
+      return {
+        slots: mapped.map((s) => ({ ...s, expanded: expandRect(s.rect, w, h, margin) })),
+        qrAligned: true,
+      };
+    }
+    return { slots: slotPixels(template, w, h, margin), qrAligned: false };
+  }
+
   function pointInBox(point, box) {
     return point[0] >= box[0] && point[0] <= box[2] && point[1] >= box[1] && point[1] <= box[3];
   }
@@ -700,8 +938,9 @@
     return ua > 0 ? inter / ua : 0;
   }
 
-  function selectTemplate(detections, w, h, qrBBoxPx) {
+  function selectTemplate(detections, w, h, provenance) {
     const candidates = state.templates.filter((t) => t.name !== 'default' && t.name !== 'dual_sign');
+    const qrBBoxPx = provenance && provenance.bbox;
     const qrNorm = qrBBoxPx ? [
       qrBBoxPx[0] / w, qrBBoxPx[1] / h, qrBBoxPx[2] / w, qrBBoxPx[3] / h,
     ] : null;
@@ -711,10 +950,12 @@
       let score = 0;
       if (t.sourceSize && t.sourceSize[0] === w && t.sourceSize[1] === h) score += 500;
       if (t.multi) score += 0.2;
+      const slotInfo = slotsWithQr(t, provenance, w, h, 0);
+      if (slotInfo.qrAligned) score += 0.15;
       let fitSum = 0;
       for (const det of detections) {
         let bestFit = 0;
-        for (const s of slotPixels(t, w, h, 0)) {
+        for (const s of slotInfo.slots) {
           const ch = pointInBox(det.center, s.rect);
           const ov = overlapRatio(det.box, s.rect);
           const fit = (ch ? 1 : 0) + ov;
@@ -724,7 +965,7 @@
       }
       score += fitSum;
       let hitSlots = 0;
-      for (const s of slotPixels(t, w, h, 0)) {
+      for (const s of slotInfo.slots) {
         if (detections.some((d) => pointInBox(d.center, s.rect) || overlapRatio(d.box, s.rect) >= 0.35)) hitSlots += 1;
       }
       score += 0.05 * hitSlots;
@@ -737,13 +978,6 @@
     const fallback = state.templates.find((t) => t.name === 'default') || state.templates[0];
     if (!best || bestScore <= 0.01) return fallback;
     return best;
-  }
-
-  function filterInactive(detections, inactiveSlots, minOverlap) {
-    if (!inactiveSlots.length || !detections.length) return detections;
-    return detections.filter((det) => !inactiveSlots.some((slot) => (
-      pointInBox(det.center, slot.rect) || overlapRatio(det.box, slot.rect) >= minOverlap
-    )));
   }
 
   function assignSlots(metas, detections, minOverlap) {
@@ -769,27 +1003,28 @@
       slotToDet.set(p.si, p.di);
       slotOverlap.set(p.si, p.ov);
     }
-    // 与多签逻辑一致：未匹配的空栏按最近距离补一个未使用签名，再由重叠率判位置。
+    // 未匹配的空栏与未使用签名按全局最近距离配对；司机/客户栏以相对位置竞争，
+    // 避免按槽位顺序贪心把左侧司机签名补进客户栏。
+    const blanks = [];
     for (let si = 0; si < metas.length; si += 1) {
       if (usedSlot.has(si)) continue;
       const slot = metas[si];
-      let best = null;
       for (let di = 0; di < detections.length; di += 1) {
         if (usedDet.has(di)) continue;
-        const filled = [...slotToDet.keys()].some((sj) => pointInBox(detections[di].center, metas[sj].expanded));
-        if (filled) continue;
         const center = detections[di].center;
         const dx = Math.max(slot.expanded[0] - center[0], 0, center[0] - slot.expanded[2]);
         const dy = Math.max(slot.expanded[1] - center[1], 0, center[1] - slot.expanded[3]);
-        const dist = Math.hypot(dx, dy);
-        if (!best || dist < best.dist) best = { di, dist };
+        blanks.push({ di, si, dist: Math.hypot(dx, dy) });
       }
-      if (best) {
-        usedDet.add(best.di);
-        usedSlot.add(si);
-        slotToDet.set(si, best.di);
-        slotOverlap.set(si, overlapRatio(detections[best.di].box, slot.expanded));
-      }
+    }
+    blanks.sort((a, b) => a.dist - b.dist || a.si - b.si || a.di - b.di);
+    for (const best of blanks) {
+      if (usedDet.has(best.di) || usedSlot.has(best.si)) continue;
+      const slot = metas[best.si];
+      usedDet.add(best.di);
+      usedSlot.add(best.si);
+      slotToDet.set(best.si, best.di);
+      slotOverlap.set(best.si, overlapRatio(detections[best.di].box, slot.expanded));
     }
     return { metas, slotToDet, slotOverlap, usedDet };
   }
@@ -1246,11 +1481,6 @@
     };
   }
 
-  async function recognizeCustomer(work, box) {
-    const detail = await recognizeCustomerDetailed(work, box);
-    return detail.name;
-  }
-
   // ------------------------------------------------------------ 决策与比对
   function weightFor(cfg, reason) {
     const weights = cfg.weights || {};
@@ -1442,6 +1672,10 @@
     const cfg = state.cfg;
     const prov = parts.provenance;
     const qrFields = qrHeaderFields(prov);
+    const qwenFields = parts.qwenFields && parts.qwenFields.ok ? parts.qwenFields : {};
+    const headerNo = qrFields.order_no || qwenFields.order_no || '';
+    const headerCompany = qrFields.company || qwenFields.company || '';
+    const headerTime = qrFields.order_time || qwenFields.order_time || '';
     const payload = {
       source: 'android-ondevice',
       image: { width: originalWidth, height: originalHeight },
@@ -1456,18 +1690,33 @@
       verdict: parts.decision.verdict,
       reasons: parts.decision.reasons,
       risk: parts.decision.risk,
-      order_no: qrFields.order_no || '',
-      company: qrFields.company || '',
-      order_time: qrFields.order_time || '',
-      sign_text: { customer: parts.customerName || '', driver: '' },
+      order_no: headerNo,
+      company: headerCompany,
+      order_time: headerTime,
+      sign_text: { customer: parts.customerName || qwenFields.customer_name || '', driver: '' },
       info_match: disabledInfo(),
       preprocess: {
         enhance: parts.enhanceInfo || { mode: 'auto', applied: false },
+        template_slots_qr_aligned: !!parts.qrAligned,
+        position_check: !!parts.positionChecked,
       },
       debug: {
         template: parts.template || '',
         qr: qrFields,
+        qrAligned: !!parts.qrAligned,
+        positionCheck: !!parts.positionChecked,
         customerOcr: parts.customerOcr || null,
+        qwenUsed: !!parts.qwenUsed,
+        qwenError: parts.qwenError || '',
+        qwen: parts.qwenFields && parts.qwenFields.ok ? {
+          customer_name: parts.qwenFields.customer_name || '',
+          driver_name: parts.qwenFields.driver_name || '',
+          customer_box: parts.qwenFields.customer_box || null,
+          driver_box: parts.qwenFields.driver_box || null,
+          company: parts.qwenFields.company || '',
+          order_no: parts.qwenFields.order_no || '',
+          order_time: parts.qwenFields.order_time || '',
+        } : null,
       },
       elapsed_ms: parts.elapsedMs || 0,
     };
@@ -1486,17 +1735,59 @@
     const work = enhanced.canvas;
 
     // 阶段 1：防伪二维码与签名检测
-    const provenance = await scanProvenance(work);
+    let provenance = await scanProvenance(work);
+    if (options.qrFrame) {
+      try {
+        const qrBitmap = await loadBitmap(options.qrFrame);
+        const qrSource = sourceToCanvas(qrBitmap);
+        const qrProv = await scanProvenance(qrSource.source);
+        if (qrProv && qrProv.status === 'valid') {
+          const sx = width / qrSource.width;
+          const sy = height / qrSource.height;
+          provenance = {
+            ...qrProv,
+            bbox: Array.isArray(qrProv.bbox)
+              ? [qrProv.bbox[0] * sx, qrProv.bbox[1] * sy, qrProv.bbox[2] * sx, qrProv.bbox[3] * sy]
+              : null,
+            corners: Array.isArray(qrProv.corners)
+              ? qrProv.corners.map(([x, y]) => [x * sx, y * sy])
+              : null,
+          };
+        }
+      } catch (e) {
+        // 高分辨率二维码帧失败时保留低分辨率结果。
+      }
+    }
+    const checkPosition = options.checkPosition !== false;
+    // 没有有效防伪码时结果为不合格，签名栏位置不再作为结论依据，避免误报“偏离签名栏”。
+    const positionChecked = checkPosition && provenance.status === 'valid';
     let detections = await detectSignatures(work, cfg.detector || {});
     detections = filterQrDetections(detections, provenance.bbox);
 
+    // YOLO 漏检时（或后面 PP-OCR 姓名失败时）使用 Qwen3-VL-Plus 检测签名框并识别姓名。
+    let qwenFields = null;
+    let qwenUsed = false;
+    let qwenError = '';
+    if (!detections.length) {
+      const qwen = await qwenRecognize(work);
+      if (qwen && qwen.ok) {
+        qwenFields = qwen;
+        qwenUsed = true;
+        detections = filterQrDetections(qwenDetections(qwen, width, height), provenance.bbox);
+      } else if (qwen) {
+        qwenError = qwen.error || 'Qwen 识别失败';
+      }
+    }
+
     // 阶段 2：模板选择/位置校验
-    const template = selectTemplate(detections, width, height, provenance.bbox);
+    const template = selectTemplate(detections, width, height, provenance);
     const activeRoles = new Set(cfg.active_roles || ['customer']);
     const positionCfg = cfg.position || {};
     const margin = Number(positionCfg.margin ?? 0.02);
     const minOverlap = Number(positionCfg.min_overlap ?? 0.35);
-    const slots = slotPixels(template, width, height, margin);
+    const slotInfo = slotsWithQr(template, provenance, width, height, margin);
+    const slots = slotInfo.slots;
+    const qrAligned = slotInfo.qrAligned;
     let multisign = { enabled: false, slots: [] };
     let slot = { status: 'skipped', method: 'template', template: template.name };
     let bestDet = detections[0] || null;
@@ -1515,24 +1806,27 @@
     };
 
     if (template.multi) {
-      const inactive = slots.filter((s) => !activeRoles.has(s.role));
       const activeSlots = slots.filter((s) => activeRoles.has(s.role));
-      detections = filterInactive(detections, inactive, minOverlap);
       bestDet = detections[0] || null;
-      const assigned = assignSlots(activeSlots, detections, minOverlap);
+      // 角色归属使用模板的全部栏位（含未启用的司机栏）：先判断每枚签名属于哪一栏，
+      // 再只保留客户栏。避免只按启用栏补位时把左侧司机签名当成客户。
+      const assigned = assignSlots(slots, detections, minOverlap);
       if (activeSlots.length) {
+        const activeDets = [];
         const outSlots = [];
         for (let idx = 0; idx < activeSlots.length; idx += 1) {
           const s = activeSlots[idx];
-          const detIdx = assigned.slotToDet.get(idx);
+          const slotPos = slots.indexOf(s);
+          const detIdx = assigned.slotToDet.get(slotPos);
           const det = detIdx !== undefined ? detections[detIdx] : null;
+          if (det) activeDets.push(det);
           let q = null;
           if (det) {
             q = await gradeFor(det);
           }
-          const ov = assigned.slotOverlap.get(idx) ?? 0;
+          const ov = assigned.slotOverlap.get(slotPos) ?? 0;
           outSlots.push({
-            index: idx,
+            index: s.index,
             role: s.role,
             required: s.required,
             rect: s.expanded,
@@ -1546,7 +1840,8 @@
         }
         const signedSlots = outSlots.filter((s) => s.signed);
         const missing = outSlots.filter((s) => s.required && !s.signed).map((s) => s.role);
-        const mismatch = outSlots.filter((s) => s.signed && !s.position_ok).map((s) => s.role);
+        const mismatch = positionChecked
+          ? outSlots.filter((s) => s.signed && !s.position_ok).map((s) => s.role) : [];
         const uncertain = outSlots.filter((s) => s.signed && s.quality
           && (s.quality.clarity === 'uncertain' || s.quality.completeness === 'uncertain')).map((s) => s.role);
         multisign = {
@@ -1559,9 +1854,7 @@
           quality_uncertain_roles: uncertain,
         };
         // 只保留实际分配到启用角色栏位的签名。
-        detections = outSlots.filter((s) => s.signed).map((s) => detections.find((d) => (
-          d.box[0] === s.box[0] && d.box[1] === s.box[1] && d.box[2] === s.box[2] && d.box[3] === s.box[3]
-        ))).filter(Boolean);
+        detections = activeDets;
         bestDet = detections[0] || null;
         if (bestDet) {
           const signedSlot = outSlots.find((s) => s.signed);
@@ -1577,7 +1870,7 @@
           status: 'skipped',
           method: 'template',
           template: template.name,
-          reason: '多方会签模式跳过签名栏位置校验',
+          reason: positionChecked ? '多方会签模式跳过签名栏位置校验' : '签名栏位置校验未启用',
         };
         decision = decideMulti(cfg.decision || {}, detections, multisign, quality, provenance);
       } else {
@@ -1587,8 +1880,8 @@
     } else {
       if (!bestDet) {
         slot = {
-          status: 'fail', method: 'template', template: template.name,
-          reason: '未检测到签名，无法做位置校验',
+          status: positionChecked ? 'fail' : 'disabled', method: 'template', template: template.name,
+          reason: positionChecked ? '未检测到签名，无法做位置校验' : '签名栏位置校验未启用',
         };
         decision = decideSingle(cfg.decision || {}, null, slot, quality, provenance);
       } else {
@@ -1608,10 +1901,10 @@
         }
         const pass = centerHit || bestOv >= minOverlap;
         slot = {
-          status: pass ? 'pass' : 'fail',
+          status: positionChecked ? (pass ? 'pass' : 'fail') : 'disabled',
           method: 'template',
           template: template.name,
-          reason: pass ? '' : '签名不在任何候选签名栏单元格内',
+          reason: positionChecked ? (pass ? '' : '签名不在任何候选签名栏单元格内') : '签名栏位置校验未启用',
           overlap: round(bestOv, 4),
           center_in_slot: centerHit,
           rect: bestSlot ? bestSlot.expanded : null,
@@ -1622,7 +1915,7 @@
       }
     }
 
-    // 阶段 3：客户签名文字识别（仅客户名，其他抬头字段优先来自二维码）
+    // 阶段 3：客户签名文字识别（PP-OCRv4 为主；失败时回退 Qwen-VL-Plus）
     let customerName = '';
     let customerOcr = null;
     if (customerBox) {
@@ -1632,6 +1925,18 @@
       } catch (err) {
         console.warn('[pipeline] 客户签名 OCR 失败:', err && err.message ? err.message : err);
       }
+    }
+    if (!customerName) {
+      if (!qwenFields) {
+        const qwen = await qwenRecognize(work);
+        if (qwen && qwen.ok) {
+          qwenFields = qwen;
+          qwenUsed = true;
+        } else if (qwen) {
+          qwenError = qwen.error || qwenError;
+        }
+      }
+      if (qwenFields && qwenFields.customer_name) customerName = qwenFields.customer_name;
     }
 
     const payload = buildPayload(work, width, height, {
@@ -1644,7 +1949,12 @@
       decision,
       customerName,
       customerOcr,
+      qwenFields,
+      qwenUsed,
+      qwenError,
       enhanceInfo: enhanced.info,
+      qrAligned,
+      positionChecked,
       elapsedMs: Math.round(performance.now() - t0),
     });
     return payload;

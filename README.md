@@ -24,7 +24,7 @@
 
 ## 手机端（Android 本机推理）
 
-`mobile_camera/` 提供 Android 版「物流回单检测」APK。流程一至流程四在手机端本地完成（二维码防伪、YOLO 签名检测、模板位置校验、质量模型、客户名 OCR），只有流程五从 `7861` 拉取物流记录并在手机端比对。
+`mobile_camera/` 提供 Android 版「物流回单检测」APK（当前 2.0.7）。流程一至流程四在手机端本地完成（二维码防伪、YOLO 签名检测、模板位置校验、质量模型、客户名 OCR）；YOLO 漏检或姓名识别失败时调用 Qwen3-VL-Plus 兜底，流程五从 `7861` 拉取物流记录并在手机端比对。拍摄键单击检测一次、按住实时检测、松开停止；支持 4K 取景与高分辨率二维码帧、悬浮“识别信息”卡、左上角重新对焦、即时自动保存的设置页、可关闭的“签名栏检测”，以及 YOLO 漏检时由 APK 内嵌逻辑调用 Qwen3-VL-Plus 返回签名框/姓名（需联网）。
 
 ```bash
 # 仅启动手机信息查询服务（只返回物流记录，不做核对）
@@ -66,7 +66,7 @@ python scripts/run_audit.py --input data/synthetic/images --limit 100 --out outp
 python scripts/run_audit.py --input 回单扫描.pdf --workers 4 --out outputs/batch
 
 # 4) 一键启动统一前端（上传审核 + 实时检测同页）与手机信息查询服务（7860 + 7861；默认验防伪码）
-./start.sh                           # 打开 http://127.0.0.1:7860
+./start.sh                           # 打开 http://127.0.0.1:7860，用 admin / 123456 登录
 # 也可以手工启动 7860 主服务（手机 7861 需另起 app/mobile_info.py；可通过 --port 改端口）
 python app/webapp.py --port 7860
 
@@ -147,9 +147,10 @@ scripts/
   env.sh                # 环境激活（source 一次）
   run_audit.py          # 批量审核 CLI
   camera_audit.py       # 实时摄像头：USB / 手机 IP Webcam / RTSP / 视频文件
-app/webapp.py           # 标准库 HTTP 服务（静态资源 + 审核/批处理/物流 API）
+app/webapp.py           # 标准库 HTTP 服务（静态资源 + 登录会话 + 审核/批处理/物流 API）
 app/mobile_info.py      # 手机端 7861 只读信息查询服务（只返回物流记录，不做核对）
-app/static/             # 前端：index.html / style.css / app.js / queue.js / generator.* / logistics.*
+app/static/             # 前端：login.* / auth-widget.js / index.html / style.css / app.js / queue.js / generator.* / logistics.*
+src/sigaudit/auth.py    # MySQL 账号、PBKDF2 口令散列、登录会话
 mobile_camera/          # Android 本机推理工程、模型/ORT 资源和 APK 构建脚本
 docs/                   # 文档与当前界面预览图（ui-*.png）
 environment.yml         # conda 环境定义
@@ -314,15 +315,21 @@ python tools/evaluate.py audit  --config configs/default.yaml
 
 ## 7. 前端界面
 
-浏览器打开 `http://127.0.0.1:7860`（推荐执行 `./start.sh`）。单页应用，原生 HTML/CSS/JS，
-无构建步骤、无 CDN 依赖。顶栏提供：
+浏览器打开 `http://127.0.0.1:7860`（推荐执行 `./start.sh`）。首次访问会跳转到 `/login`，
+默认管理员账号 `admin`、密码 `123456`，登录页可注册新账号。账号和 PBKDF2 口令散列保存在
+MySQL 的 `app_users` 表，会话保存在 `app_sessions` 表；除 `/login`、`/register`、静态资源和
+`/api/health` 外，页面与 API 均要求登录。单页应用，原生 HTML/CSS/JS，无构建步骤、无 CDN 依赖。
+顶栏提供：
 
+- **账号**：登录后显示当前用户名（管理员显示“管理员”），可点击“退出”结束会话。
 - **实时检测**：在当前查看器内切换实时摄像头检测；
 - **查询物流信息**：打开 `/logistics`；
 - **新建物流订单**：打开 `/generator`；
 - **主题按钮**：切换亮/暗主题。
 
-`/camera` 现在只作为兼容旧链接，仍返回同一主页面，不会自动开启摄像头。
+`/camera` 现在只作为兼容旧链接，仍返回同一主页面，不会自动开启摄像头。旧独立摄像头页面（`camera.html` / `camera.js`）和失效的浏览器冒烟脚本已移除；本机 USB / IP Webcam / RTSP 采集仍使用 `scripts/camera_audit.py`。
+
+![登录 / 注册](docs/ui-login.png)
 
 ![亮色主题](docs/ui-light.png)
 
@@ -365,14 +372,21 @@ python tools/evaluate.py audit  --config configs/default.yaml
 
 **接口**
 
+除 `/api/auth/*` 和 `/api/health` 外，页面/API 都需要登录会话（`sigaudit_session` cookie）。
+
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/` | 前端页面（上传审核 + 实时检测） |
+| GET | `/login`、`/register` | 登录/注册页（已登录时 `/login` 跳回首页） |
+| POST | `/api/auth/login` | JSON `{"username":"admin","password":"123456"}`，成功后设置会话 cookie |
+| POST | `/api/auth/register` | JSON `{"username":"...","password":"..."}`，注册普通账号并自动登录 |
+| POST | `/api/auth/logout` | 结束当前会话并清除 cookie |
+| GET | `/api/auth/me` | 返回当前登录用户，未登录时 401 |
+| GET | `/` | 前端页面（上传审核 + 实时检测；需登录） |
 | GET | `/static/<file>` | 静态资源 |
 | GET | `/camera` | 兼容旧链接，返回同一主页面（不自动打开摄像头） |
 | GET | `/logistics` | 查询物流信息页面（别名 `/logistics/query`、`/logistics.html`） |
 | GET | `/generator` | 新建物流订单页面（别名 `/orders/new`、`/new-order`） |
-| GET | `/api/health` | 模型与流水线状态 |
+| GET | `/api/health` | 模型与流水线状态（公开） |
 | GET | `/api/samples` | 回单示例（40 张，带真值） |
 | GET | `/sample/<name>` | 示例图片 |
 | GET | `/api/templates` | 模板列表（前端下拉用） |
@@ -391,12 +405,17 @@ python tools/evaluate.py audit  --config configs/default.yaml
 
 **当前预览与验证**
 
+- `docs/ui-login.png`：登录/注册页（默认管理员 `admin` / `123456`）。
 - `docs/ui-light.png` / `docs/ui-dark.png`：主页面审核 `ms_00001.jpg`（合格，右侧显示识别信息）。
-- `docs/ui-batch.png`：批量审核中，8 张上传图片并入“回单”列表，右上进度条显示 3/8（37.5%）。
+- `docs/ui-batch.png`：批量审核中，8 张上传图片并入“回单”列表，结果卡进度条显示 5/8（62.5%）。
 - `docs/ui-provenance.png`：`hwr_00001.jpg` 无防伪码，显示“防伪来源不通过”。
-- `docs/ui-camera.png`：页面内实时检测（回单特写）。
-- 现有 `tools/ui_smoke_test.js` 与 `tools/camera_smoke_test.js` 仍按旧版独立摄像头页面编写，
-  运行前需按当前 DOM 更新断言；本次预览图已在无头 Chrome 下用当前页面重新截取。
+- `docs/ui-camera.png`：页面内实时检测（回单特写，新订单测试回单）。
+- `docs/ui-generator.png`：新建物流订单页（生成 SR2 二维码与回单）。
+- `docs/ui-logistics.png`：物流信息查询页。
+- `docs/ui-apk-new-order.png`：Android 2.0.7 真机测试新版 SR2 二维码新订单：Qwen 兜底检出 `吴锦雯`，`7861` 信息核对一致，结论合格。
+- `docs/ui-apk-settings.png`：Android 2.0.7 设置页：图像增强为开关，无底部说明和保存按钮，修改即自动保存。
+- `docs/new-order-signed.png`：本次信息核对验证使用的 SR2 二维码签名回单（订单 `YD20261214001`，客户 `吴锦雯`）。
+- 预览图由无头 Chrome 按当前页面截取；移动端截图见 `docs/ui-apk-*.png`。
 
 ---
 
@@ -887,12 +906,10 @@ python scripts/camera_audit.py --source 0 --no-provenance
   单票成本**（CPU 成本可配）；P95 目标 ≤1000ms。当前回归基线要求业务指标不下降。
 - **模型更新回归**：换权重后执行 `python tools/regression_check.py --refit --with-detection`
   （或 `--quick` 复用现有结果），会重新拟合 Platt 校准并核对审核、手写、性能与 Brier 指标。
-- **测试**：`tools/input_offline_test.js` 覆盖多页 PDF 与离线队列补传；
-  `tools/consensus_test.py` 覆盖多帧最佳帧与签名多数保护；`tools/rolling_window_test.py`
+- **测试**：`tools/consensus_test.py` 覆盖多帧最佳帧与签名多数保护；`tools/rolling_window_test.py`
   直接验证窗口在 `[好,好,好] → [好,好,空] → [好,空,空] → …` 的每次滑动后都只保留
   最近连续 3 帧；`tools/closeup_test.py` 验证 12 张特写帧在特写模式下全部通过，并对照
-  旧整页位置校验的误拒数。旧版独立摄像头页面的 `tools/camera_smoke_test.js`、
-  `tools/camera_offline_test.js` 尚未同步到当前内嵌实时检测。
+  旧整页位置校验的误拒数。前端预览用无头 Chrome 按当前页面重新截取。
 
 ---
 
@@ -988,6 +1005,8 @@ python tools/import_logistics_db.py
 
 ### 16.1 新建物流订单
 
+![新建物流订单](docs/ui-generator.png)
+
 顶栏「新建物流订单」或 `/generator`（别名 `/orders/new`）打开页面。填写 **公司、客户、
 发货地址、收货地址** 后点击“新建订单”：
 
@@ -1029,9 +1048,12 @@ python tools/import_logistics_db.py
 - **安全注意**：新建订单接口等价于签发端，能签发可通过防伪门控的回单。服务默认只监听
   `127.0.0.1`；如果用 `--host 0.0.0.0` 暴露到局域网，请在外层做访问控制，不要直接把
   `/generator`、`/api/logistics/orders`、`/api/generate` 暴露给不可信网络。接口要求
-  `Content-Type: application/json`（避免浏览器 simple-request CSRF），但没有内置登录。
+  `Content-Type: application/json`（避免浏览器 simple-request CSRF）。服务现已内置登录与会话
+  认证，但若暴露到局域网仍建议在访问控制层再加限制。
 
 ### 16.2 查询物流信息
+
+![查询物流信息](docs/ui-logistics.png)
 
 顶栏「查询物流信息」或 `/logistics`（别名 `/logistics/query`）打开页面。支持按公司、客户、
 单号、发货地址、收货地址以及日期范围筛选，表格显示单号、快递公司、客户名、时间、发货地址、

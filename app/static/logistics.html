@@ -82,6 +82,9 @@
   <div class="topbar-right">
     <a class="pill pill-link" href="/" title="返回回单审核">返回审核</a>
     <a class="pill pill-link" href="/generator" title="新建物流订单">新建物流订单</a>
+    <span class="pill pill-user" id="currentUser" hidden></span>
+    <button class="pill pill-logout" id="logoutBtn" type="button" hidden>退出</button>
+
     <button class="icon-btn" id="themeBtn" type="button" aria-label="切换亮暗主题" title="切换主题">
       <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
         <circle cx="12" cy="12" r="4.2"/>
@@ -165,6 +168,7 @@
   </section>
 </main>
 
+<script src="/static/auth-widget.js"></script>
 <script src="/static/logistics.js"></script>
 </body>
 </html>

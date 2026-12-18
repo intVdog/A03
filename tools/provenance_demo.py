@@ -26,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from sigaudit.config import PipelineConfig  # noqa: E402
 from sigaudit.pipeline import SignatureAuditPipeline  # noqa: E402
 from sigaudit.provenance import (  # noqa: E402
-    ProvenanceChecker, detect_tokens, load_or_create_key, make_token, stamp_qr,
+    ProvenanceChecker, load_or_create_key, make_token, stamp_qr,
 )
 
 SRC_META = Path("data/handwriting_eval/meta.jsonl")

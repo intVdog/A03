@@ -37,8 +37,8 @@ mkdir -p build/classes build/dex build/gen
   --java build/gen \
   --min-sdk-version 26 \
   --target-sdk-version 34 \
-  --version-code 2 \
-  --version-name 2.0.0 \
+  --version-code 9 \
+  --version-name 2.0.7 \
   -0 wasm \
   -0 onnx
 

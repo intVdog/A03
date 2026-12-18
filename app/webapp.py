@@ -50,10 +50,11 @@ import uuid
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from datetime import datetime
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import cv2
 import numpy as np
@@ -61,9 +62,10 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from sigaudit import auth as auth_store  # noqa: E402
 from sigaudit.config import PipelineConfig  # noqa: E402
 from sigaudit.consensus import combine as combine_frames  # noqa: E402
-from sigaudit.decision import REASON_TEXT, VERDICT_TEXT, explain  # noqa: E402
+from sigaudit.decision import REASON_TEXT, VERDICT_TEXT  # noqa: E402
 from sigaudit.info_match import apply_info_match, match_info  # noqa: E402
 from sigaudit.logistics import (companies, fill_addresses, next_order_no,
                                 save_record, search_records)  # noqa: E402
@@ -1016,7 +1018,8 @@ class Handler(BaseHTTPRequestHandler):
         return
 
     # ---------------------------------------------------------- 响应工具
-    def _send(self, code: int, body: bytes, ctype: str, cache: bool = False) -> None:
+    def _send(self, code: int, body: bytes, ctype: str, cache: bool = False,
+              extra_headers: list[tuple[str, str]] | None = None) -> None:
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
@@ -1025,15 +1028,125 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
         if not cache:
             self.send_header("Cache-Control", "no-store")
+        for key, value in (extra_headers or []):
+            self.send_header(key, value)
         self.end_headers()
         self.wfile.write(body)
 
-    def _json(self, obj, code: int = 200) -> None:
+    def _json(self, obj, code: int = 200,
+              extra_headers: list[tuple[str, str]] | None = None) -> None:
         self._send(code, json.dumps(obj, ensure_ascii=False).encode("utf-8"),
-                   "application/json; charset=utf-8")
+                   "application/json; charset=utf-8", extra_headers=extra_headers)
 
     def _err(self, msg: str, code: int = 400) -> None:
         self._json({"error": msg}, code)
+
+    # ---------------------------------------------------------- 登录 / 会话
+    def _redirect(self, location: str, code: int = 302) -> None:
+        self.send_response(code)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
+    def _auth_token(self) -> str:
+        raw = self.headers.get("Cookie") or ""
+        if not raw:
+            return ""
+        jar = SimpleCookie()
+        try:
+            jar.load(raw)
+        except Exception:  # noqa: BLE001
+            return ""
+        morsel = jar.get(auth_store.SESSION_COOKIE)
+        return str(morsel.value) if morsel is not None else ""
+
+    def _current_user(self):
+        # 不要跨请求缓存：同一个 HTTP/1.1 keep-alive 连接上的 Handler 实例会处理多次请求。
+        token = self._auth_token()
+        if not token or CFG is None:
+            return None
+        try:
+            return auth_store.get_session_user(CFG.database, token)
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+            return None
+
+    def _auth_cookie(self, token: str, clear: bool = False) -> str:
+        if clear:
+            return (f"{auth_store.SESSION_COOKIE}=; Path=/; Max-Age=0; "
+                    "HttpOnly; SameSite=Lax")
+        max_age = int(auth_store.SESSION_DAYS) * 86400
+        return (f"{auth_store.SESSION_COOKIE}={token}; Path=/; Max-Age={max_age}; "
+                "HttpOnly; SameSite=Lax")
+
+    def _auth_gate(self, path: str) -> bool:
+        if path.startswith("/static/") or path == "/api/health":
+            return True
+        if self._current_user() is not None:
+            return True
+        if path.startswith("/api/"):
+            self._err("未登录", 401)
+        else:
+            self._redirect("/login?next=" + quote(self.path or "/", safe="/"))
+        return False
+
+    def _get_auth_me(self) -> None:
+        user = self._current_user()
+        if user is None:
+            self._err("未登录", 401)
+            return
+        self._json({"ok": True, "user": user})
+
+    def _post_auth_login(self) -> None:
+        body = self._read_json()
+        if not isinstance(body, dict):
+            raise BadRequest("请求体必须是 JSON 对象")
+        username = str(body.get("username") or "").strip()
+        password = str(body.get("password") or "")
+        try:
+            user = auth_store.authenticate(CFG.database, username, password)
+        except Exception as exc:  # noqa: BLE001
+            traceback.print_exc()
+            raise ServiceUnavailable("账号库不可用") from exc
+        if user is None:
+            self._err("用户名或密码错误", 401)
+            return
+        try:
+            token = auth_store.create_session(CFG.database, user["id"])
+        except Exception as exc:  # noqa: BLE001
+            traceback.print_exc()
+            raise ServiceUnavailable("账号库不可用") from exc
+        self._json({"ok": True, "user": user},
+                   extra_headers=[("Set-Cookie", self._auth_cookie(token))])
+
+    def _post_auth_register(self) -> None:
+        body = self._read_json()
+        if not isinstance(body, dict):
+            raise BadRequest("请求体必须是 JSON 对象")
+        username = str(body.get("username") or "")
+        password = str(body.get("password") or "")
+        try:
+            user = auth_store.register_user(CFG.database, username, password)
+            token = auth_store.create_session(CFG.database, user["id"])
+        except auth_store.AuthError as exc:
+            self._err(str(exc), exc.code)
+            return
+        except Exception as exc:  # noqa: BLE001
+            traceback.print_exc()
+            raise ServiceUnavailable("账号库不可用") from exc
+        self._json({"ok": True, "user": user},
+                   extra_headers=[("Set-Cookie", self._auth_cookie(token))])
+
+    def _post_auth_logout(self) -> None:
+        token = self._auth_token()
+        if token and CFG is not None:
+            try:
+                auth_store.delete_session(CFG.database, token)
+            except Exception:  # noqa: BLE001
+                traceback.print_exc()
+        self._json({"ok": True},
+                   extra_headers=[("Set-Cookie", self._auth_cookie("", clear=True))])
 
     def do_OPTIONS(self) -> None:  # noqa: N802
         self.send_response(204)
@@ -1047,6 +1160,17 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
         try:
+            if path in ("/login", "/login.html", "/register", "/register.html"):
+                if self._current_user() is not None:
+                    self._redirect("/")
+                else:
+                    self._send_file(STATIC_DIR / "login.html")
+                return
+            if path == "/api/auth/me":
+                self._get_auth_me()
+                return
+            if not self._auth_gate(path):
+                return
             if path in ("/", "/index.html"):
                 self._send_file(STATIC_DIR / "index.html")
                 return
@@ -1254,6 +1378,18 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
         try:
+            if path == "/api/auth/login":
+                self._post_auth_login()
+                return
+            if path == "/api/auth/register":
+                self._post_auth_register()
+                return
+            if path == "/api/auth/logout":
+                self._post_auth_logout()
+                return
+            if self._current_user() is None:
+                self._err("未登录", 401)
+                return
             if path == "/api/audit":
                 self._post_audit()
             elif path == "/api/precheck":
@@ -1644,6 +1780,12 @@ def main() -> int:
     if args.no_provenance:
         CFG.provenance.enabled = False
         CFG.decision.require_provenance = False
+    try:
+        created_admin = auth_store.ensure_schema(CFG.database)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[webapp] 账号库初始化失败（需先启动 logistics MySQL）: {exc}", flush=True)
+        raise
+    print(f"[webapp] 账号库: {CFG.database.name}（admin {'已创建' if created_admin else '已存在'}）", flush=True)
     PIPE = SignatureAuditPipeline(CFG)
     _ = PIPE.detector  # 预热：提前加载检测权重
     _ = PIPE.grader    # 预热：提前加载质量分类器

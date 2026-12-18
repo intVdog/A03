@@ -17,6 +17,12 @@
     <span id="statusText">等待摄像头</span>
   </div>
 
+  <button id="focusBtn" class="glass top-btn top-left" type="button" aria-label="重新对焦">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="12" cy="12" r="3.2"/>
+      <path d="M12 3v3M12 18v3M3 12h3M18 12h3"/>
+    </svg>
+  </button>
   <button id="backBtn" class="glass top-btn" type="button" aria-label="返回相机" hidden>
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
   </button>
@@ -25,6 +31,24 @@
       <path d="M19.14 12.94a7.1 7.1 0 0 0 .05-.94 7.1 7.1 0 0 0-.05-.94l2.03-1.58a.5.5 0 0 0 .12-.64l-1.92-3.32a.5.5 0 0 0-.61-.22l-2.39.96a7.3 7.3 0 0 0-1.63-.94l-.36-2.54a.5.5 0 0 0-.5-.42h-3.84a.5.5 0 0 0-.5.42l-.36 2.54a7.3 7.3 0 0 0-1.63.94l-2.39-.96a.5.5 0 0 0-.61.22L2.73 8.84a.5.5 0 0 0 .12.64l2.03 1.58a7.1 7.1 0 0 0-.05.94 7.1 7.1 0 0 0 .05.94l-2.03 1.58a.5.5 0 0 0-.12.64l1.92 3.32a.5.5 0 0 0 .61.22l2.39-.96a7.3 7.3 0 0 0 1.63.94l.36 2.54a.5.5 0 0 0 .5.42h3.84a.5.5 0 0 0 .5-.42l.36-2.54a7.3 7.3 0 0 0 1.63-.94l2.39.96a.5.5 0 0 0 .61-.22l1.92-3.32a.5.5 0 0 0-.12-.64l-2.03-1.58ZM12 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7Z"/>
     </svg>
   </button>
+
+  <div id="infoPanel" class="info-panel" aria-label="识别信息">
+    <button id="infoToggle" class="info-head" type="button" aria-expanded="true" aria-controls="infoBody">
+      <span id="infoDot" class="info-dot"></span>
+      <span class="info-title">识别信息</span>
+      <svg class="info-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div id="infoBody" class="info-body">
+      <div class="info-row"><span>公司</span><strong id="infoCompany">—</strong></div>
+      <div class="info-row"><span>单号</span><strong id="infoOrder">—</strong></div>
+      <div class="info-row"><span>日期</span><strong id="infoDate">—</strong></div>
+      <div class="info-row"><span>客户</span><strong id="infoCustomer">—</strong></div>
+      <div class="info-chips">
+        <span id="infoProvenance" class="info-chip muted">防伪 —</span>
+        <span id="infoMatch" class="info-chip muted">核对 未启用</span>
+      </div>
+    </div>
+  </div>
 
   <div id="bottomBar" class="bottom-bar">
     <button id="torchBtn" class="glass round-btn" type="button" aria-label="手电筒">
@@ -53,15 +77,15 @@
       <div class="settings-body">
         <label class="setting-row">
           <span>图像增强</span>
-          <select id="optEnhance">
-            <option value="auto">自动</option>
-            <option value="always">开启</option>
-            <option value="off">关闭</option>
-          </select>
+          <span class="switch"><input id="optEnhance" type="checkbox"><i></i></span>
         </label>
         <label class="setting-row">
           <span>显示检测框</span>
           <span class="switch"><input id="optBoxes" type="checkbox"><i></i></span>
+        </label>
+        <label class="setting-row">
+          <span>签名栏检测</span>
+          <span class="switch"><input id="optPosition" type="checkbox"><i></i></span>
         </label>
         <label class="setting-row">
           <span>核对信息</span>
@@ -71,10 +95,6 @@
           <span>信息查询服务器</span>
           <input id="optServer" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="192.168.1.100">
         </label>
-        <p class="settings-note">检测在手机端完成 · 信息查询 7861</p>
-      </div>
-      <div class="sheet-actions">
-        <button id="settingsSave" class="primary" type="button">保存</button>
       </div>
     </div>
   </div>

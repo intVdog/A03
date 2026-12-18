@@ -28,6 +28,9 @@
     <a class="pill pill-link" href="/logistics" title="查询物流信息">查询物流信息</a>
     <a class="pill pill-link" href="/generator" title="新建物流订单并生成防伪回单">新建物流订单</a>
     <span class="pill" id="queuePill" hidden>离线队列 0</span>
+    <span class="pill pill-user" id="currentUser" hidden></span>
+    <button class="pill pill-logout" id="logoutBtn" type="button" hidden>退出</button>
+
     <button class="icon-btn" id="themeBtn" type="button" aria-label="切换亮暗主题" title="切换主题（快捷键 T）">
       <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
         <circle cx="12" cy="12" r="4.2"/>
@@ -202,6 +205,7 @@
 
 <div class="toast" id="toast" hidden></div>
 
+<script src="/static/auth-widget.js"></script>
 <script src="/static/queue.js"></script>
 <script src="/static/app.js"></script>
 </body>

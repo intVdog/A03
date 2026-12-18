@@ -4,7 +4,7 @@
  * - 浏览器后台队列是持久化的（刷新页面/重启浏览器仍在），不要求网络一直在线；
  * - 批处理任务提交到 /api/jobs 后保存 job_id，网络断开后下次继续轮询，不重复提交；
  * - 如果服务端重启导致 job_id 丢失（404），有源文件时自动重新提交一次；
- * - 主页面与摄像头页共用，同一个队列和徽标。
+ * - 统一前端页面共用，同一个队列和徽标。
  */
 (() => {
   'use strict';
@@ -35,26 +35,6 @@
       req.onerror = () => reject(req.error || new Error('IndexedDB 打开失败'));
     });
     return dbPromise;
-  }
-
-  async function withStore(mode, fn) {
-    const db = await openDb();
-    return await new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE, mode);
-      const store = tx.objectStore(STORE);
-      let result;
-      try { result = fn(store); } catch (e) { reject(e); return; }
-      tx.oncomplete = () => resolve(result);
-      tx.onerror = () => reject(tx.error || new Error('IndexedDB 事务失败'));
-      tx.onabort = () => reject(tx.error || new Error('IndexedDB 事务取消'));
-    });
-  }
-
-  function reqResult(req) {
-    return new Promise((resolve, reject) => {
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error);
-    });
   }
 
   async function allTasks() {

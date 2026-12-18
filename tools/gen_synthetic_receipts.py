@@ -66,30 +66,6 @@ def load_font(size: int) -> ImageFont.FreeTypeFont | None:
     return _FONT_CACHE[size]
 
 
-def smooth_curve(rng: random.Random, n_ctrl: int = 4, n_pts: int = 40) -> np.ndarray:
-    """生成一条平滑曲线（Catmull-Rom 插值），模拟连笔运笔轨迹。"""
-    pts = np.array([[rng.uniform(0.0, 1.0), rng.uniform(0.0, 1.0)] for _ in range(n_ctrl)], dtype=np.float64)
-    if len(pts) < 2:
-        return pts
-    # 端点复制一次，保证曲线经过首尾
-    p = np.vstack([pts[0], pts, pts[-1]])
-    out = []
-    for i in range(len(p) - 3):
-        p0, p1, p2, p3 = p[i], p[i + 1], p[i + 2], p[i + 3]
-        for t in np.linspace(0, 1, max(2, n_pts // (len(p) - 3)), endpoint=False):
-            t2, t3 = t * t, t * t * t
-            pt = 0.5 * (
-                (2 * p1)
-                + (-p0 + p2) * t
-                + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2
-                + (-p0 + 3 * p1 - 3 * p2 + p3) * t3
-            )
-            out.append(pt)
-    out.append(p[-2])
-    return np.array(out, dtype=np.float64)
-
-
-@dataclass
 class SignatureSpec:
     """一次签名的生成参数。"""
 

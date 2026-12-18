@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import io
+import os
 import sys
 import uuid
 from pathlib import Path
@@ -16,8 +17,8 @@ ROOT = Path(__file__).resolve().parents[1]
 GOOD = ROOT / "data/samples/closeup_signature.jpg"
 
 
-def post(base: str, sid: str, data: bytes, name: str) -> dict:
-    r = requests.post(
+def post(session: requests.Session, base: str, sid: str, data: bytes, name: str) -> dict:
+    r = session.post(
         base.rstrip("/") + "/api/camera/frame",
         data={"session": sid, "annotated": "0", "source": "camera"},
         files={"file": (name, data, "image/jpeg")},
@@ -27,8 +28,22 @@ def post(base: str, sid: str, data: bytes, name: str) -> dict:
     return r.json()
 
 
+def login(base: str) -> requests.Session:
+    """接口已启用登录会话，测试前使用默认管理员登录。"""
+    session = requests.Session()
+    r = session.post(
+        base.rstrip("/") + "/api/auth/login",
+        json={"username": os.environ.get("SIGAUDIT_USER", "admin"),
+              "password": os.environ.get("SIGAUDIT_PASSWORD", "123456")},
+        timeout=30,
+    )
+    r.raise_for_status()
+    return session
+
+
 def main() -> int:
     base = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:7860"
+    session = login(base)
     good = GOOD.read_bytes()
     buf = io.BytesIO()
     Image.new("RGB", (1200, 1600), "white").save(buf, format="JPEG")
@@ -39,7 +54,7 @@ def main() -> int:
     frames = [("good", good)] * 3
     results = []
     for i, (label, data) in enumerate(frames, 1):
-        p = post(base, sid, data, f"{label}_{i}.jpg")
+        p = post(session, base, sid, data, f"{label}_{i}.jpg")
         results.append(p)
         if i < 3:
             checks.append((f"sampling_{i}", p.get("sampling") is True and p.get("n_frames") == i,
@@ -57,7 +72,7 @@ def main() -> int:
         ("blank3", blank, [False, False, False], "reject"),
     ]
     for label, data, expected_sig, expected_verdict in good_blank_steps:
-        p = post(base, sid, data, label + ".jpg")
+        p = post(session, base, sid, data, label + ".jpg")
         cons = p.get("consensus") or {}
         checks.append((f"window_{label}_sig", cons.get("signature_votes") == expected_sig,
                        str(cons.get("signature_votes"))))
@@ -67,7 +82,7 @@ def main() -> int:
     # 再连续送入有效帧：窗口滑动到 [空,空,好] [空,好,好]
     for n, expected_sig, expected_verdict in [(1, [False, False, True], "manual"),
                                               (2, [False, True, True], "pass")]:
-        p = post(base, sid, good, f"good_again_{n}.jpg")
+        p = post(session, base, sid, good, f"good_again_{n}.jpg")
         cons = p.get("consensus") or {}
         checks.append((f"window_recover{n}_sig", cons.get("signature_votes") == expected_sig,
                        str(cons.get("signature_votes"))))

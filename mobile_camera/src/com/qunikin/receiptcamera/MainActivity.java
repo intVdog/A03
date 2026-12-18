@@ -52,6 +52,7 @@ import java.util.List;
 public class MainActivity extends Activity {
     private static final String APP_HOST = "appassets.androidplatform.net";
     private static final String START_URL = "https://" + APP_HOST + "/mobile/index.html";
+    private static final boolean DEBUG_WEBVIEW = true;
     private static final int REQUEST_FILE = 1001;
     private static final int REQUEST_PERMISSIONS = 1002;
 
@@ -63,11 +64,14 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        applyFullscreen();
 
+        if (DEBUG_WEBVIEW) WebView.setWebContentsDebuggingEnabled(true);
         webView = new WebView(this);
         webView.setBackgroundColor(Color.BLACK);
         setContentView(webView);
+        // Android 15 上 Window.getInsetsController() 需要 DecorView 已创建，
+        // 必须放在 setContentView() 之后，否则启动即空指针。
+        applyFullscreen();
 
         WebSettings settings = webView.getSettings();
         settings.setJavaScriptEnabled(true);
@@ -119,11 +123,16 @@ public class MainActivity extends Activity {
         window.setNavigationBarColor(Color.BLACK);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             window.setDecorFitsSystemWindows(false);
-            WindowInsetsController controller = window.getInsetsController();
-            if (controller != null) {
-                controller.hide(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
-                controller.setSystemBarsBehavior(
-                        WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            try {
+                WindowInsetsController controller = window.getInsetsController();
+                if (controller != null) {
+                    controller.hide(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
+                    controller.setSystemBarsBehavior(
+                            WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                }
+            } catch (RuntimeException exc) {
+                // 个别 Android 15/OEM 版本在窗口尚未附加时取不到 InsetsController；
+                // 页面加载后的 onWindowFocusChanged 会再次尝试。
             }
         } else {
             View decor = window.getDecorView();

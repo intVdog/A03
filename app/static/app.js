@@ -356,7 +356,6 @@
     $('#fileName').textContent = p.order_no || '未识别单号';
     renderFlow(p);
     renderInfoCard(p);
-    renderInfoMatch(p);
     setOpenPanel('infoCard');
     renderMetricsHover(p);
     renderOverlay();
@@ -377,7 +376,6 @@
       list.appendChild(flowItem(i + 1, title, 'idle', '', null));
     });
     renderInfoCard(null);
-    renderInfoMatch(null);
     setOpenPanel('infoCard');
     renderMetricsHover(null);
   }
@@ -691,7 +689,6 @@
     renderVerdict(p);
     renderFlow(p);
     renderInfoCard(p);
-    renderInfoMatch(p);
     renderMetricsHover(p);
     drawLiveOverlay();
   }
@@ -941,13 +938,6 @@
     return '合格';
   }
 
-  function outcomeClass(label) {
-    if (label === '合格') return 'pass';
-    if (label === '不合格') return 'fail';
-    if (label === '待人工') return 'manual';
-    return 'idle';
-  }
-
   function roleLabel(role) {
     return ({ customer: '客户签收', signature: '客户签收' })[role] || role;
   }
@@ -986,178 +976,6 @@
       return bad.length ? bad.map((f) => f.label).join('、') + '不匹配' : (info.summary || '信息不匹配');
     }
     return info.summary || '';
-  }
-
-  const INFO_FIELD_IDS = {
-    company: '#infoCompany',
-    order_no: '#infoOrderNo',
-    order_time: '#infoTime',
-    customer_name: '#infoCustomer',
-  };
-  const INFO_REASON_CODES = new Set([
-    'info_mismatch', 'info_not_found', 'no_order_no', 'db_error', 'info_partial',
-  ]);
-  const INFO_MANUAL_REASONS = new Set([
-    'uncertain_quality', 'low_det_conf', 'position_unchecked', 'consensus_uncertain',
-    'info_partial', 'no_order_no', 'db_error',
-  ]);
-
-  function infoNormText(value) {
-    return String(value || '').replace(/[\s·.,，。()（）]/g, '').trim();
-  }
-
-  function infoNormName(value) {
-    return String(value || '').replace(/[^\w\u4e00-\u9fff]/g, '').toLowerCase();
-  }
-
-  function infoDatePart(value) {
-    const m = String(value || '').match(/(\d{4})-(\d{1,2})-(\d{1,2})/);
-    if (!m) return '';
-    return `${m[1].padStart(4, '0')}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
-  }
-
-  function infoSame(key, a, b) {
-    if (key === 'customer_name') return infoNormName(a) === infoNormName(b);
-    if (key === 'order_time') {
-      const da = infoDatePart(a);
-      return !!da && da === infoDatePart(b);
-    }
-    if (key === 'order_no') {
-      return infoNormText(a).toUpperCase() === infoNormText(b).toUpperCase();
-    }
-    return infoNormText(a) === infoNormText(b);
-  }
-
-  function infoFieldStatus(key, recognized, database) {
-    const rec = String(recognized || '').trim();
-    const db = String(database || '').trim();
-    if (!db) return rec ? 'mismatch' : 'ignored';
-    if (!rec) return 'unverified';
-    return infoSame(key, rec, db) ? 'match' : 'mismatch';
-  }
-
-  function infoFieldState(field) {
-    const status = field.status || 'ignored';
-    const label = field.label || field.key || '';
-    return {
-      match: ['一致', 'pass'],
-      mismatch: ['不匹配', 'fail'],
-      unverified: [`未检测到${label}`, 'manual'],
-      ignored: [`未检测到${label}`, ''],
-    }[status] || [status, ''];
-  }
-
-  function refreshInfoComparison(p) {
-    const info = p && p.info_match;
-    if (!info || !Array.isArray(info.fields) || !info.fields.length) return;
-    const fields = info.fields;
-    const mismatched = fields.filter((f) => f.status === 'mismatch').map((f) => f.label);
-    const unverified = fields.filter((f) => f.status === 'unverified').map((f) => f.label);
-    let status = 'match';
-    let summary = '信息一致';
-    if (mismatched.length) {
-      status = 'mismatch';
-      summary = mismatched.join('、') + '不匹配';
-    } else if (unverified.length) {
-      status = 'partial';
-      summary = '无法比对：' + unverified.join('、');
-    }
-    info.status = status;
-    info.mismatched = mismatched;
-    info.unverified = unverified;
-    info.summary = summary;
-
-    fields.forEach((f) => {
-      if (f.key === 'company') p.company = f.recognized;
-      if (f.key === 'order_no') p.order_no = f.recognized;
-      if (f.key === 'order_time') p.order_time = f.recognized;
-      if (f.key === 'customer_name') {
-        p.sign_text = p.sign_text || {};
-        p.sign_text.customer = f.recognized;
-      }
-      const el = $(INFO_FIELD_IDS[f.key]);
-      if (el) {
-        const value = String(f.recognized || '').trim();
-        if (value) el.textContent = value;
-        else el.textContent = f.key === 'customer_name' ? '未检测到客户名' : '—';
-      }
-    });
-    if (!LIVE.active) {
-      const nameEl = $('#fileName');
-      if (nameEl) nameEl.textContent = p.order_no || '未识别单号';
-    }
-
-    const textByCode = {};
-    (p.reasons || []).forEach((code, i) => {
-      textByCode[code] = (p.reasons_text || [])[i] || '';
-    });
-    let reasons = (p.reasons || []).filter((code) => !INFO_REASON_CODES.has(code));
-    if (status === 'mismatch') reasons.unshift('info_mismatch');
-    else if (status === 'partial') reasons.unshift('info_partial');
-    const hasReject = reasons.some((code) => !INFO_MANUAL_REASONS.has(code));
-    const hasManual = reasons.some((code) => INFO_MANUAL_REASONS.has(code));
-    const verdict = hasReject ? 'reject' : (hasManual ? 'manual' : 'pass');
-    textByCode.info_mismatch = textByCode.info_mismatch || '回单信息与数据库不匹配';
-    textByCode.info_partial = textByCode.info_partial || '部分信息无法比对';
-    p.verdict = verdict;
-    p.verdict_text = { pass: '合格', reject: '不合格', manual: '转人工' }[verdict] || verdict;
-    p.reasons = reasons;
-    p.reasons_text = reasons.map((code) => textByCode[code] || '');
-    p.category = verdict === 'pass' ? '合格' : (verdict === 'manual' ? '待人工' : '不合格');
-
-    renderVerdict(p);
-    renderFlow(p);
-  }
-
-  function renderInfoMatch(p) {
-    const list = $('#compareList');
-    if (!list) return;
-    list.innerHTML = '';
-    const info = (p && p.info_match) || {};
-    const fields = Array.isArray(info.fields) ? info.fields : [];
-    if (!fields.length) {
-      list.hidden = true;
-      return;
-    }
-    fields.forEach((field) => {
-      const row = document.createElement('div');
-      row.className = 'cmp-row';
-      const vals = document.createElement('div');
-      vals.className = 'cmp-vals';
-
-      const recognized = document.createElement('div');
-      recognized.className = 'cmp-val';
-      const input = document.createElement('input');
-      input.type = 'text';
-      input.className = 'cmp-input';
-      input.value = String(field.recognized || '').trim();
-      input.setAttribute('aria-label', field.label || field.key || '识别信息');
-      input.title = field.label || '';
-      input.addEventListener('input', () => {
-        field.recognized = input.value;
-        field.status = infoFieldStatus(field.key, field.recognized, field.database);
-        const state = infoFieldState(field);
-        badge.className = 'sign-state ' + state[1];
-        badge.textContent = state[0];
-        refreshInfoComparison(p);
-      });
-      recognized.appendChild(input);
-
-      const database = document.createElement('div');
-      database.className = 'cmp-val database';
-      const dValue = document.createElement('strong');
-      dValue.textContent = String(field.database || '').trim() || '—';
-      database.appendChild(dValue);
-
-      vals.append(recognized, database);
-      const state = infoFieldState(field);
-      const badge = document.createElement('span');
-      badge.className = 'sign-state ' + state[1];
-      badge.textContent = state[0];
-      row.append(vals, badge);
-      list.appendChild(row);
-    });
-    list.hidden = false;
   }
 
   function renderInfoCard(p) {
@@ -1363,76 +1181,6 @@
     }
   }
 
-  function qualityItem(name, status, conf, hint, prob) {
-    const wrap = document.createElement('div');
-    wrap.className = 'q-item';
-    const head = document.createElement('div');
-    head.className = 'q-head';
-    const n = document.createElement('span');
-    n.className = 'q-name';
-    n.textContent = name;
-    const v = document.createElement('span');
-    v.className = 'q-val';
-    v.textContent = `${STATUS_TEXT[status] || status} · 置信度 ${pct(conf)}%` +
-      (prob != null ? ` · P=${pct(prob)}%` : '');
-    v.title = hint || '';
-    head.append(n, v);
-    const bar = document.createElement('div');
-    bar.className = 'bar ' + (status === 'pass' ? 'pass' : status === 'fail' ? 'fail' : 'uncertain');
-    const fill = document.createElement('i');
-    bar.appendChild(fill);
-    wrap.append(head, bar);
-    requestAnimationFrame(() => { fill.style.width = pct(conf) + '%'; });
-    return wrap;
-  }
-
-  function renderQuality(p) {
-    const q = p.quality || {};
-    $('#graderName').textContent = q.grader || '';
-    const box = $('#qualityList');
-    box.innerHTML = '';
-    const pc = q.probs && q.probs.clear != null ? q.probs.clear : null;
-    const pk = q.probs && q.probs.complete != null ? q.probs.complete : null;
-    box.appendChild(qualityItem('清晰度', q.clarity || 'skipped', q.clarity_conf,
-      pc != null ? `P(清晰) = ${pct(pc)}%` : '', pc));
-    box.appendChild(qualityItem('完整性', q.completeness || 'skipped', q.completeness_conf,
-      pk != null ? `P(完整) = ${pct(pk)}%` : '', pk));
-  }
-
-  function renderMetrics(p) {
-    const m = (p.quality && p.quality.metrics) || {};
-    const rows = [
-      ['拉普拉斯方差', m.lap_var, 1],
-      ['笔画填充率', m.fill_ratio, 4],
-      ['最大连通域占比', m.largest_cc_ratio, 3],
-      ['碎连通域数量', m.small_cc_count, 0],
-      ['平均笔画宽度', m.stroke_width, 2],
-      ['墨迹占比', m.ink_ratio, 4],
-    ];
-    const grid = $('#metricsGrid');
-    grid.innerHTML = '';
-    for (const [k, v, dec] of rows) {
-      const d = document.createElement('div');
-      d.className = 'metric';
-      const kk = document.createElement('div');
-      kk.className = 'm-k';
-      kk.textContent = k;
-      const vv = document.createElement('div');
-      vv.className = 'm-v';
-      vv.textContent = v == null ? '—' : (dec ? Number(v).toFixed(dec) : String(v));
-      d.append(kk, vv);
-      grid.appendChild(d);
-    }
-  }
-
-  function renderJson(p) {
-    const clone = Object.assign({}, p);
-    delete clone.annotated;
-    delete clone.gt;
-    if (clone.image) clone.image = Object.assign({}, clone.image, { url: undefined });
-    $('#jsonView').textContent = JSON.stringify(clone, null, 2);
-  }
-
   // ------------------------------------------------------------ 叠加层
   function renderOverlay() {
     const ov = $('#overlay');
@@ -1593,7 +1341,7 @@
         if (payload && payload.results) {
           applyQueuedJob(item, payload);
         } else if (payload && payload.verdict) {
-          // 兼容旧版离线单张任务
+          // 兼容离线队列中只返回单张结果的旧任务数据
           applyQueuedJob(item, { results: [payload] });
         }
       } catch (e) {

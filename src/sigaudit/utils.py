@@ -61,11 +61,6 @@ def _get_font(size: int):
     return font
 
 
-def _put_text_cn(img: np.ndarray, text: str, org: tuple[int, int], color, scale=0.6, thickness=1):
-    """单条中文文本（PIL 渲染；无字体时退化为 cv2 英文）。"""
-    draw_texts(img, [(text, org, color, max(12, int(28 * scale)))])
-
-
 def draw_texts(img: np.ndarray, items: list[tuple]) -> np.ndarray:
     """批量绘制文本：items = [(text, (x, y), (B,G,R), font_size), ...]
 
