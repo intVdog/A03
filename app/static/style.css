@@ -234,13 +234,34 @@ html[data-theme="dark"] .icon-moon { display: none; }
 .card.is-collapsed > .cmp-list { display: none; }
 .hint { font-size: 11.5px; color: var(--text-faint); }
 .dim { color: var(--text-dim); }
+.dropzone {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 22px 12px;
+  border: 1.5px dashed var(--border-strong);
+  border-radius: 14px;
+  text-align: center;
+  cursor: pointer;
+  color: var(--text-dim);
+  background: var(--surface-2);
+  transition: border-color .2s ease, background .2s ease, transform .2s ease;
+}
+.dropzone:hover, .dropzone.dragover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  transform: translateY(-1px);
+}
+.dropzone .dz-icon { width: 28px; height: 28px; color: var(--accent); }
+.dropzone strong { font-size: 13px; color: var(--text); font-weight: 600; }
+.dropzone span { font-size: 11.5px; }
+.dropzone.is-disabled { opacity: .45; pointer-events: none; cursor: not-allowed; }
 .receipt-head { align-items: center; flex-wrap: wrap; }
 .receipt-head-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 7px; margin-left: auto; }
 .receipt-head-actions .upload-btn { color: var(--accent); border-color: var(--accent); }
 .receipt-head-actions .upload-btn:hover:not(:disabled) { background: var(--accent-soft); }
 .receipt-head-actions .clear-btn:hover:not(:disabled) { color: var(--fail); border-color: var(--fail); background: var(--fail-soft); }
-.receipt-card .upload-tools { margin: 0 0 12px; }
-.receipt-card.is-dragging { border-color: var(--accent); }
 .receipt-empty { padding: 26px 8px; text-align: center; color: var(--text-faint); font-size: 12px; line-height: 1.7; }
 
 .sample-grid {

@@ -152,6 +152,10 @@
   function syncReceiptControls() {
     const upload = $('#uploadBtn');
     if (upload) upload.disabled = !!S.batchRunning;
+    const input = $('#fileInput');
+    if (input) input.disabled = !!S.batchRunning;
+    const dz = $('#dropzone');
+    if (dz) dz.classList.toggle('is-disabled', !!S.batchRunning);
     const clear = $('#clearListBtn');
     if (clear) {
       const empty = !S.batch.length && !S.samples.length;
@@ -1702,7 +1706,7 @@
     const fileInput = $('#fileInput');
     const uploadBtn = $('#uploadBtn');
     const clearListBtn = $('#clearListBtn');
-    const receiptCard = $('#receiptCard');
+    const dropzone = $('#dropzone');
     if (uploadBtn) {
       uploadBtn.addEventListener('click', () => {
         if (S.batchRunning) { toast('批量审核中，请等待完成'); return; }
@@ -1715,20 +1719,27 @@
       if (fileInput.files.length) handleFiles(fileInput.files);
       fileInput.value = '';
     });
-    if (receiptCard) {
-      ['dragenter', 'dragover'].forEach((ev) => receiptCard.addEventListener(ev, (e) => {
+    if (dropzone) {
+      ['dragenter', 'dragover'].forEach((ev) => dropzone.addEventListener(ev, (e) => {
         if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files')) return;
         e.preventDefault();
-        receiptCard.classList.add('is-dragging');
+        e.stopPropagation();
+        if (S.batchRunning) return;
+        dropzone.classList.add('dragover');
       }));
-      receiptCard.addEventListener('dragleave', (e) => {
-        if (e.relatedTarget && receiptCard.contains(e.relatedTarget)) return;
-        receiptCard.classList.remove('is-dragging');
-      });
-      receiptCard.addEventListener('drop', (e) => {
+      ['dragleave', 'drop'].forEach((ev) => dropzone.addEventListener(ev, (e) => {
+        if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files')) return;
         e.preventDefault();
-        receiptCard.classList.remove('is-dragging');
-        if (e.dataTransfer && e.dataTransfer.files.length) handleFiles(e.dataTransfer.files);
+        e.stopPropagation();
+        dropzone.classList.remove('dragover');
+      }));
+      dropzone.addEventListener('drop', (e) => {
+        if (!e.dataTransfer || !e.dataTransfer.files.length) return;
+        e.preventDefault();
+        e.stopPropagation();
+        dropzone.classList.remove('dragover');
+        if (S.batchRunning) { toast('批量审核中，请等待完成'); return; }
+        handleFiles(e.dataTransfer.files);
       });
     }
 

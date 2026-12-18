@@ -42,16 +42,18 @@
 
 <main class="layout" id="auditView">
   <section class="col col-left">
-    <div class="card receipt-card" id="receiptCard">
-      <div class="card-head receipt-head">
-        <h2>回单</h2>
-        <div class="receipt-head-actions">
-          <span class="hint" id="sampleCount"></span>
-          <button class="chip-btn upload-btn" id="uploadBtn" type="button" title="上传图片或多页 PDF（支持批量）">上传图片</button>
-          <button class="chip-btn clear-btn" id="clearListBtn" type="button" title="删除当前列表所有回单">清理</button>
-        </div>
+    <div class="card upload-card" id="uploadCard">
+      <div class="card-head">
+        <h2>上传回单</h2>
       </div>
-      <input type="file" id="fileInput" accept="image/*,application/pdf,.pdf" multiple hidden>
+      <label class="dropzone" id="dropzone" for="fileInput">
+        <input type="file" id="fileInput" accept="image/*,application/pdf,.pdf" multiple hidden>
+        <svg class="dz-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 16V4.5M12 4.5 7.8 8.7M12 4.5l4.2 4.2"/>
+          <path d="M4.5 15.5v2.3A2.7 2.7 0 0 0 7.2 20.5h9.6a2.7 2.7 0 0 0 2.7-2.7v-2.3"/>
+        </svg>
+        <strong>拖拽回单到这里</strong>
+      </label>
       <div class="upload-tools">
         <select class="chip-select" id="sourceSel" title="输入来源">
           <option value="phone">手机拍照</option>
@@ -60,6 +62,17 @@
           <option value="pdf">多页 PDF</option>
         </select>
         <label class="upload-check"><input type="checkbox" id="autoRectify" checked> 自动裁边/透视校正</label>
+      </div>
+    </div>
+
+    <div class="card receipt-card" id="receiptCard">
+      <div class="card-head receipt-head">
+        <h2>回单</h2>
+        <div class="receipt-head-actions">
+          <span class="hint" id="sampleCount"></span>
+          <button class="chip-btn upload-btn" id="uploadBtn" type="button" title="上传图片或多页 PDF（支持批量）">上传图片</button>
+          <button class="chip-btn clear-btn" id="clearListBtn" type="button" title="删除当前列表所有回单">清理</button>
+        </div>
       </div>
       <div class="sample-grid" id="sampleGrid"></div>
     </div>
