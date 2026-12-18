@@ -308,15 +308,13 @@
   }
 
   function setOpenPanel(panelId) {
-    ['infoCard', 'compareCard'].forEach((id) => {
-      const card = document.getElementById(id);
-      if (!card) return;
-      const open = id === panelId;
-      card.classList.toggle('is-open', open);
-      card.classList.toggle('is-collapsed', !open);
-      const head = card.querySelector('.card-toggle');
-      if (head) head.setAttribute('aria-expanded', open ? 'true' : 'false');
-    });
+    const card = document.getElementById('infoCard');
+    if (!card) return;
+    const open = panelId === 'infoCard';
+    card.classList.toggle('is-open', open);
+    card.classList.toggle('is-collapsed', !open);
+    const head = card.querySelector('.card-toggle');
+    if (head) head.setAttribute('aria-expanded', open ? 'true' : 'false');
     alignRightColumn();
   }
 
@@ -359,8 +357,7 @@
     renderFlow(p);
     renderInfoCard(p);
     renderInfoMatch(p);
-    const infoFields = (p.info_match && Array.isArray(p.info_match.fields)) ? p.info_match.fields : [];
-    setOpenPanel(infoFields.length ? 'compareCard' : 'infoCard');
+    setOpenPanel('infoCard');
     renderMetricsHover(p);
     renderOverlay();
     $('#zoomBtn').disabled = !p.annotated;
@@ -866,7 +863,7 @@
       emptyHidden: $('#emptyState').hidden,
       canvasHidden: $('#canvasWrap').hidden,
       loadingHidden: $('#loadingMask').hidden,
-      panelId: $('#infoCard').classList.contains('is-open') ? 'infoCard' : 'compareCard',
+      panelId: $('#infoCard').classList.contains('is-open') ? 'infoCard' : '',
     };
     $('#viewer').classList.add('is-live');
     $('#liveView').hidden = false;
@@ -913,7 +910,7 @@
     if (b.loadingHidden !== undefined) $('#loadingMask').hidden = b.loadingHidden;
     if (S.payload) renderPayload(S.payload);
     else renderWaiting();
-    if (b.panelId) setOpenPanel(b.panelId);
+    if (b.panelId !== undefined) setOpenPanel(b.panelId);
     if (b.fileName !== undefined) $('#fileName').textContent = b.fileName;
     if (b.fileDims !== undefined) $('#fileDims').textContent = b.fileDims;
     LIVE.backup = null;
@@ -1314,9 +1311,11 @@
       }
       list.appendChild(flowItem(next(), '单号有效性', ocStatus, ocTip, oc.elapsed_ms));
       if (oc.valid === false) {
-        const stopTip = oc.status === 'no_order_no'
-          ? '未识别到单号，未执行签名检测' : '单号无效，未执行签名检测';
-        list.appendChild(flowItem(next(), '签名检测', 'skipped', stopTip, null));
+        const why = oc.status === 'no_order_no' ? '未识别到单号' : '单号无效';
+        list.appendChild(flowItem(next(), '签名检测', 'skipped', `${why}，未执行签名检测`, null));
+        list.appendChild(flowItem(next(), '签名栏位置', 'skipped', `${why}，未执行位置校验`, null));
+        list.appendChild(flowItem(next(), '质量分级', 'skipped', `${why}，未执行质量分级`, null));
+        list.appendChild(flowItem(next(), '信息比对', 'skipped', `${why}，未执行信息比对`, null));
         return;
       }
     }
@@ -1696,8 +1695,7 @@
       const card = head.closest('.card');
       if (!card) return;
       const activate = () => {
-        const other = card.id === 'infoCard' ? 'compareCard' : 'infoCard';
-        setOpenPanel(card.classList.contains('is-open') ? other : card.id);
+        setOpenPanel(card.classList.contains('is-open') ? '' : card.id);
       };
       head.addEventListener('click', activate);
       head.addEventListener('keydown', (e) => {
