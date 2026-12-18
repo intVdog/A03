@@ -14,7 +14,7 @@ from __future__ import annotations
 import time
 from dataclasses import replace
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Callable, Sequence
 
 import cv2
 import numpy as np
@@ -24,7 +24,7 @@ from .capture import (find_document_quad, image_checks,
                       map_result_to_source, warp_document)
 from .classifier import QualityGrader
 from .config import PipelineConfig
-from .decision import DecisionMaker, derive_category
+from .decision import DecisionMaker, DecisionResult, derive_category
 from .detector import SignatureDetector, _load_image
 from .enhance import LowLightEnhancer
 from .position import PositionValidator, point_in_box
@@ -222,6 +222,7 @@ class SignatureAuditPipeline:
         closeup: bool = False,
         hint_box: tuple[float, float, float, float] | None = None,
         enhance_mode: str | None = None,
+        order_guard: Callable[[AuditResult], dict[str, Any]] | None = None,
     ) -> AuditResult:
         t0 = time.perf_counter()
         if closeup:
@@ -269,6 +270,28 @@ class SignatureAuditPipeline:
         # ---- 阶段0：防伪来源校验（可选）----
         if self.cfg.provenance.enabled:
             result.provenance = self.provenance.check(work)
+
+        # ---- 阶段0.5：单号有效性门禁（先查物流库，无效则不做签名检测）----
+        if order_guard is not None:
+            gate = order_guard(result) or {}
+            if gate:
+                result.order_check = {
+                    "checked": bool(gate.get("checked", True)),
+                    "valid": gate.get("valid"),
+                    "status": str(gate.get("status") or ""),
+                    "order_no": str(gate.get("order_no") or ""),
+                    "elapsed_ms": float(gate.get("elapsed_ms") or 0.0),
+                }
+                if gate.get("valid") is False:
+                    result.info_match = gate.get("info") or {}
+                    reason = str(gate.get("reason") or "info_not_found")
+                    result.decision = DecisionResult(verdict="reject", reasons=[reason], risk=1.0)
+                    result.verdict = "reject"
+                    result.reasons = [reason]
+                    result.category = "不合格"
+                    result.category_detail = DecisionResult.reason_texts(reason)
+                    result.total_ms = (time.perf_counter() - t0) * 1000.0
+                    return result
 
         # ---- 阶段1：签名检测 ----
         result.stage1 = self.detector.detect(work, closeup=closeup,

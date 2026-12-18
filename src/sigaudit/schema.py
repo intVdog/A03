@@ -277,6 +277,7 @@ class AuditResult:
     consensus: dict[str, Any] = field(default_factory=dict)   # 多帧一致性投票信息
     sign_text: dict[str, str] = field(default_factory=dict)
     info_match: dict[str, Any] = field(default_factory=dict)
+    order_check: dict[str, Any] = field(default_factory=dict)
     total_ms: float = 0.0
     error: str = ""
 

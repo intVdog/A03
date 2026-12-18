@@ -214,16 +214,29 @@ def _run_job(job_id: str) -> None:
             job.errors = errors
         opt = job.options
         for name, img in items:
+            try:
+                header_fields = recognize_receipt_fields(img)
+            except Exception:  # noqa: BLE001
+                header_fields = {"order_no": "", "company": "", "order_time": ""}
+            header_holder = {"fields": dict(header_fields)}
+            order_guard = None
+            if CFG is not None and CFG.database.enabled:
+                order_guard, header_holder = _make_order_guard(header_fields)
             with LOCK:
                 res = PIPE.run(img, template=opt.get("template") or None,
                                image_name=name, position_method=opt.get("position"),
                                rectify=bool(opt.get("rectify")),
                                closeup=bool(opt.get("closeup")),
-                               enhance_mode=opt.get("enhance"))
-            header_fields = recognize_receipt_fields(img)
-            header_fields = _merge_qr_header(res, header_fields)
-            sign_text = recognize_sign_names(img, res)
-            if CFG is not None and CFG.database.enabled:
+                               enhance_mode=opt.get("enhance"),
+                               order_guard=order_guard)
+            header_fields = _merge_qr_header(res, header_holder.get("fields", header_fields))
+            early_invalid = bool((res.order_check or {}).get("valid") is False)
+            sign_text = {"customer": ""}
+            if not early_invalid:
+                sign_text = recognize_sign_names(img, res)
+            if early_invalid:
+                info = res.info_match
+            elif CFG is not None and CFG.database.enabled:
                 info = match_info({
                     "company": header_fields.get("company", ""),
                     "order_no": header_fields.get("order_no", ""),
@@ -543,6 +556,58 @@ def _merge_qr_header(res, header_fields: dict[str, str]) -> dict[str, str]:
     return merged
 
 
+def _make_order_guard(header_fields: dict[str, str]):
+    """构造单号有效性门禁：先用已识别抬头 + 已验签二维码合并单号，再查物流库。
+
+    返回 (guard, holder)。holder["fields"] 会保存合并后的抬头字段，供后续完整信息比对使用。
+    valid=False 表示单号无效（库中不存在或未识别到单号），调用方应跳过签名检测/质量分级。
+    valid=None 表示当前无法判断（数据库连接失败等），继续原流程。
+    """
+    holder = {"fields": dict(header_fields)}
+
+    def guard(res) -> dict:
+        started = time.perf_counter()
+        fields = _merge_qr_header(res, holder["fields"])
+        holder["fields"] = fields
+        order_no = str(fields.get("order_no") or "").strip()
+        if CFG is None or not CFG.database.enabled:
+            return {
+                "checked": False, "valid": None, "status": "disabled",
+                "order_no": order_no,
+                "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 1),
+            }
+        info = match_info({
+            "company": fields.get("company", ""),
+            "order_no": order_no,
+            "order_time": fields.get("order_time", ""),
+            "customer_name": "",
+        }, CFG.database)
+        raw = str(info.get("status") or "")
+        if raw in ("not_found", "no_order_no"):
+            valid = False
+            status = raw
+            reason = "info_not_found" if raw == "not_found" else "no_order_no"
+        elif raw == "db_error":
+            valid = None
+            status = "db_error"
+            reason = "db_error"
+        else:
+            valid = True
+            status = "valid"
+            reason = ""
+        return {
+            "checked": True,
+            "valid": valid,
+            "status": status,
+            "order_no": order_no,
+            "reason": reason,
+            "info": info if valid is False else None,
+            "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 1),
+        }
+
+    return guard, holder
+
+
 def _qwen_recognition_fallback(image: np.ndarray, res, header_fields: dict[str, str],
                                sign_text: dict[str, str]):
     """PP-OCRv4 结果触发回退时，用 Qwen 整图结果补正抬头和签名。"""
@@ -770,7 +835,12 @@ def build_payload(res, img: np.ndarray, *, name: str, image_url: str | None = No
         annotated = "data:image/jpeg;base64," + base64.b64encode(enc.tobytes()).decode() if ok else ""
 
     info_state = (getattr(res, "info_match", None) or {}).get("status")
-    verdict_text = "单号无效" if info_state == "not_found" else VERDICT_TEXT.get(res.verdict, res.verdict)
+    if info_state == "not_found":
+        verdict_text = "单号无效"
+    elif info_state == "no_order_no":
+        verdict_text = "未识别到单号"
+    else:
+        verdict_text = VERDICT_TEXT.get(res.verdict, res.verdict)
     payload = {
         # ---- 兼容旧字段
         "verdict": res.verdict,
@@ -882,6 +952,7 @@ def build_payload(res, img: np.ndarray, *, name: str, image_url: str | None = No
         },
         "sign_text": dict(res.sign_text),
         "info_match": res.info_match,
+        "order_check": getattr(res, "order_check", {}) or {},
         "timings": {
             "detect": _r(s1.elapsed_ms, 1),
             "position": _r(s2.elapsed_ms, 1),
@@ -1273,38 +1344,37 @@ class Handler(BaseHTTPRequestHandler):
         template = opts.get("template") or meta_template
         position_method = opts.get("position")
         header_fields = {"order_no": "", "company": "", "order_time": ""}
-        header_holder: dict[str, dict] = {}
-        header_thread: threading.Thread | None = None
-        # 抬头 OCR 与检测/质量推理互不依赖：并行执行，避免把两次 CPU 等待串行相加。
+        # 先识别抬头单号，并先过物流库门禁，再做签名检测/质量分级。
         if with_order_no:
-            def _read_header() -> None:
-                try:
-                    header_holder["fields"] = (
-                        sample_receipt_fields(sample_name, image)
-                        if sample_name else recognize_receipt_fields(image)
-                    )
-                except Exception:  # noqa: BLE001
-                    header_holder["fields"] = {"order_no": "", "company": "", "order_time": ""}
-
-            header_thread = threading.Thread(target=_read_header, name="receipt-header-ocr", daemon=True)
-            header_thread.start()
+            try:
+                header_fields = (
+                    sample_receipt_fields(sample_name, image)
+                    if sample_name else recognize_receipt_fields(image)
+                )
+            except Exception:  # noqa: BLE001
+                header_fields = {"order_no": "", "company": "", "order_time": ""}
+        if not with_order_no and sample_name:
+            header_fields["order_no"] = sample_order_no(sample_name)
+        header_holder = {"fields": dict(header_fields)}
+        order_guard = None
+        if with_info and with_order_no and CFG.database.enabled:
+            order_guard, header_holder = _make_order_guard(header_fields)
         with LOCK:
             res = PIPE.run(image, template=template, image_name=image_name,
                            position_method=position_method, rectify=opts["rectify"],
                            closeup=bool(opts.get("closeup")),
-                           enhance_mode=opts.get("enhance"))
-        if header_thread is not None:
-            header_thread.join()
-            header_fields = header_holder.get("fields", header_fields)
-        if not with_order_no and sample_name:
-            header_fields["order_no"] = sample_order_no(sample_name)
-        header_fields = _merge_qr_header(res, header_fields)
+                           enhance_mode=opts.get("enhance"),
+                           order_guard=order_guard)
+        header_fields = _merge_qr_header(res, header_holder.get("fields", header_fields))
+        early_invalid = bool((res.order_check or {}).get("valid") is False)
 
         sign_text = {"customer": ""}
-        if with_names:
+        if with_names and not early_invalid:
             sign_text = recognize_sign_names(image, res)
 
-        if with_info and CFG.database.enabled:
+        if early_invalid:
+            info = res.info_match
+        elif with_info and CFG.database.enabled:
             info = match_info({
                 "company": header_fields.get("company", ""),
                 "order_no": header_fields.get("order_no", ""),

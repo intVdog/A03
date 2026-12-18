@@ -6,6 +6,9 @@
 > **当前审核范围**：只审核客户签收和防伪码；司机签字不参与检测结果、必填判定、姓名识别、
 > 界面展示和物流库比对（`active_roles: [customer]`）。
 
+> **Web 审核门禁**：单张审核和批量任务会先查询物流库中的单号是否有效；单号无效时直接短路，
+> 不执行阶段1~3的签名检测、位置校验和质量分级。
+
 ```
 回单原图
   → 阶段1  SAHI 切片 + YOLO 签名检测         → 签名框 + 置信度
@@ -332,8 +335,9 @@ python tools/evaluate.py audit  --config configs/default.yaml
 - **模板选择**：工具栏下拉可选“自动 / 各版式模板”，用于上传和示例审核；实时检测模式隐藏模板下拉。
 - **图像叠加层**：检测框与签名栏用 DOM 叠加在原图上（不是把框画死进图片），可分别开关
   「检测框 / 签名栏」，随主题变色、随图片缩放对齐。
-- **流水线**：右侧按「防伪来源 → 签名检测 → 签名栏位置/客户签收栏位 → 质量分级 → 信息比对」
-  展示逐层状态与耗时。
+- **流水线**：右侧按「防伪来源 → 单号有效性 → 签名检测 → 签名栏位置/客户签收栏位 → 质量分级 → 信息比对」
+  展示逐层状态与耗时。审核会在签名检测前先校验单号是否存在于物流库；单号无效（查无此单号
+  或未识别到单号）时提前结束，签名检测显示“跳过”，不再执行签名检测、位置校验和质量分级。
 - **识别信息 / 信息比对**：右侧两张卡片一次只展开一个；“识别信息”显示时间/公司/单号/客户，
   “信息比对”展示识别值和物流库值。左侧识别值可直接编辑，修改后本地重新计算字段状态、
   流水线与结论。
@@ -374,7 +378,7 @@ python tools/evaluate.py audit  --config configs/default.yaml
 | GET | `/api/templates` | 模板列表（前端下拉用） |
 | POST | `/api/precheck` | 实时客户签收栏特写预检：反光/阴影/空白、二维码、签名与是否可开始滚动采样；可选 `enhance=auto/always/off` |
 | POST | `/api/camera/frame` | 实时滚动窗口：每次上传 1 帧；服务端缓存逐帧结果、窗口始终滑动到最近连续 3 帧，返回综合结论（不足 3 帧返回 `sampling`）；固定客户签收栏特写；可选 `enhance=auto/always/off`、`info=0/1` |
-| POST | `/api/audit` | 审核：multipart `file=` 或 JSON `{"sample":"..."}`；支持 `annotated=0`、`position=template/layout/none`、`closeup=1`、`rectify=1`、`enhance=auto/always/off`；可按需传 `order_no=0`、`names=0`、`info=0` 关闭对应环节 |
+| POST | `/api/audit` | 审核：multipart `file=` 或 JSON `{"sample":"..."}`；支持 `annotated=0`、`position=template/layout/none`、`closeup=1`、`rectify=1`、`enhance=auto/always/off`；可按需传 `order_no=0`、`names=0`、`info=0` 关闭对应环节；默认先查单号有效性，无效时提前返回，不执行签名检测/质量分级 |
 | POST | `/api/audit_consensus` | 一次性上传 2~4 帧做多帧综合（离线队列/批处理/调试） |
 | POST | `/api/jobs` | 提交图片/多页 PDF 异步批处理任务 |
 | GET | `/api/jobs/<id>` | 查询批处理进度与结果 |
@@ -969,7 +973,8 @@ python tools/import_logistics_db.py
   由仓库数据集 meta 生成），无需 MySQL；本地数据文件缺失或单号不存在会按未找到处理。
 
 - 批量任务现在也执行抬头 OCR、客户姓名 OCR 与信息比对，结果字段与单张审核一致；
-  后台批处理按图逐页运行。新建物流订单页在 MySQL 模式下会把新订单写入 `logistics_info`；
+  单号校验在签名检测之前完成，单号无效时批量结果同样直接跳过签名检测；后台批处理按图逐页运行。
+  新建物流订单页在 MySQL 模式下会把新订单写入 `logistics_info`；
   切回本地库时写入 `data/logistics_info.jsonl`（已存在的订单不覆盖）。客户名只来自签名 OCR，
   不从二维码补位。
 

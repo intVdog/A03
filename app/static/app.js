@@ -376,7 +376,7 @@
     $('#reasonChips').innerHTML = '';
     const list = $('#flowList');
     list.innerHTML = '';
-    ['防伪来源', '签名检测', '签名栏位置', '质量分级', '信息比对'].forEach((title, i) => {
+    ['防伪来源', '单号有效性', '签名检测', '签名栏位置', '质量分级', '信息比对'].forEach((title, i) => {
       list.appendChild(flowItem(i + 1, title, 'idle', '', null));
     });
     renderInfoCard(null);
@@ -962,7 +962,7 @@
   function infoStatus(info) {
     if (!info || !info.status || info.status === 'disabled') return 'skipped';
     if (info.status === 'match') return 'pass';
-    if (info.status === 'mismatch' || info.status === 'not_found') return 'fail';
+    if (info.status === 'mismatch' || info.status === 'not_found' || info.status === 'no_order_no') return 'fail';
     return 'manual';
   }
 
@@ -1295,6 +1295,30 @@
         ? (prov.status === 'missing' ? '未检测到防伪码' : '防伪码校验失败')
         : '';
       list.appendChild(flowItem(next(), '防伪来源', pst, ptip, null));
+    }
+
+    const oc = p.order_check || {};
+    if (oc.checked) {
+      let ocStatus = 'manual';
+      let ocTip = '';
+      if (oc.valid === true) {
+        ocStatus = 'pass';
+        ocTip = oc.order_no ? `单号 ${oc.order_no}` : '';
+      } else if (oc.valid === false) {
+        ocStatus = 'fail';
+        ocTip = oc.status === 'no_order_no' ? '未识别到单号' : '单号无效';
+      } else if (oc.status === 'db_error') {
+        ocTip = '数据库连接失败';
+      } else if (oc.status) {
+        ocTip = oc.status;
+      }
+      list.appendChild(flowItem(next(), '单号有效性', ocStatus, ocTip, oc.elapsed_ms));
+      if (oc.valid === false) {
+        const stopTip = oc.status === 'no_order_no'
+          ? '未识别到单号，未执行签名检测' : '单号无效，未执行签名检测';
+        list.appendChild(flowItem(next(), '签名检测', 'skipped', stopTip, null));
+        return;
+      }
     }
 
     const detStatus = dets.length ? 'pass' : 'fail';
