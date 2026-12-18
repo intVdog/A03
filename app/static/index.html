@@ -42,18 +42,16 @@
 
 <main class="layout" id="auditView">
   <section class="col col-left">
-    <div class="card">
-      <div class="card-head">
-        <h2>上传回单</h2>
+    <div class="card receipt-card" id="receiptCard">
+      <div class="card-head receipt-head">
+        <h2>回单</h2>
+        <div class="receipt-head-actions">
+          <span class="hint" id="sampleCount"></span>
+          <button class="chip-btn upload-btn" id="uploadBtn" type="button" title="上传图片或多页 PDF（支持批量）">上传图片</button>
+          <button class="chip-btn clear-btn" id="clearListBtn" type="button" title="删除当前列表所有回单">清理</button>
+        </div>
       </div>
-      <label class="dropzone" id="dropzone" for="fileInput">
-        <input type="file" id="fileInput" accept="image/*,application/pdf,.pdf" multiple hidden>
-        <svg class="dz-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M12 16V4.5M12 4.5 7.8 8.7M12 4.5l4.2 4.2"/>
-          <path d="M4.5 15.5v2.3A2.7 2.7 0 0 0 7.2 20.5h9.6a2.7 2.7 0 0 0 2.7-2.7v-2.3"/>
-        </svg>
-        <strong>拖拽回单到这里</strong>
-      </label>
+      <input type="file" id="fileInput" accept="image/*,application/pdf,.pdf" multiple hidden>
       <div class="upload-tools">
         <select class="chip-select" id="sourceSel" title="输入来源">
           <option value="phone">手机拍照</option>
@@ -63,24 +61,7 @@
         </select>
         <label class="upload-check"><input type="checkbox" id="autoRectify" checked> 自动裁边/透视校正</label>
       </div>
-    </div>
-
-    <div class="card">
-      <div class="card-head">
-        <h2>示例回单</h2>
-        <span class="hint" id="sampleCount"></span>
-      </div>
       <div class="sample-grid" id="sampleGrid"></div>
-    </div>
-
-    <div class="card" id="batchCard" hidden>
-      <div class="card-head">
-        <h2>批量队列</h2>
-        <span class="hint" id="batchHint"></span>
-      </div>
-      <div class="batch-summary" id="batchSummary" hidden></div>
-      <div class="batch-legend" id="batchLegend"></div>
-      <div class="batch-list" id="batchList"></div>
     </div>
   </section>
 
@@ -143,7 +124,8 @@
   <section class="col col-right">
     <div class="card result-card" id="resultCard">
       <div id="resultBody">
-        <div class="verdict-hero">
+        <div class="verdict-hero" id="verdictHero">
+          <div class="verdict-progress" id="verdictProgress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="批量审核进度"></div>
           <div class="verdict-icon" id="verdictIcon">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <rect x="5" y="5" width="14" height="14" rx="2"/>

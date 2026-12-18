@@ -336,10 +336,13 @@ python tools/evaluate.py audit  --config configs/default.yaml
   流水线与结论。
 - **质量分级**：清晰度、完整性的判定置信度进度条（悬浮指标卡显示占位概率）。
 - **传统指标**：拉普拉斯方差、填充率、最大连通域占比、碎连通域数、笔画宽度、墨迹占比。
-- **示例回单**：示例库共 40 张；卡片显示序号和单号，序号颜色按真值（合格/不合格）区分，
-  界面不再显示旧版真值标签。默认开启防伪码校验后，未签发样本实际显示“未检测到防伪码”。
-- **批量审核**：多选或拖入多张图片/多页 PDF → 后台异步任务队列逐页推理；左侧批量队列带
-  结论徽标、进度和结论分布条，完成后显示识别到的单号。
+- **回单列表**：卡片标题为“回单”，初始载入 40 张示例；列表显示序号和单号，序号颜色按真值
+  （合格/不合格）区分。卡片内“上传图片”支持多选图片/多页 PDF，上传的图片直接加入列表，
+  行内显示“待处理/推理中/合格/不合格/失败”等状态，完成后优先显示识别单号。卡片右上角
+  “清理”删除当前列表所有回单（仅清空当前页面列表，刷新后会重新载入示例；不会删除服务端文件）。
+- **批量审核**：上传多张图片/PDF 后进入后台异步队列逐页推理；期间右上结果卡原来的“等待审核”
+  灰色背景显示为进度条，文字变为“批量审核中”，并在右侧显示处理帧数；完成后回单行显示识别单号
+  和结论，并自动打开第一张结果。
 - **放大 / 下载标注图**：标注图由后端 `annotate()` 生成，含中文结论条；按钮在查看器右下角。
 - **深链**：`/?sample=ms_00001.jpg` 打开即审核；`?still=1` 关闭动效（截图/录屏用）。
 - **实时检测**：顶栏「实时检测」在当前查看器内切换近距离摄像头检测（`/camera` 只是同一
@@ -349,7 +352,7 @@ python tools/evaluate.py audit  --config configs/default.yaml
 - **新建物流订单**：顶栏「新建物流订单」打开 `/generator`，填写公司、客户、发货地址、
   收货地址后自动生成单号、日期、防伪二维码和回单 PDF，并写入物流库与签发登记表；详见第 16 节。
 
-![批量队列](docs/ui-batch.png)
+![批量审核进度](docs/ui-batch.png)
 
 **接口**
 
@@ -361,7 +364,7 @@ python tools/evaluate.py audit  --config configs/default.yaml
 | GET | `/logistics` | 查询物流信息页面（别名 `/logistics/query`、`/logistics.html`） |
 | GET | `/generator` | 新建物流订单页面（别名 `/orders/new`、`/new-order`） |
 | GET | `/api/health` | 模型与流水线状态 |
-| GET | `/api/samples` | 示例回单（40 张，带真值） |
+| GET | `/api/samples` | 回单示例（40 张，带真值） |
 | GET | `/sample/<name>` | 示例图片 |
 | GET | `/api/templates` | 模板列表（前端下拉用） |
 | POST | `/api/precheck` | 实时客户签收栏特写预检：反光/阴影/空白、二维码、签名与是否可开始滚动采样；可选 `enhance=auto/always/off` |
@@ -380,7 +383,7 @@ python tools/evaluate.py audit  --config configs/default.yaml
 **当前预览与验证**
 
 - `docs/ui-light.png` / `docs/ui-dark.png`：主页面审核 `ms_00001.jpg`（合格，展开“信息比对”）。
-- `docs/ui-batch.png`：批量队列 8 张（4 合格 / 4 不合格），为完整页面截图。
+- `docs/ui-batch.png`：批量审核中，8 张上传图片并入“回单”列表，右上进度条显示 4/8（50%）。
 - `docs/ui-provenance.png`：`hwr_00001.jpg` 无防伪码，显示“防伪来源不通过”。
 - `docs/ui-camera.png`：页面内实时检测（回单特写）。
 - 现有 `tools/ui_smoke_test.js` 与 `tools/camera_smoke_test.js` 仍按旧版独立摄像头页面编写，
@@ -849,7 +852,7 @@ python scripts/camera_audit.py --source 0 --no-provenance
 
 ## 13. 采集端、批处理与离线队列优化
 
-- **统一前端/启动**：上传审核、实时检测、离线队列和批量队列都在 `index.html` 一个前端内，
+- **统一前端/启动**：上传审核、实时检测、回单列表和离线队列都在 `index.html` 一个前端内，
   顶栏「实时检测」在当前查看器内切换取景；根目录 `./start.sh` 启动 7860 主服务和 7861 手机信息查询服务。
 - **拍照端预处理**：`capture.py` 自动定位有明显背景的纸张四边并做透视校正；对整页扫描件
   不误裁边。校正后的框、签名栏、二维码框通过逆单应矩阵映射回原图，叠加层坐标不变。
@@ -866,7 +869,7 @@ python scripts/camera_audit.py --source 0 --no-provenance
 - **批处理入口**：CLI `run_audit.py` 支持图片/目录/**多页 PDF**，`--workers` 多进程、`--rectify`
   透视校正；Web 首页支持多张图片/PDF、来源选择（手机/扫描仪/高拍仪/PDF）、自动裁边。
 - **异步任务队列**：Web `/api/jobs` 在后台上传、逐页审核、轮询进度；不阻塞 HTTP 请求；
-  首页批量队列显示实时进度。
+  上传图片直接加入回单列表，批量审核期间右上结果卡以背景进度条显示进度。
 - **离线队列**：IndexedDB 保存待审核文件/批处理任务；任务保存 `job_id`，断网后继续轮询、
   页面刷新后恢复，联网自动补传（`queue.js`）。实时检测断网时会在界面提示预检/审核失败，
   不进入离线队列。
@@ -924,7 +927,7 @@ ultralytics 8.4.239 + opencv 4.10.0 + numpy 1.26.4。
 本次合并 Qunikin 分支后新增：
 
 - **回单抬头/单号识别**：`order_no.py` 识别公司、订单号、时间；Web 单张接口和批量任务都会带回
-  `order_no / company / order_time`，示例库与批量列表优先展示单号。
+  `order_no / company / order_time`，回单列表（示例与上传）优先展示单号。
 - **签名姓名识别**：`sign_text.py` 只识别客户签收姓名（多签模板的客户栏或单签签名）；
   结果写入 `sign_text` 并在“识别信息”卡片展示。`/api/audit` 可传 `names=0` 关闭；
   `/api/camera/frame` 带 `info=1` 时会识别姓名并执行信息比对，实时帧可通过 `info=0` 关闭。

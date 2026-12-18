@@ -145,7 +145,8 @@
 
   async function progress(item, state) {
     dispatch('sigqueue:progress', {
-      id: item.id, status: state.status, processed: state.processed || 0,
+      id: item.id, uploadId: (item.options && item.options.uploadId) || '',
+      status: state.status, processed: state.processed || 0,
       total: state.total || 0,
     });
   }

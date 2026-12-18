@@ -7,6 +7,9 @@
     payload: null,
     batch: [],
     batchIndex: -1,
+    batchRunning: false,
+    activeUploadId: '',
+    uploadSeq: 0,
     showBoxes: true,
     showSlot: true,
     template: 'auto',
@@ -132,16 +135,64 @@
       const r = await fetch('/api/samples');
       const j = await r.json();
       S.samples = j.samples || [];
-      renderSamples();
+      renderReceiptList();
     } catch (e) {
-      $('#sampleGrid').textContent = '示例加载失败';
+      $('#sampleGrid').textContent = '回单加载失败';
     }
   }
 
-  function renderSamples() {
+  function uploadRowLabel(item) {
+    if (item.order_no) return item.order_no;
+    if (item.name) return item.name;
+    if (item.status === 'error') return '识别失败';
+    if (item.payload) return '未识别单号';
+    return '识别中…';
+  }
+
+  function syncReceiptControls() {
+    const upload = $('#uploadBtn');
+    if (upload) upload.disabled = !!S.batchRunning;
+    const clear = $('#clearListBtn');
+    if (clear) {
+      const empty = !S.batch.length && !S.samples.length;
+      clear.disabled = !!S.batchRunning || empty;
+    }
+  }
+
+  function renderReceiptList() {
     const grid = $('#sampleGrid');
     grid.innerHTML = '';
-    $('#sampleCount').textContent = S.samples.length ? `${S.samples.length} 张` : '';
+    const total = S.batch.length + S.samples.length;
+    $('#sampleCount').textContent = total ? `${total} 张` : '';
+    S.batch.forEach((item, i) => {
+      const status = item.status || 'idle';
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'sample-chip upload-chip' + (i === S.batchIndex ? ' is-active' : '');
+      const marker = document.createElement('span');
+      marker.className = 's-index upload';
+      marker.textContent = '↑';
+      marker.title = '上传图片';
+      const name = document.createElement('span');
+      name.className = 's-name';
+      name.textContent = uploadRowLabel(item);
+      name.title = name.textContent;
+      const badge = document.createElement('span');
+      badge.className = 'badge ' + badgeClass(status);
+      badge.textContent = batchBadge(status);
+      row.append(marker, name, badge);
+      row.title = `${name.textContent} · ${badge.textContent}`;
+      row.addEventListener('click', () => {
+        if (S.batchRunning) { toast('批量审核中，请等待完成'); return; }
+        if (!item.payload) { toast('该回单仍在审核中'); return; }
+        S.batchIndex = i;
+        S.previewAnnotated = !!item.annotatedPreview;
+        if (item.url) setImage(item.url, item.order_no || item.name || '识别中…');
+        renderPayload(item.payload);
+        renderReceiptList();
+      });
+      grid.appendChild(row);
+    });
     S.samples.forEach((s, i) => {
       const btn = document.createElement('button');
       btn.type = 'button';
@@ -158,15 +209,23 @@
       btn.addEventListener('click', () => auditSample(s));
       grid.appendChild(btn);
     });
+    if (!total) {
+      const empty = document.createElement('div');
+      empty.className = 'receipt-empty';
+      empty.textContent = '暂无回单，点击“上传图片”添加';
+      grid.appendChild(empty);
+    }
+    syncReceiptControls();
     alignColumns();
   }
 
   async function auditSample(s) {
+    if (S.batchRunning) { toast('批量审核中，请等待完成'); return; }
+    if (LIVE.active) exitLiveMode();
     S.previewAnnotated = false;
-    setImage('/sample/' + encodeURIComponent(s.name), s.order_no || s.name);
-    S.batch = [];
     S.batchIndex = -1;
-    $('#batchCard').hidden = true;
+    renderReceiptList();
+    setImage('/sample/' + encodeURIComponent(s.name), s.order_no || s.name);
     await runAudit({ sample: s.name });
   }
 
@@ -189,49 +248,12 @@
     });
   }
 
-  function isNetworkFailure(err) {
-    return !navigator.onLine || !err || err.name === 'TypeError' ||
-      /failed to fetch|networkerror|load failed/i.test(String(err.message || err));
-  }
-
-  async function postFile(file) {
-    const fd = new FormData();
-    fd.append('file', file);
-    fd.append('template', S.template);
-    fd.append('rectify', S.rectify ? '1' : '0');
-    fd.append('source', S.source);
-    const res = await fetch('/api/audit', { method: 'POST', body: fd });
-    const p = await res.json();
-    if (!res.ok || p.error) throw new Error(p.error || `HTTP ${res.status}`);
-    return p;
-  }
-
   async function runAudit(body) {
     showLoading(true);
     try {
-      const p = body.sample
-        ? await postJson({ template: S.template, ...body })
-        : await postFile(body.file);
+      const p = await postJson({ template: S.template, ...body });
       renderPayload(p);
     } catch (e) {
-      if (body.file && isNetworkFailure(e) && window.SigQueue) {
-        try {
-          await window.SigQueue.enqueue({
-            kind: 'job',
-            files: [body.file],
-            options: {
-              template: S.template, rectify: S.rectify, annotated: false,
-              source: S.source,
-            },
-          });
-          showLoading(false);
-          S.batch = [];
-          S.batchIndex = -1;
-          $('#batchCard').hidden = true;
-          toast('网络不可用：已保存到离线队列，联网后自动补传');
-          return;
-        } catch (qerr) { /* 队列也不可用时继续报原错误 */ }
-      }
       toast('审核失败：' + e.message);
       showLoading(false);
     }
@@ -297,6 +319,7 @@
   function pct(v) { return (Math.max(0, Math.min(1, Number(v) || 0)) * 100).toFixed(1); }
 
   function renderVerdict(p) {
+    endBatchProgressUI();
     document.body.dataset.verdict = p.verdict;
     $('#verdictIcon').innerHTML = icon(p.verdict);
     $('#verdictTitle').textContent = (p.info_match && p.info_match.status === 'not_found')
@@ -341,6 +364,7 @@
   }
 
   function renderWaiting() {
+    endBatchProgressUI();
     document.body.dataset.verdict = 'idle';
     $('#verdictIcon').innerHTML = icon('idle');
     $('#verdictTitle').textContent = '等待审核';
@@ -355,6 +379,74 @@
     renderInfoMatch(null);
     setOpenPanel('infoCard');
     renderMetricsHover(null);
+  }
+
+  function setBatchProgressUI(processed, total) {
+    const safeTotal = Math.max(0, Number(total) || 0);
+    const safeProcessed = Math.min(safeTotal, Math.max(0, Number(processed) || 0));
+    const ratio = safeTotal ? safeProcessed / safeTotal : 0;
+    const bar = $('#verdictProgress');
+    if (bar) {
+      bar.style.width = (ratio * 100).toFixed(2) + '%';
+      bar.setAttribute('aria-valuenow', String(Math.round(ratio * 100)));
+    }
+    $('#verdictTitle').textContent = '批量审核中';
+    $('#verdictMs').textContent = safeTotal ? `${safeProcessed}/${safeTotal}` : '';
+  }
+
+  function startBatchProgress(processed, total) {
+    const hero = $('#verdictHero');
+    if (!hero) return;
+    hero.classList.add('is-batch');
+    document.body.dataset.verdict = 'idle';
+    $('#verdictIcon').innerHTML = icon('idle');
+    $('#reasonChips').innerHTML = '';
+    setBatchProgressUI(processed, total);
+  }
+
+  function endBatchProgressUI() {
+    const hero = $('#verdictHero');
+    if (hero) hero.classList.remove('is-batch');
+    const bar = $('#verdictProgress');
+    if (bar) {
+      bar.style.width = '0%';
+      bar.setAttribute('aria-valuenow', '0');
+    }
+  }
+
+  function finishUploadBatch() {
+    S.batchRunning = false;
+    S.activeUploadId = '';
+    endBatchProgressUI();
+    syncReceiptControls();
+  }
+
+  function clearReceiptList() {
+    if (S.batchRunning) { toast('批量审核中，请等待完成'); return; }
+    if (LIVE.active) {
+      S.payload = null;
+      exitLiveMode();
+    }
+    S.batch.forEach((item) => {
+      if (item.url && item.url.startsWith('blob:')) URL.revokeObjectURL(item.url);
+    });
+    S.batch = [];
+    S.batchIndex = -1;
+    S.samples = [];
+    S.payload = null;
+    S.previewAnnotated = false;
+    $('#canvasWrap').hidden = true;
+    $('#emptyState').hidden = false;
+    $('#fileName').textContent = '未选择图片';
+    $('#fileDims').textContent = '';
+    $('#zoomBtn').disabled = true;
+    $('#downloadBtn').disabled = true;
+    $('#zoomModal').hidden = true;
+    $('#loadingMask').hidden = true;
+    renderWaiting();
+    renderOverlay();
+    renderReceiptList();
+    toast('已清空当前列表');
   }
 
   // ------------------------------------------------------------ 实时检测（内嵌主页面）
@@ -762,6 +854,7 @@
 
   function enterLiveMode() {
     if (LIVE.active) return;
+    if (S.batchRunning) { toast('批量审核中，请等待完成'); return; }
     LIVE.active = true;
     LIVE.backup = {
       fileName: $('#fileName').textContent,
@@ -1382,60 +1475,31 @@
     return map[status] || status;
   }
 
-  function renderBatchSummary() {
-    const box = $('#batchSummary');
-    const legend = $('#batchLegend');
-    const done = S.batch.filter((b) => b.status === 'pass' || b.status === 'reject' || b.status === 'manual');
-    if (!done.length) { box.hidden = true; legend.innerHTML = ''; return; }
-    box.hidden = false;
-    const counts = { pass: 0, reject: 0, manual: 0 };
-    done.forEach((b) => { counts[b.status] += 1; });
-    box.innerHTML = '';
-    ['pass', 'reject', 'manual'].forEach((k) => {
-      if (!counts[k]) return;
-      const seg = document.createElement('i');
-      seg.className = 's-' + k;
-      seg.style.width = (counts[k] / done.length * 100) + '%';
-      seg.title = `${batchBadge(k)} ${counts[k]}`;
-      box.appendChild(seg);
-    });
-    legend.innerHTML = '';
-    const items = [['pass', '合格'], ['reject', '不合格'], ['manual', '转人工']];
-    items.forEach(([k, label]) => {
-      const span = document.createElement('span');
-      span.className = 'lg-' + k;
-      span.innerHTML = `${label} <b>${counts[k]}</b>`;
-      legend.appendChild(span);
-    });
-  }
-
-  function renderBatch() {
-    const list = $('#batchList');
-    list.innerHTML = '';
-    $('#batchHint').textContent = `${S.batch.length} 张`;
-    renderBatchSummary();
-    S.batch.forEach((item, i) => {
-      const row = document.createElement('div');
-      row.className = 'batch-item' + (i === S.batchIndex ? ' is-active' : '');
-      const name = document.createElement('span');
-      name.className = 'b-name';
-      const fallback = item.status === 'error' ? '识别失败'
-        : (item.status === 'idle' ? '待识别' : (item.payload ? '未识别单号' : '识别中…'));
-      name.textContent = item.order_no || fallback;
-      name.title = name.textContent;
-      const b = document.createElement('span');
-      b.className = 'badge ' + badgeClass(item.status);
-      b.textContent = batchBadge(item.status);
-      row.append(name, b);
-      row.addEventListener('click', () => {
-        if (!item.payload) return;
-        S.batchIndex = i;
-        S.previewAnnotated = !!item.annotatedPreview;
-        setImage(item.url, item.order_no || item.name || '识别中…');
-        renderPayload(item.payload);
-        renderBatch();
-      });
-      list.appendChild(row);
+  function uploadItemsFromResults(item, results, uploadId) {
+    const files = item.files || [];
+    const urls = new Map();
+    let fallback = '';
+    for (const f of files) {
+      if (!f || !f.blob || isPdfName(f.name)) continue;
+      const url = URL.createObjectURL(f.blob);
+      urls.set(f.name, url);
+      if (!fallback) fallback = url;
+    }
+    return results.map((p, idx) => {
+      const name = (p.image && p.image.name) || '回单';
+      let raw = urls.get(name);
+      if (!raw && results.length === 1 && files.length === 1) raw = fallback;
+      if (!raw) p._previewAnnotated = true;
+      return {
+        id: `${uploadId}-r${idx}`,
+        uploadId,
+        name,
+        url: raw || p.annotated || '',
+        payload: p,
+        status: p.verdict || 'manual',
+        order_no: String(p.order_no || (p.provenance && p.provenance.order_id) || '').trim(),
+        annotatedPreview: !raw,
+      };
     });
   }
 
@@ -1444,20 +1508,15 @@
       (f.type && f.type.startsWith('image/')) || isPdfName(f.name) ||
       /\.(jpe?g|png|bmp|webp|tiff?)$/i.test(f.name));
     if (!files.length) { toast('请选择图片或 PDF 文件'); return; }
-
-    if (files.length === 1 && !isPdfName(files[0].name)) {
-      const f = files[0];
-      S.batch = [];
-      S.batchIndex = -1;
-      $('#batchCard').hidden = true;
-      S.previewAnnotated = false;
-      setImage(URL.createObjectURL(f), f.name);
-      await runAudit({ file: f });
-      return;
-    }
+    if (S.batchRunning) { toast('批量审核中，请等待完成'); return; }
+    if (!window.SigQueue) { toast('此浏览器不支持离线队列，无法启动批处理'); return; }
+    if (LIVE.active) exitLiveMode();
 
     const anyPdf = files.some((f) => isPdfName(f.name));
-    S.batch = files.map((f) => ({
+    const uploadId = `up-${Date.now()}-${++S.uploadSeq}`;
+    const placeholders = files.map((f, i) => ({
+      id: `${uploadId}-f${i}`,
+      uploadId,
       file: f,
       name: f.name,
       url: isPdfName(f.name) ? '' : URL.createObjectURL(f),
@@ -1466,15 +1525,14 @@
       order_no: '',
       annotatedPreview: false,
     }));
+    S.batch = [...placeholders, ...S.batch];
     S.batchIndex = -1;
-    $('#batchCard').hidden = false;
-    renderBatch();
-    if (!window.SigQueue) {
-      toast('此浏览器不支持离线队列，无法启动批处理');
-      S.batch.forEach((b) => { b.status = 'error'; });
-      renderBatch();
-      return;
-    }
+    S.batchRunning = true;
+    S.activeUploadId = uploadId;
+    S.previewAnnotated = false;
+    renderWaiting();
+    startBatchProgress(0, files.length);
+    renderReceiptList();
     try {
       await window.SigQueue.enqueue({
         kind: 'job',
@@ -1482,17 +1540,20 @@
         options: {
           template: S.template,
           rectify: S.rectify,
-          // 图片批次用原始图做预览，不需要 annotated；含 PDF 时按页生成标注预览
+          // 图片批次用原始图做预览；含 PDF 时按页生成标注预览
           annotated: anyPdf,
           source: S.source,
+          uploadId,
         },
       });
-      toast(navigator.onLine ? '已提交后台批处理，完成后自动显示结果'
+      toast(navigator.onLine ? '已加入回单列表，批量审核中'
         : '网络不可用：已保存到离线队列，联网后自动补传');
     } catch (e) {
-      S.batch.forEach((b) => { b.status = 'error'; });
-      renderBatch();
-      toast('提交批处理失败：' + e.message);
+      S.batch.forEach((b) => { if (b.uploadId === uploadId) b.status = 'error'; });
+      finishUploadBatch();
+      renderWaiting();
+      renderReceiptList();
+      toast('提交批量审核失败：' + e.message);
     }
   }
 
@@ -1505,81 +1566,77 @@
         if (payload && payload.results) {
           applyQueuedJob(item, payload);
         } else if (payload && payload.verdict) {
-          // 摄像头/单张离线任务
-          const files = item.files || [];
-          const f = files[0];
-          const url = f && !isPdfName(f.name) && f.blob ? URL.createObjectURL(f.blob) : (payload.annotated || '');
-          S.previewAnnotated = false;
-          S.batch = [];
-          S.batchIndex = -1;
-          $('#batchCard').hidden = true;
-          if (url) setImage(url, payload.image && payload.image.name ? payload.image.name : 'upload');
-          renderPayload(payload);
-          toast('离线队列补传完成');
+          // 兼容旧版离线单张任务
+          applyQueuedJob(item, { results: [payload] });
         }
       } catch (e) {
         toast('离线结果渲染失败：' + e.message);
       }
     });
     window.SigQueue.onError((item, err) => {
-      toast('离线任务失败：' + (err.message || err));
+      const uploadId = item && item.options && item.options.uploadId;
+      if (uploadId) {
+        const active = uploadId === S.activeUploadId;
+        S.batch.forEach((b) => {
+          if (b.uploadId === uploadId) b.status = 'error';
+        });
+        if (active) {
+          finishUploadBatch();
+          renderWaiting();
+        }
+        renderReceiptList();
+      }
+      toast('批量审核失败：' + (err && err.message ? err.message : err));
     });
     window.addEventListener('sigqueue:progress', (e) => {
       const d = e.detail || {};
-      if (S.batch.some((b) => b.status === 'idle' || b.status === 'running') && d.total) {
-        $('#batchHint').textContent = d.status === 'running'
-          ? `后台处理中 ${d.processed}/${d.total}` : '后台排队中';
+      if (!S.batchRunning || !S.activeUploadId) return;
+      if (d.uploadId !== S.activeUploadId) return;
+      const total = Math.max(0, Number(d.total) || 0);
+      const processed = Math.max(0, Number(d.processed) || 0);
+      if (!total) return;
+      if (d.status === 'running') {
+        let changed = false;
+        S.batch.forEach((b) => {
+          if (b.uploadId === d.uploadId && b.status === 'idle') {
+            b.status = 'running';
+            changed = true;
+          }
+        });
+        if (changed) renderReceiptList();
       }
+      setBatchProgressUI(processed, total);
     });
     window.SigQueue.start();
   }
 
   function applyQueuedJob(item, state) {
-    const results = state.results || [];
+    const results = (state && state.results) || [];
+    const uploadId = (item && item.options && item.options.uploadId)
+      || `legacy-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const active = uploadId === S.activeUploadId;
     if (!results.length) {
+      if (active) {
+        finishUploadBatch();
+        renderWaiting();
+      }
       toast('离线任务没有返回结果');
       return;
     }
-    const files = item.files || [];
-    const urls = new Map();
-    for (const f of files) {
-      if (f && f.blob && !isPdfName(f.name)) urls.set(f.name, URL.createObjectURL(f.blob));
-    }
-    const items = results.map((p) => {
-      const name = (p.image && p.image.name) || '回单';
-      const raw = urls.get(name);
-      if (!raw) p._previewAnnotated = true;
-      return {
-        name,
-        url: raw || p.annotated || '',
-        payload: p,
-        status: p.verdict || 'manual',
-        order_no: String(p.order_no || (p.provenance && p.provenance.order_id) || '').trim(),
-        annotatedPreview: !raw,
-      };
+    const items = uploadItemsFromResults(item, results, uploadId);
+    S.batch.forEach((b) => {
+      if (b.uploadId === uploadId && b.url && b.url.startsWith('blob:')) {
+        URL.revokeObjectURL(b.url);
+      }
     });
-    const single = items.length === 1 && files.length === 1;
-    if (single) {
-      S.batch = [];
-      S.batchIndex = -1;
-      $('#batchCard').hidden = true;
-      S.previewAnnotated = items[0].annotatedPreview;
-      if (items[0].url) setImage(items[0].url, items[0].name);
-      renderPayload(items[0].payload);
-      toast('离线队列补传完成');
-      return;
-    }
-    S.batch = items;
+    S.batch = [...items, ...S.batch.filter((b) => b.uploadId !== uploadId)];
     S.batchIndex = 0;
-    $('#batchCard').hidden = false;
-    renderBatch();
-    const first = S.batch[0];
-    if (first) {
-      S.previewAnnotated = !!first.annotatedPreview;
-      if (first.url) setImage(first.url, first.name);
-      renderPayload(first.payload);
-    }
-    toast(`离线队列补传完成：${items.length} 页`);
+    S.previewAnnotated = !!items[0].annotatedPreview;
+    if (active) finishUploadBatch();
+    if (items[0].url) setImage(items[0].url, items[0].order_no || items[0].name || '回单');
+    renderPayload(items[0].payload);
+    renderReceiptList();
+    toast(items.length === 1 ? '审核完成' : `审核完成：${items.length} 页`);
   }
 
   function bind() {
@@ -1643,23 +1700,37 @@
     }
 
     const fileInput = $('#fileInput');
-    const dropzone = $('#dropzone');
+    const uploadBtn = $('#uploadBtn');
+    const clearListBtn = $('#clearListBtn');
+    const receiptCard = $('#receiptCard');
+    if (uploadBtn) {
+      uploadBtn.addEventListener('click', () => {
+        if (S.batchRunning) { toast('批量审核中，请等待完成'); return; }
+        if (LIVE.active) exitLiveMode();
+        fileInput.click();
+      });
+    }
+    if (clearListBtn) clearListBtn.addEventListener('click', clearReceiptList);
     fileInput.addEventListener('change', () => {
       if (fileInput.files.length) handleFiles(fileInput.files);
       fileInput.value = '';
     });
-
-    ['dragenter', 'dragover'].forEach((ev) => dropzone.addEventListener(ev, (e) => {
-      e.preventDefault();
-      dropzone.classList.add('dragover');
-    }));
-    ['dragleave', 'drop'].forEach((ev) => dropzone.addEventListener(ev, (e) => {
-      e.preventDefault();
-      dropzone.classList.remove('dragover');
-    }));
-    dropzone.addEventListener('drop', (e) => {
-      if (e.dataTransfer && e.dataTransfer.files.length) handleFiles(e.dataTransfer.files);
-    });
+    if (receiptCard) {
+      ['dragenter', 'dragover'].forEach((ev) => receiptCard.addEventListener(ev, (e) => {
+        if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files')) return;
+        e.preventDefault();
+        receiptCard.classList.add('is-dragging');
+      }));
+      receiptCard.addEventListener('dragleave', (e) => {
+        if (e.relatedTarget && receiptCard.contains(e.relatedTarget)) return;
+        receiptCard.classList.remove('is-dragging');
+      });
+      receiptCard.addEventListener('drop', (e) => {
+        e.preventDefault();
+        receiptCard.classList.remove('is-dragging');
+        if (e.dataTransfer && e.dataTransfer.files.length) handleFiles(e.dataTransfer.files);
+      });
+    }
 
     $('#toggleBoxes').addEventListener('click', (e) => {
       S.showBoxes = !S.showBoxes;
