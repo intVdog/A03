@@ -132,10 +132,10 @@ ocr:
   cache_size: 16
 
 database:
-  # 信息比对默认使用本地物流库（data/logistics_info.jsonl），无外部依赖；
-  # 如需切换 MySQL，把 backend 改成 mysql，并按 README 第 15 节导入。
+  # 物流信息比对使用项目内 MySQL 8.4（库 logistics / 表 logistics_info）。
+  # 启动方式见 README 第 15 节；如需无 MySQL 运行可改回 backend: local。
   enabled: true
-  backend: local
+  backend: mysql
   path: data/logistics_info.jsonl
   host: 127.0.0.1
   port: 3306

@@ -48,6 +48,9 @@ HOST=0.0.0.0 ./start.sh
 # 1) 激活环境（首次会自动检查依赖）
 source scripts/env.sh
 
+# 1b) 默认物流库为 MySQL：启动项目内 MySQL（首次初始化后常驻）
+./scripts/mysql_start.sh
+
 # 2) 单张审核（默认开启防伪码校验，无有效码 -> 不合格）
 python scripts/run_audit.py --input 回单.jpg
 # 只测检测/位置/质量时临时关闭防伪码
@@ -756,7 +759,7 @@ python scripts/run_audit.py --input 照片.jpg --registry outputs/print/ledger.j
 
 ### 10.1 页面内实时检测（推荐，零安装）
 
-1. 执行 `./start.sh`（或 `python app/webapp.py --port 7860`）；
+1. 先执行 `./scripts/mysql_start.sh` 启动项目 MySQL，再执行 `./start.sh`（或 `python app/webapp.py --port 7860`）；
 2. 打开 `http://127.0.0.1:7860`，点击顶栏「实时检测」，并按浏览器提示允许摄像头权限；
    再次点击顶栏「实时检测」退出实时模式；
 3. 实时检测固定为客户签收栏特写，请让签名栏和防伪码同时清晰入镜，不需要拍整张回单，
@@ -855,7 +858,8 @@ python scripts/camera_audit.py --source 0 --no-provenance
 ## 13. 采集端、批处理与离线队列优化
 
 - **统一前端/启动**：上传审核、实时检测、回单列表和离线队列都在 `index.html` 一个前端内，
-  顶栏「实时检测」在当前查看器内切换取景；根目录 `./start.sh` 启动 7860 主服务和 7861 手机信息查询服务。
+  顶栏「实时检测」在当前查看器内切换取景；默认配置使用 MySQL，先执行 `./scripts/mysql_start.sh`
+  启动项目内 MySQL，再执行 `./start.sh` 启动 7860 主服务和 7861 手机信息查询服务。
 - **拍照端预处理**：`capture.py` 自动定位有明显背景的纸张四边并做透视校正；对整页扫描件
   不误裁边。校正后的框、签名栏、二维码框通过逆单应矩阵映射回原图，叠加层坐标不变。
 - **现场质量提示**：空白、反光/高光、阴影/光照不均、对焦/清晰度；拍照直接给“靠近、避开反光、
@@ -937,31 +941,37 @@ ultralytics 8.4.239 + opencv 4.10.0 + numpy 1.26.4。
   不进入 `multisign` 输出、姓名 OCR、界面或决策。单签仍按客户签收展示。
 - **物流信息比对**：`info_match.py` 将单号/公司/时间/客户名与物流表比对，结果写入
   `info_match` 并参与最终判决；右侧新增“信息比对”卡片，逐字段展示识别值与库值。
-  默认已启用本地 JSONL 后端（`database.backend: local`，`data/logistics_info.jsonl`，
-  由仓库数据集 meta 生成），无需安装 MySQL；本地数据文件缺失或单号不存在会按未找到处理，
-  命令可随时补齐数据：
+  当前默认配置使用项目内 MySQL 8.4 物流库（`database.backend: mysql`，库 `logistics`、表
+  `logistics_info`，地址 `127.0.0.1:3306`，root / 密码 `123456`）。启动项目 MySQL：
 
 ```bash
-source scripts/env.sh
-# 从 meta 重新生成/合并本地物流库（不跑 OCR，快速）
-python tools/import_logistics_db.py
-# 对示例库等指定文件补跑日期 OCR
-python tools/import_logistics_db.py --ocr-dates --names ms_00001.jpg hwr_00001.jpg
-```
-
-- 批量任务现在也执行抬头 OCR、客户姓名 OCR 与信息比对，结果字段与单张审核一致；
-  后台批处理按图逐页运行。新建物流订单页在本地库模式下会把新订单同步进
-  `data/logistics_info.jsonl`（已存在的订单不覆盖）；客户名只来自签名 OCR，不从二维码补位。
-  如需 MySQL，安装 `pymysql` 并启动项目脚本，再切回 MySQL 后端：
-
-```bash
-python -m pip install pymysql
 source scripts/env.sh
 ./scripts/mysql_start.sh
-./scripts/mysql.sh -uroot -p123456 < database/schema.sql
-python tools/import_logistics_db.py --ocr-dates
-# 然后把 configs/default.yaml 的 database.backend 改为 mysql
+./scripts/mysql.sh -uroot -p123456 < database/schema.sql   # 首次初始化/重建表结构
 ```
+
+  如果已有旧表缺少地址列，执行一次：
+
+```sql
+USE logistics;
+ALTER TABLE logistics_info
+  ADD COLUMN sender_address VARCHAR(255) NOT NULL DEFAULT '' AFTER customer_name,
+  ADD COLUMN receiver_address VARCHAR(255) NOT NULL DEFAULT '' AFTER sender_address;
+```
+
+  可从仓库数据集 meta 重新导入/补齐记录（MySQL 模式默认会补跑缺失日期 OCR）：
+
+```bash
+python tools/import_logistics_db.py
+```
+
+  本地 JSONL 仍作为备用后端（`database.backend: local`，`data/logistics_info.jsonl`，
+  由仓库数据集 meta 生成），无需 MySQL；本地数据文件缺失或单号不存在会按未找到处理。
+
+- 批量任务现在也执行抬头 OCR、客户姓名 OCR 与信息比对，结果字段与单张审核一致；
+  后台批处理按图逐页运行。新建物流订单页在 MySQL 模式下会把新订单写入 `logistics_info`；
+  切回本地库时写入 `data/logistics_info.jsonl`（已存在的订单不覆盖）。客户名只来自签名 OCR，
+  不从二维码补位。
 
 - 单号/姓名 OCR 依赖 `rapidocr_onnxruntime`；未安装时服务仍可启动，只是关闭相应文字识别。
 - 示例库启动时不逐张跑 OCR，单号先取缓存/元数据，真正审核时再识别并缓存，避免拖慢启动。
@@ -981,7 +991,7 @@ python tools/import_logistics_db.py --ocr-dates
   写入版式，二维码贴在“防伪码”框内。
 - **页面结果**：显示订单摘要、校验码和二维码；提供“下载 PDF”“在新窗口预览”两个入口，
   页面不内嵌整张回单预览。
-- **物流库/登记表**：生成订单后写入物流库（本地 JSONL 或 MySQL）和签发登记表
+- **物流库/登记表**：生成订单后写入物流库（当前默认 MySQL `logistics_info`；可切换本地 JSONL）和签发登记表
   `provenance.registry`（默认 `data/issued/ledger.jsonl`），后续审核可按单号查询/比对，
   通过防伪校验的回单也可立即在审核端使用。
 - **二维码内容**（`SR2` 可读格式，示例）：

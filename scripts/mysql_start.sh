@@ -10,9 +10,17 @@ PIDFILE="$MYSQL_HOME/mysqld.pid"
 LOGFILE="$MYSQL_HOME/mysqld.log"
 export LD_LIBRARY_PATH="$MYSQL_HOME/lib:$MYSQL_BASE/lib:$MYSQL_BASE/lib/private:${LD_LIBRARY_PATH:-}"
 
-if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
-  echo "MySQL 已在运行，PID $(cat "$PIDFILE")"
+# 以 socket/TCP 实际存活为准，避免容器/命名空间里 PID 文件误判。
+if [ -S "$SOCK" ] && "$MYSQL_BASE/bin/mysqladmin" \
+    --socket="$SOCK" -uroot -p"${MYSQL_ROOT_PASSWORD:-123456}" ping >/dev/null 2>&1; then
+  echo "MySQL 已在运行，socket=$SOCK"
   exit 0
+fi
+if (exec 3<>/dev/tcp/127.0.0.1/"${MYSQL_PORT:-3306}") 2>/dev/null; then
+  exec 3>&-
+  echo "MySQL 端口 127.0.0.1:${MYSQL_PORT:-3306} 已被占用，但 socket 不可用：$SOCK" >&2
+  echo "请先执行 ./scripts/mysql_stop.sh 修复，再重新启动。" >&2
+  exit 1
 fi
 
 rm -f "$SOCK" "$SOCK.lock" "$PIDFILE"

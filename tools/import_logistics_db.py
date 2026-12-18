@@ -1,8 +1,8 @@
 """把回单数据集导入物流信息库。
 
 默认按 configs/default.yaml 的 database.backend 写入：
-  * local：data/logistics_info.jsonl（无外部依赖，默认）；
-  * mysql：logistics_info 表（需要 pymysql 和 MySQL）。
+  * mysql：logistics_info 表（当前默认；需要 pymysql 和 MySQL）；
+  * local：data/logistics_info.jsonl（无外部依赖的备用后端）。
 公司、单号、客户名优先取 meta.jsonl；日期可在元数据里取，缺失时按需 OCR。
 """
 from __future__ import annotations
@@ -215,6 +215,12 @@ def main() -> int:
     )
     try:
         with connection.cursor() as cursor:
+            # 数据集里存在零月日期（如 2024-00-12）；导入时保持原值，
+            # 避免 MySQL 严格模式把这一行拒掉。仅影响当前导入连接。
+            cursor.execute(
+                "SET SESSION sql_mode = "
+                "'ONLY_FULL_GROUP_BY,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION'"
+            )
             cursor.executemany(
                 f"INSERT INTO `{table}` "
                 "(company, order_no, order_time, driver_name, customer_name, "
