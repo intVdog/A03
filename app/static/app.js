@@ -3,7 +3,6 @@
 
   const $ = (sel, root = document) => root.querySelector(sel);
   const S = {
-    samples: [],
     payload: null,
     batch: [],
     batchIndex: -1,
@@ -130,17 +129,6 @@
     } catch {}
   }
 
-  async function loadSamples() {
-    try {
-      const r = await fetch('/api/samples');
-      const j = await r.json();
-      S.samples = j.samples || [];
-      renderReceiptList();
-    } catch (e) {
-      $('#sampleGrid').textContent = '回单加载失败';
-    }
-  }
-
   function uploadRowLabel(item) {
     if (item.order_no) return item.order_no;
     if (item.name) return item.name;
@@ -158,21 +146,21 @@
     if (dz) dz.classList.toggle('is-disabled', !!S.batchRunning);
     const clear = $('#clearListBtn');
     if (clear) {
-      const empty = !S.batch.length && !S.samples.length;
+      const empty = !S.batch.length;
       clear.disabled = !!S.batchRunning || empty;
     }
   }
 
   function renderReceiptList() {
-    const grid = $('#sampleGrid');
+    const grid = $('#receiptGrid');
     grid.innerHTML = '';
-    const total = S.batch.length + S.samples.length;
-    $('#sampleCount').textContent = total ? `${total} 张` : '';
+    const total = S.batch.length;
+    $('#receiptCount').textContent = total ? `${total} 张` : '';
     S.batch.forEach((item, i) => {
       const status = item.status || 'idle';
       const row = document.createElement('button');
       row.type = 'button';
-      row.className = 'sample-chip upload-chip' + (i === S.batchIndex ? ' is-active' : '');
+      row.className = 'receipt-chip upload-chip' + (i === S.batchIndex ? ' is-active' : '');
       const marker = document.createElement('span');
       marker.className = 's-index upload';
       marker.textContent = '↑';
@@ -197,22 +185,6 @@
       });
       grid.appendChild(row);
     });
-    S.samples.forEach((s, i) => {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'sample-chip';
-      const cls = s.gt && s.gt.verdict === 'pass' ? 'pass' : 'fail';
-      const idx = document.createElement('span');
-      idx.className = 's-index ' + cls;
-      idx.textContent = String(i + 1).padStart(2, '0');
-      const name = document.createElement('span');
-      name.className = 's-name';
-      name.textContent = s.order_no || '未识别单号';
-      name.title = name.textContent;
-      btn.append(idx, name);
-      btn.addEventListener('click', () => auditSample(s));
-      grid.appendChild(btn);
-    });
     if (!total) {
       const empty = document.createElement('div');
       empty.className = 'receipt-empty';
@@ -223,44 +195,8 @@
     alignColumns();
   }
 
-  async function auditSample(s) {
-    if (S.batchRunning) { toast('批量审核中，请等待完成'); return; }
-    if (LIVE.active) exitLiveMode();
-    S.previewAnnotated = false;
-    S.batchIndex = -1;
-    renderReceiptList();
-    setImage('/sample/' + encodeURIComponent(s.name), s.order_no || s.name);
-    await runAudit({ sample: s.name });
-  }
-
   function showLoading(on) {
     $('#loadingMask').hidden = !on;
-  }
-
-  async function auditApi(options) {
-    const res = await fetch('/api/audit', options);
-    const p = await res.json();
-    if (!res.ok || p.error) throw new Error(p.error || `HTTP ${res.status}`);
-    return p;
-  }
-
-  function postJson(body) {
-    return auditApi({
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-  }
-
-  async function runAudit(body) {
-    showLoading(true);
-    try {
-      const p = await postJson({ template: S.template, ...body });
-      renderPayload(p);
-    } catch (e) {
-      toast('审核失败：' + e.message);
-      showLoading(false);
-    }
   }
 
   function setImage(url, name) {
@@ -278,8 +214,8 @@
     $('#canvasWrap').hidden = true;
   }
 
-  function alignSampleList() {
-    const grid = $('#sampleGrid');
+  function alignReceiptList() {
+    const grid = $('#receiptGrid');
     const viewer = $('#viewer');
     if (!grid || !viewer) return;
     if (window.matchMedia('(max-width: 1100px)').matches) {
@@ -303,7 +239,7 @@
   }
 
   function alignColumns() {
-    alignSampleList();
+    alignReceiptList();
     alignRightColumn();
   }
 
@@ -431,7 +367,6 @@
     });
     S.batch = [];
     S.batchIndex = -1;
-    S.samples = [];
     S.payload = null;
     S.previewAnnotated = false;
     $('#canvasWrap').hidden = true;
@@ -1571,18 +1506,11 @@
     if ('ResizeObserver' in window) new ResizeObserver(alignColumns).observe($('.viewer-card'));
     alignColumns();
     await loadTemplates();
-    await loadSamples();
     if (window.__PRESET__) {
       const preset = window.__PRESET__;
       if (preset.image_url) setImage(preset.image_url, (preset.payload && preset.payload.order_no) || '识别中…');
       if (preset.payload) renderPayload(preset.payload);
       return;
-    }
-    // 深链：?sample=xxx 打开即审核该示例（便于演示/分享）
-    const qs = new URLSearchParams(location.search).get('sample');
-    if (qs) {
-      const hit = S.samples.find((s) => s.name === qs);
-      if (hit) await auditSample(hit);
     }
   }
 

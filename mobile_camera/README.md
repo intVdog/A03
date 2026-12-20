@@ -1,16 +1,16 @@
 # 物流回单检测
 
-Android WebView 外壳 + 手机端本地推理的检测相机。构建产物在项目根目录：
+Android WebView 外壳 + 手机端本地推理的检测相机。构建产物在项目 `dist` 目录：
 
-- `receipt_camera.apk`（应用名：物流回单检测，package：`com.qunikin.receiptcamera`；当前约 42MB，含模型和 WASM 推理引擎；2.0.7）
+- `dist/receipt_camera.apk`（应用名：物流回单检测，package：`com.qunikin.receiptcamera`；当前约 42MB，含模型和 WASM 推理引擎；2.0.7）
 
 APK 内含检测模型和推理引擎，流程一至流程四正常情况下在手机端完成；YOLO 漏检或姓名识别失败时调用 Qwen3-VL-Plus 云端兜底。流程五从服务端 `7861` 拉取物流记录，字段核对仍在手机端完成。
 
 ## 真机预览
 
-![新版二维码订单识别信息](../docs/ui-apk-new-order.png)
+![新版二维码订单识别信息](screenshot.png)
 
-![设置页](../docs/ui-apk-settings.png)
+![设置页](screenshot-settings.png)
 
 ## 功能
 
@@ -102,7 +102,7 @@ HOST=0.0.0.0 ./start.sh
 ./mobile_camera/build.sh
 ```
 
-脚本会重新编译资源、Java、DEX、签名，输出到项目根目录 `receipt_camera.apk`。如果换机器，请把 `JAVA_HOME` 指向 JDK 17、`ANDROID_SDK_ROOT` 指向含 `platforms/android-34` 与 `build-tools/34.0.0` 的 SDK。
+脚本会重新编译资源、Java、DEX、签名，输出到项目 `dist/receipt_camera.apk`。如果换机器，请把 `JAVA_HOME` 指向 JDK 17、`ANDROID_SDK_ROOT` 指向含 `platforms/android-34` 与 `build-tools/34.0.0` 的 SDK。
 
 `debug.keystore` 用于本地签名；升级安装时请保留它，否则 Android 会视为不同签名的应用。
 

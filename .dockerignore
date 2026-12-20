@@ -1,0 +1,27 @@
+# 只把服务端运行需要的文件送入 Docker build context
+*
+!Dockerfile
+!.dockerignore
+!app/
+!app/**
+!src/
+!src/**
+!configs/
+!configs/**
+!database/
+!database/**
+!tools/
+!tools/make_print_pair.py
+!tools/gen_synthetic_receipts.py
+!weights/
+!weights/signature_yolo_best.onnx
+!weights/quality_mobilenetv3s.onnx
+!weights/quality_mobilenetv3s.json
+!docker/
+!docker/**
+!requirements-docker.txt
+
+**/__pycache__
+**/*.pyc
+__pycache__
+*.pyc

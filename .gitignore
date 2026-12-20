@@ -1,6 +1,10 @@
 # 本地运行环境（用 scripts/setup_env.sh + environment.yml 重建）
 env/
 
+# 本地构建产物与归档目录（不提交到仓库）
+dist/
+BAK/
+
 # 公开源数据集（用 tools/fetch_datasets.py 下载；构建好的数据集在 data/ 下）
 data/raw/
 

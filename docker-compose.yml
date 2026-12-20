@@ -1,0 +1,18 @@
+services:
+  app:
+    build: .
+    image: sigaudit-server:latest
+    container_name: sigaudit-server
+    ports:
+      - "7860:7860"
+      - "7861:7861"
+    environment:
+      MYSQL_ROOT_PASSWORD: "123456"
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - issued_data:/app/data
+    restart: unless-stopped
+
+volumes:
+  mysql_data:
+  issued_data:

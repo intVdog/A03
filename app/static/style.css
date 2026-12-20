@@ -263,7 +263,7 @@ html[data-theme="dark"] .icon-moon { display: none; }
 .receipt-head-actions .clear-btn:hover:not(:disabled) { color: var(--fail); border-color: var(--fail); background: var(--fail-soft); }
 .receipt-empty { padding: 26px 8px; text-align: center; color: var(--text-faint); font-size: 12px; line-height: 1.7; }
 
-.sample-grid {
+.receipt-grid {
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -273,7 +273,7 @@ html[data-theme="dark"] .icon-moon { display: none; }
   padding-right: 2px;
 }
 
-.sample-chip {
+.receipt-chip {
   display: flex;
   align-items: center;
   gap: 9px;
@@ -289,11 +289,11 @@ html[data-theme="dark"] .icon-moon { display: none; }
   flex: none;
   min-width: 0;
 }
-.sample-chip:hover { border-color: var(--accent); transform: translateY(-1px); background: var(--accent-soft); }
-.sample-chip.is-active { border-color: var(--accent); background: var(--accent-soft); }
-.sample-chip.upload-chip { border-color: var(--border-strong); }
-.sample-chip.upload-chip .s-index.upload { color: var(--accent); background: var(--accent-soft); border-color: transparent; }
-.sample-chip .s-index {
+.receipt-chip:hover { border-color: var(--accent); transform: translateY(-1px); background: var(--accent-soft); }
+.receipt-chip.is-active { border-color: var(--accent); background: var(--accent-soft); }
+.receipt-chip.upload-chip { border-color: var(--border-strong); }
+.receipt-chip.upload-chip .s-index.upload { color: var(--accent); background: var(--accent-soft); border-color: transparent; }
+.receipt-chip .s-index {
   width: 26px;
   height: 26px;
   flex: none;
@@ -307,9 +307,9 @@ html[data-theme="dark"] .icon-moon { display: none; }
   font-size: 10px;
   font-variant-numeric: tabular-nums;
 }
-.sample-chip .s-index.pass { color: var(--pass); background: var(--pass-soft); border-color: transparent; }
-.sample-chip .s-index.fail { color: var(--fail); background: var(--fail-soft); border-color: transparent; }
-.sample-chip .s-name { flex: 1; min-width: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.receipt-chip .s-index.pass { color: var(--pass); background: var(--pass-soft); border-color: transparent; }
+.receipt-chip .s-index.fail { color: var(--fail); background: var(--fail-soft); border-color: transparent; }
+.receipt-chip .s-name { flex: 1; min-width: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .badge {
   font-size: 10.5px; font-weight: 600; padding: 2px 7px; border-radius: 999px;

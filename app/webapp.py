@@ -1,7 +1,7 @@
 """回单签名审核 Web 服务（标准库 http.server）。
 
 前端在 `app/static/`（index.html / style.css / app.js），后端负责静态资源、
-示例库、推理接口与单号识别。权重启动时加载一次常驻内存，符合批量审核的部署形态。
+推理接口与单号识别。权重启动时加载一次常驻内存，符合批量审核的部署形态。
 
 用法:
     python app/webapp.py --config configs/default.yaml --port 7860
@@ -14,11 +14,8 @@
     GET  /logistics             查询物流信息页面
     GET  /static/<file>         静态资源
     GET  /api/health            模型与流水线状态
-    GET  /api/samples           示例回单列表（带真值、单号）
-    GET  /sample/<name>         示例回单图片
     POST /api/audit             审核一张图（可带 rectify/source/template/position）
          multipart: file=<图片>           （上传）
-         application/json: {"sample": "syn_00010.jpg"}  （示例库）
     POST /api/precheck          摄像头低分辨率预检（边缘/质量/二维码/低置信门控）
     POST /api/camera/frame      摄像头滚动窗口：每提交 1 帧，返回最近连续 3 帧的综合结果
     POST /api/audit_consensus   一次性提交 2~4 帧做综合（批处理/离线补传/调试）
@@ -40,7 +37,6 @@ import hashlib
 import json
 import mimetypes
 import queue
-import random
 import re
 import sys
 import threading
@@ -79,15 +75,6 @@ from sigaudit.sign_text import SignatureTextRecognizer  # noqa: E402
 from sigaudit.utils import annotate  # noqa: E402
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
-# 示例库：合成回单（中文版式）+ 中英文手写签名回单（均为带真值的评测集）
-SAMPLE_DIR = ROOT / "data" / "synthetic" / "images"
-META_PATH = ROOT / "data" / "synthetic" / "meta.jsonl"
-SAMPLE_ROOTS = [
-    (ROOT / "data" / "synthetic", ROOT / "data" / "synthetic" / "images"),
-    (ROOT / "data" / "handwriting_eval", ROOT / "data" / "handwriting_eval" / "images"),
-    (ROOT / "data" / "issued", ROOT / "data" / "issued" / "images"),
-    (ROOT / "data" / "pass", ROOT / "data" / "pass" / "images"),
-]
 MAX_UPLOAD = 25 * 1024 * 1024
 MAX_JOB_UPLOAD = 300 * 1024 * 1024
 MAX_FRAME_UPLOAD = 80 * 1024 * 1024
@@ -98,20 +85,13 @@ JOB_MAX_PAGES = 250
 
 PIPE: SignatureAuditPipeline | None = None
 CFG: PipelineConfig | None = None
-SAMPLES: list[dict] = []
-META: dict[str, dict] = {}
-SAMPLE_PATHS: dict[str, Path] = {}
 LOCK = threading.Lock()
-ORDER_CACHE_PATH = ROOT / "data" / "order_no_cache.json"
-SAMPLE_FIELD_CACHE_PATH = ROOT / "data" / "sample_fields_cache.json"
-ORDER_CACHE: dict[str, str] = {}
 ORDER_RECOGNIZER: OrderNoRecognizer | None = None
 ORDER_LOCK = threading.Lock()
 ORDER_CREATE_LOCK = threading.Lock()
 GENERATOR_LOCK = threading.Lock()
 SIGN_TEXT_RECOGNIZER: SignatureTextRecognizer | None = None
 QWEN_OCR: QwenOCR | None = None
-RECEIPT_FIELD_CACHE: dict[str, dict] = {}
 OCR_AVAILABLE = importlib.util.find_spec("rapidocr_onnxruntime") is not None
 
 # ---------------------------------------------------------------- 批处理任务队列
@@ -319,45 +299,6 @@ def append_camera_frame(sid: str, result: "AuditResult") -> list["AuditResult"]:
         return list(frames)
 
 
-# ---------------------------------------------------------------- 元数据 / 真值
-def load_meta() -> dict[str, dict]:
-    out: dict[str, dict] = {}
-    for root, _img_dir in SAMPLE_ROOTS:
-        meta_path = root / "meta.jsonl"
-        if not meta_path.exists():
-            continue
-        for line in meta_path.read_text(encoding="utf-8").splitlines():
-            if line.strip():
-                m = json.loads(line)
-                out[m["file"]] = m
-    return out
-
-
-def _order_cache_key(path: Path) -> str:
-    return f"{path.name}:{path.stat().st_size}"
-
-
-def load_order_cache() -> None:
-    global ORDER_CACHE
-    try:
-        data = json.loads(ORDER_CACHE_PATH.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            ORDER_CACHE = {str(k): str(v) for k, v in data.items() if v}
-    except Exception:  # noqa: BLE001
-        ORDER_CACHE = {}
-
-
-def save_order_cache() -> None:
-    try:
-        ORDER_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        ORDER_CACHE_PATH.write_text(
-            json.dumps(ORDER_CACHE, ensure_ascii=False, indent=2, sort_keys=True),
-            encoding="utf-8",
-        )
-    except Exception:  # noqa: BLE001
-        pass
-
-
 def _qwen_ocr() -> QwenOCR | None:
     global QWEN_OCR
     if QWEN_OCR is None and CFG is not None:
@@ -429,41 +370,6 @@ def recognize_receipt_fields(image: np.ndarray | None, *, allow_qwen: bool = Tru
         return local
     print("[webapp] PP-OCRv4 抬头字段缺失，回退 Qwen3-VL-Plus", flush=True)
     return _merge_header_fallback(local, fields)
-
-
-def load_sample_field_cache() -> None:
-    """加载示例库抬头 OCR 缓存；仅接受图片内容哈希一致的条目。"""
-    try:
-        data = json.loads(SAMPLE_FIELD_CACHE_PATH.read_text(encoding="utf-8"))
-        entries = data.get("fields", {}) if isinstance(data, dict) else {}
-        if not isinstance(entries, dict):
-            return
-        for name, item in entries.items():
-            p = SAMPLE_PATHS.get(name)
-            if p is None or not isinstance(item, dict):
-                continue
-            try:
-                digest = hashlib.sha1(p.read_bytes()).hexdigest()
-            except OSError:
-                continue
-            if str(item.get("sha1") or "") != digest:
-                continue
-            fields = {k: str(item.get(k) or "") for k in ("order_no", "company", "order_time")}
-            if fields["order_no"]:
-                RECEIPT_FIELD_CACHE[name] = fields
-    except Exception:  # noqa: BLE001
-        pass
-
-
-def sample_receipt_fields(name: str, image: np.ndarray | None) -> dict[str, str]:
-    cached = RECEIPT_FIELD_CACHE.get(name)
-    if cached is not None and _header_fields_complete(cached):
-        return dict(cached)
-    fields = recognize_receipt_fields(image)
-    if not fields.get("order_no"):
-        fields["order_no"] = sample_order_no(name)
-    RECEIPT_FIELD_CACHE[name] = dict(fields)
-    return fields
 
 
 def _sign_text_recognizer() -> SignatureTextRecognizer:
@@ -654,166 +560,6 @@ def _info_match_fallback(image: np.ndarray, res, header_fields: dict[str, str],
     return header_fields, sign_text, info
 
 
-def sample_order_no(name: str) -> str:
-    path = SAMPLE_PATHS.get(name)
-    if path is None:
-        return ""
-    key = _order_cache_key(path)
-    if key in ORDER_CACHE:
-        return ORDER_CACHE[key]
-    value = ""
-    if OCR_AVAILABLE:
-        try:
-            image = cv2.imdecode(np.frombuffer(path.read_bytes(), dtype=np.uint8), cv2.IMREAD_COLOR)
-        except Exception:  # noqa: BLE001
-            image = None
-        value = recognize_order_no(image)
-    if not value:
-        value = str(META.get(name, {}).get("order_no") or "")
-    ORDER_CACHE[key] = value
-    return value
-
-
-def gt_of(m: dict) -> dict:
-    """把合成数据的真值折算成"应得结论"（用于前端展示真值 vs 预测）。"""
-    script = m.get("script")
-    prefix = {"cn": "中文", "en": "英文"}.get(script, "")
-    if m.get("issued"):
-        prefix = "已签发·" + prefix
-    slots = m.get("slots") or []
-    if slots:
-        # 只审核客户签收；司机栏位和栏外额外签名不参与。
-        active_slots = [s for s in slots
-                        if str(s.get("role") or "signature") in ("customer", "signature")]
-        signed = [s for s in active_slots if s.get("signed")]
-        if not signed:
-            return {"verdict": "reject", "label": prefix + "未签名", "reasons": ["no_signature"]}
-        reasons: list[str] = []
-        for slot in active_slots:
-            role = str(slot.get("role") or "signature")
-            if slot.get("required") and not slot.get("signed"):
-                reasons.append(f"missing_signature_{role}")
-            if slot.get("signed"):
-                if slot.get("clarity") == "blur":
-                    reasons.append(f"blur_{role}")
-                if slot.get("completeness") == "broken":
-                    reasons.append(f"broken_{role}")
-        if reasons:
-            return {"verdict": "reject", "label": prefix + "不合格", "reasons": reasons}
-        return {"verdict": "pass", "label": prefix + "合格", "reasons": []}
-    if not m.get("has_signature"):
-        return {"verdict": "reject", "label": prefix + "未签名", "reasons": ["no_signature"]}
-    if m.get("position") == "out_slot":
-        return {"verdict": "reject", "label": prefix + "位置异常", "reasons": ["position"]}
-    if m.get("clarity") == "blur":
-        return {"verdict": "reject", "label": prefix + "模糊", "reasons": ["blur"]}
-    if m.get("completeness") == "broken":
-        return {"verdict": "reject", "label": prefix + "断裂", "reasons": ["broken"]}
-    return {"verdict": "pass", "label": prefix + "合格", "reasons": []}
-
-
-def expected_gt(m: dict) -> dict:
-    """按当前防伪策略展示示例的"应得结论"：无有效防伪码应判不合格。"""
-    gt = gt_of(m)
-    try:
-        require = bool(CFG.decision.require_provenance)
-    except Exception:  # noqa: BLE001
-        require = False
-    if require and not m.get("issued"):
-        label = gt["label"] + "·无防伪码（应拒）"
-        reasons = list(gt.get("reasons") or []) + ["no_provenance"]
-        return {"verdict": "reject", "label": label, "reasons": reasons}
-    return gt
-
-
-def test_split_files() -> list[str]:
-    """复现 prepare_dataset.py 的划分，取测试集（未参与训练）用于示例。"""
-    files = sorted(p.name for p in SAMPLE_DIR.glob("*.jpg"))
-    if not files:
-        return []
-    rng = random.Random(42)
-    rng.shuffle(files)
-    return files[: int(len(files) * 0.15)]
-
-
-def _curate_other_samples(limit: int = 20) -> list[dict]:
-    """按类别配额挑选其他数据集示例（非 pass）。"""
-    quota = OrderedDict([("合格", 3), ("模糊", 2), ("断裂", 2), ("位置异常", 2), ("未签名", 2)])
-    pool = [f for f in test_split_files() if f in META] or sorted(META)
-    picked: list[dict] = []
-    counts = {k: 0 for k in quota}
-    for f in pool:
-        gt = gt_of(META[f])
-        label = gt["label"]
-        if label in counts and counts[label] < quota[label]:
-            counts[label] += 1
-            picked.append({"name": f, "url": f"/sample/{f}", "gt": expected_gt(META[f])})
-            if len(picked) >= limit:
-                break
-    if len(picked) < limit:  # 配额没凑满就补任意样本
-        have = {p["name"] for p in picked}
-        for f in pool:
-            if f in have:
-                continue
-            picked.append({"name": f, "url": f"/sample/{f}", "gt": expected_gt(META[f])})
-            if len(picked) >= limit:
-                break
-
-    # 已签发（带防伪码）示例
-    issued_n = 0
-    for f in sorted(META):
-        if issued_n >= 2:
-            break
-        if not f.endswith("_issued.jpg"):
-            continue
-        gt = gt_of(META[f])
-        picked.append({"name": f, "url": f"/sample/{f}", "gt": expected_gt(META[f])})
-        issued_n += 1
-
-    # 再补中英文手写签名示例（每个文种 + 清晰/模糊/断裂各取一些）
-    hw_quota = OrderedDict([("中文合格", 2), ("中文模糊", 1), ("中文断裂", 1),
-                            ("英文合格", 2), ("英文模糊", 1), ("英文断裂", 1)])
-    hw_counts = {k: 0 for k in hw_quota}
-    for f in sorted(META):
-        if not f.startswith("hwr_"):
-            continue
-        gt = gt_of(META[f])
-        label = gt["label"]
-        if label in hw_counts and hw_counts[label] < hw_quota[label]:
-            hw_counts[label] += 1
-            picked.append({"name": f, "url": f"/sample/{f}", "gt": expected_gt(META[f])})
-    return picked
-
-
-def curate_samples(limit: int = 40) -> list[dict]:
-    """50% 来自 pass（带防伪码双签集），50% 来自其他数据集。"""
-    half = limit // 2
-    pass_pool = [
-        f for f in sorted(META)
-        if f.startswith("ms_") and f in SAMPLE_PATHS
-    ]
-    rng = random.Random(2026)
-    rng.shuffle(pass_pool)
-    pass_names = sorted(
-        pass_pool[:half],
-        key=lambda f: (int(META[f].get("id", 0)), f),
-    )
-    pass_items = [
-        {"name": f, "url": f"/sample/{f}", "gt": expected_gt(META[f])}
-        for f in pass_names
-    ]
-    other_target = limit - half
-    other_items = _curate_other_samples(limit=max(0, other_target - 10))[: max(0, other_target)]
-
-    picked: list[dict] = []
-    for i in range(max(len(pass_items), len(other_items))):
-        if i < len(pass_items):
-            picked.append(pass_items[i])
-        if i < len(other_items):
-            picked.append(other_items[i])
-    return picked[:limit]
-
-
 # ---------------------------------------------------------------- 载荷组装
 def _r(v, nd: int = 4) -> float:
     try:
@@ -822,8 +568,8 @@ def _r(v, nd: int = 4) -> float:
         return 0.0
 
 
-def build_payload(res, img: np.ndarray, *, name: str, image_url: str | None = None,
-                  gt: dict | None = None, with_annotated: bool = True,
+def build_payload(res, img: np.ndarray, *, name: str,
+                  with_annotated: bool = True,
                   source: str | None = None,
                   order_no: str = "", company: str = "", order_time: str = "") -> dict:
     s1, s2, s3 = res.stage1, res.stage2, res.stage3
@@ -968,7 +714,7 @@ def build_payload(res, img: np.ndarray, *, name: str, image_url: str | None = No
             "enhanced": bool(s1.enhanced),
             "calibrated": bool(s1.best and s1.best.raw_score is not None),
         },
-        "image": {"name": name, "width": w, "height": h, "url": image_url},
+        "image": {"name": name, "width": w, "height": h},
         "order_no": order_no,
         "company": company,
         "order_time": order_time,
@@ -985,7 +731,6 @@ def build_payload(res, img: np.ndarray, *, name: str, image_url: str | None = No
         "consensus": res.consensus,
         "source": source or "",
         "annotated": annotated,
-        "gt": gt,
         "summary": row,
     }
     return payload
@@ -1205,12 +950,8 @@ class Handler(BaseHTTPRequestHandler):
                     "grader": PIPE.grader.backend if PIPE else "",
                     "sahi": str(CFG.detector.use_sahi) if CFG else "",
                     "enhance": CFG.enhance.mode if CFG else "",
-                    "samples": len(SAMPLES),
                     "jobs": len(JOBS),
                 })
-                return
-            if path == "/api/samples":
-                self._json({"samples": SAMPLES})
                 return
             if path == "/api/templates":
                 names = ["auto"]
@@ -1219,14 +960,6 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:  # noqa: BLE001
                     pass
                 self._json({"templates": names, "default": (CFG.position.template if CFG else None)})
-                return
-            if path.startswith("/sample/"):
-                name = Path(unquote(path[len("/sample/"):])).name
-                target = SAMPLE_PATHS.get(name)
-                if target is None:
-                    self._err("sample not found", 404)
-                    return
-                self._send_file(target, cache=True)
                 return
             if path.startswith("/api/jobs/"):
                 job_id = path[len("/api/jobs/"):].strip("/")
@@ -1418,79 +1151,31 @@ class Handler(BaseHTTPRequestHandler):
 
     def _post_audit(self) -> None:
         ctype = self.headers.get("Content-Type", "")
-        image = None
-        image_name = "upload"
-        sample_name = None
-        gt = None
-        meta_template = None
-        with_order_no = True
-        with_names = True
-        with_info = True
-        opts = {"template": None, "position": None, "rectify": False,
-                "source": "", "annotated": True, "closeup": False}
-        if ctype.startswith("application/json"):
-            body = self._read_json()
-            opts.update(self._req_options(body))
-            with_order_no = self._flag(body.get("order_no"), True)
-            with_names = self._flag(body.get("names"), True)
-            with_info = self._flag(body.get("info"), True)
-            sample_name = body.get("sample")
-            if not sample_name:
-                raise BadRequest("请求缺少 file 或 sample 字段")
-            if sample_name not in SAMPLE_PATHS:
-                raise NotFound("sample 不存在")
-            data = SAMPLE_PATHS[sample_name].read_bytes()
-            image_name = sample_name
-            gt = expected_gt(META[sample_name])
-            meta_template = META[sample_name].get("template")
-        elif ctype.startswith("multipart/form-data"):
-            form = self._form(MAX_UPLOAD)
-            opts.update(self._req_options(form))
-            with_order_no = self._flag(form.getvalue("order_no"), True)
-            with_names = self._flag(form.getvalue("names"), True)
-            with_info = self._flag(form.getvalue("info"), True)
-            up = self._form_upload(form, "file")
-            if up is None:
-                raise BadRequest("缺少 file 字段")
-            image_name, data = up
-            if is_pdf(image_name):
-                raise BadRequest("单张接口不支持 PDF；多页 PDF 请用批量入口 /api/jobs")
-        elif ctype.startswith("application/x-www-form-urlencoded"):
-            length = int(self.headers.get("Content-Length", "0") or 0)
-            form = parse_qs(self.rfile.read(length).decode("utf-8", "ignore"))
-            flat = {k: v[0] for k, v in form.items() if v}
-            opts.update(self._req_options(flat))
-            with_order_no = self._flag(flat.get("order_no"), True)
-            with_names = self._flag(flat.get("names"), True)
-            with_info = self._flag(flat.get("info"), True)
-            sample_name = flat.get("sample")
-            if not sample_name or sample_name not in SAMPLE_PATHS:
-                raise NotFound("sample 不存在")
-            data = SAMPLE_PATHS[sample_name].read_bytes()
-            image_name = sample_name
-            gt = expected_gt(META[sample_name])
-            meta_template = META[sample_name].get("template")
-        else:
-            raise BadRequest("不支持的 Content-Type")
-
-        if image is None:
-            image = self._img(data)
+        if not ctype.startswith("multipart/form-data"):
+            raise BadRequest("请使用 multipart/form-data 上传文件")
+        form = self._form(MAX_UPLOAD)
+        opts = self._req_options(form)
+        with_order_no = self._flag(form.getvalue("order_no"), True)
+        with_names = self._flag(form.getvalue("names"), True)
+        with_info = self._flag(form.getvalue("info"), True)
+        up = self._form_upload(form, "file")
+        if up is None:
+            raise BadRequest("缺少 file 字段")
+        image_name, data = up
+        if is_pdf(image_name):
+            raise BadRequest("单张接口不支持 PDF；多页 PDF 请用批量入口 /api/jobs")
+        image = self._img(data)
         if PIPE is None or CFG is None:
             raise ServiceUnavailable("模型尚未加载")
-        template = opts.get("template") or meta_template
+        template = opts.get("template")
         position_method = opts.get("position")
         header_fields = {"order_no": "", "company": "", "order_time": ""}
         # 先识别抬头单号，并先过物流库门禁，再做签名检测/质量分级。
         if with_order_no:
             try:
-                header_fields = (
-                    sample_receipt_fields(sample_name, image)
-                    if sample_name else recognize_receipt_fields(image)
-                )
+                header_fields = recognize_receipt_fields(image)
             except Exception:  # noqa: BLE001
                 header_fields = {"order_no": "", "company": "", "order_time": ""}
-        if not with_order_no and sample_name:
-            header_fields["order_no"] = sample_order_no(sample_name)
         header_holder = {"fields": dict(header_fields)}
         order_guard = None
         if with_info and with_order_no and CFG.database.enabled:
@@ -1531,7 +1216,7 @@ class Handler(BaseHTTPRequestHandler):
         res.info_match = info
 
         payload = build_payload(
-            res, image, name=image_name, gt=gt,
+            res, image, name=image_name,
             with_annotated=opts["annotated"], source=opts.get("source"),
             order_no=header_fields.get("order_no", ""),
             company=header_fields.get("company", ""),
@@ -1569,9 +1254,14 @@ class Handler(BaseHTTPRequestHandler):
         sid = str(form.getvalue("session") or "").strip()[:128] or uuid.uuid4().hex
         hint = self._hint_box(form.getvalue("hint"))
         enhance_mode = Handler._enhance_mode(form.getvalue("enhance"))
+        use_info = self._flag(form.getvalue("info"), False)
+        order_guard = None
+        order_holder = {"fields": {"order_no": "", "company": "", "order_time": ""}}
+        if use_info and CFG is not None and CFG.database.enabled:
+            order_guard, order_holder = _make_order_guard(order_holder["fields"])
         with LOCK:
             res = PIPE.run(image, image_name=image_name, closeup=True, hint_box=hint,
-                           enhance_mode=enhance_mode)
+                           enhance_mode=enhance_mode, order_guard=order_guard)
         frames = append_camera_frame(sid, res)
         if len(frames) < CAMERA_WINDOW:
             self._json({"session_id": sid, "sampling": True,
@@ -1579,28 +1269,42 @@ class Handler(BaseHTTPRequestHandler):
             return
         best = combine_frames(frames)
         order_no = company = order_time = ""
-        if self._flag(form.getvalue("info"), False):
-            # 主页内嵌实时监测需要右侧识别信息和信息比对：QR 提供时间/公司/单号，
+        if use_info:
+            # 实时检测与单张审核共用单号有效性门禁；QR 提供时间/公司/单号，
             # 客户名只允许文字识别，不做二维码补位。
-            header_fields = _merge_qr_header(best, {"order_no": "", "company": "", "order_time": ""})
-            sign_text = recognize_sign_names(image, best)
-            best.sign_text = sign_text
-            if CFG is not None and CFG.database.enabled:
-                info = match_info({
-                    "company": header_fields.get("company", ""),
-                    "order_no": header_fields.get("order_no", ""),
-                    "order_time": header_fields.get("order_time", ""),
-                    "customer_name": sign_text.get("customer", ""),
-                }, CFG.database)
-                apply_info_match(best, info)
+            header_fields = _merge_qr_header(best, order_holder.get("fields") or {})
+            early_invalid = bool((best.order_check or {}).get("valid") is False)
+            if early_invalid:
+                sign_text = best.sign_text or {"customer": "", "driver": ""}
+                info = best.info_match or {}
             else:
-                info = {
-                    "enabled": bool(CFG and CFG.database.enabled),
-                    "status": "disabled",
-                    "summary": "信息比对未启用",
-                    "fields": [],
-                }
-            best.info_match = info
+                sign_text = recognize_sign_names(image, best)
+                best.sign_text = sign_text
+                if CFG is not None and CFG.database.enabled:
+                    info = match_info({
+                        "company": header_fields.get("company", ""),
+                        "order_no": header_fields.get("order_no", ""),
+                        "order_time": header_fields.get("order_time", ""),
+                        "customer_name": sign_text.get("customer", ""),
+                    }, CFG.database)
+                    apply_info_match(best, info)
+                    if not (best.order_check or {}).get("checked"):
+                        best.order_check = {
+                            "checked": True,
+                            "valid": bool(info.get("status") not in ("not_found", "no_order_no")),
+                            "status": ("valid" if info.get("status") not in ("not_found", "no_order_no", "db_error")
+                                       else str(info.get("status") or "")),
+                            "order_no": header_fields.get("order_no", ""),
+                            "elapsed_ms": 0.0,
+                        }
+                else:
+                    info = {
+                        "enabled": bool(CFG and CFG.database.enabled),
+                        "status": "disabled",
+                        "summary": "信息比对未启用",
+                        "fields": [],
+                    }
+                best.info_match = info
             order_no = header_fields.get("order_no", "")
             company = header_fields.get("company", "")
             order_time = header_fields.get("order_time", "")
@@ -1767,7 +1471,7 @@ class Handler(BaseHTTPRequestHandler):
 
 # ---------------------------------------------------------------- 入口
 def main() -> int:
-    global PIPE, CFG, SAMPLES, META, SAMPLE_PATHS
+    global PIPE, CFG
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default="configs/default.yaml")
     ap.add_argument("--host", default="127.0.0.1")
@@ -1806,27 +1510,7 @@ def main() -> int:
     if not OCR_AVAILABLE and not (qwen is not None and qwen.ready):
         print("[webapp] 未安装 rapidocr_onnxruntime：单号/签名文字识别暂不可用", flush=True)
     start_job_worker()
-    META = load_meta()
-    load_order_cache()
-    SAMPLE_PATHS.clear()
-    for root, img_dir in SAMPLE_ROOTS:
-        for name in META:
-            if (img_dir / name).is_file():
-                SAMPLE_PATHS[name] = img_dir / name
-    SAMPLES = curate_samples()
-    load_sample_field_cache()
-    # 示例标签先用缓存/元数据，避免启动时对 40 张图逐张跑 OCR；
-    # 抬头 OCR 命中 data/sample_fields_cache.json 时直接复用，未命中再实时识别。
-    for sample in SAMPLES:
-        p = SAMPLE_PATHS.get(sample["name"])
-        key = _order_cache_key(p) if p else ""
-        sample["order_no"] = (ORDER_CACHE.get(key)
-                              or str(META.get(sample["name"], {}).get("order_no") or ""))
-    save_order_cache()
     print(f"[webapp] 模型: {Path(CFG.detector.weights).name} / {PIPE.grader.backend}")
-    n_cn = sum(1 for s in SAMPLES if "中文" in s["gt"]["label"])
-    n_en = sum(1 for s in SAMPLES if "英文" in s["gt"]["label"])
-    print(f"[webapp] 示例: {len(SAMPLES)} 张（带真值；含中文 {n_cn} / 英文 {n_en} 手写签名）")
 
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     print(f"[webapp] 打开 http://{args.host}:{args.port}")

@@ -8,7 +8,7 @@ JDK="${JAVA_HOME:-$ROOT/env/android-tools/jdk}"
 SDK="${ANDROID_SDK_ROOT:-$ROOT/env/android-sdk}"
 BUILD_TOOLS="$SDK/build-tools/34.0.0"
 ANDROID_JAR="$SDK/platforms/android-34/android.jar"
-OUT="${1:-$ROOT/receipt_camera.apk}"
+OUT="${1:-$ROOT/dist/receipt_camera.apk}"
 
 if [ ! -x "$JDK/bin/javac" ]; then
   echo "找不到 JDK：$JDK" >&2
@@ -61,6 +61,7 @@ if [ ! -f "$KEYSTORE" ]; then
     -dname "CN=Android Debug,O=Android,C=US" >/dev/null
 fi
 
+mkdir -p "$(dirname "$OUT")"
 "$BUILD_TOOLS/apksigner" sign \
   --ks "$KEYSTORE" --ks-pass pass:android --key-pass pass:android \
   --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true \

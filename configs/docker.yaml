@@ -1,0 +1,126 @@
+active_roles:
+- customer
+detector:
+  weights: weights/signature_yolo_best.onnx
+  conf: 0.25
+  iou: 0.5
+  imgsz: 640
+  device: cpu
+  use_sahi: auto
+  sahi_min_side: 6000
+  fallback_below: 0.5
+  enhance_below: 0.75
+  calibration: configs/detector_calibration.json
+  slice_wh:
+  - 512
+  - 512
+  overlap: 0.35
+  batch_slices: 8
+  max_det: 30
+  min_area: 0
+  backend: native
+enhance:
+  mode: auto
+  dark_luma: 85
+  low_contrast: 65
+  low_contrast_luma: 140
+  target_luma: 120
+  gamma_min: 0.45
+  gamma_max: 2.2
+  clip_limit: 2.0
+  tile_grid: 8
+  denoise: true
+  denoise_h: 4.0
+  denoise_max_pixels: 4000000
+  sharpen_amount: 0.55
+  sharpen_sigma: 1.0
+  bright_luma: 215
+  bright_dark_ratio: 0.001
+  bright_gamma: 1.6
+  bright_clip_limit: 3.0
+  bright_sharpen: 0.0
+position:
+  method: template
+  template: auto
+  templates_path: configs/templates.yaml
+  margin: 0.02
+  min_overlap: 0.35
+  require_center: true
+  auto_min_iou: 0.9
+quality:
+  mode: auto
+  checkpoint: weights/quality_mobilenetv3s.onnx
+  device: cpu
+  pad_ratio: 0.1
+  closeup_pad_ratios:
+  - 0.05
+  - 0.1
+  - 0.2
+  enhanced_clarity_hi: 0.65
+  thresholds:
+    clarity_hi: 0.9
+    completeness_hi: 0.3
+  rule:
+    lap_var: 317.861
+    fill_ratio: 0.0972
+    largest_cc_ratio: 0.2349
+    small_cc_count: 9
+    uncertain_band: 0.15
+provenance:
+  enabled: true
+  method: qr
+  key_path: configs/anti_counterfeit.key
+  registry: data/issued/ledger.jsonl
+  max_age_days: null
+llm:
+  enabled: false
+  base_url: ''
+  model: ''
+  api_key_env: LLM_API_KEY
+  timeout_s: 30
+  only_manual: true
+  send_image: true
+  max_side: 1024
+decision:
+  min_det_score: 0.25
+  manual_below_score: 0.4
+  require_position: true
+  require_clarity: true
+  require_completeness: true
+  position_fail_is_manual: false
+  require_provenance: true
+  weights:
+    no_signature: 1.0
+    missing_signature: 1.0
+    duplicate_signature: 0.7
+    extra_signature: 0.8
+    slot_mismatch: 0.8
+    position: 0.8
+    blur: 0.7
+    broken: 0.7
+    uncertain: 0.35
+    low_det_conf: 0.5
+    no_provenance: 1.0
+    invalid_provenance: 1.0
+ocr:
+  provider: local
+  model: qwen3-vl-plus
+  base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+  api_key: ''
+  timeout_s: 60
+  max_side: 1800
+  temperature: 0.01
+  max_tokens: 800
+  cache_size: 16
+database:
+  enabled: true
+  backend: mysql
+  path: data/logistics_info.jsonl
+  host: 127.0.0.1
+  port: 3306
+  user: root
+  password: '123456'
+  name: logistics
+  table: logistics_info
+  connect_timeout: 3
+out_dir: outputs
