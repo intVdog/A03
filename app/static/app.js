@@ -41,6 +41,17 @@
     reject: '不合格', manual: '转人工', idle: '等待',
   };
 
+  function infoVerified(p) {
+    return !!(p && p.info_verified);
+  }
+
+  // 信息核验通过时，第 4/5 步按业务规则视同通过展示；原始检测数值仍保留
+  // 在 payload 的 stage2/stage3/multisign 中供核对，不改写原始结果。
+  function checkPassedByInfo(p, name) {
+    return infoVerified(p) && Array.isArray(p.ignored_checks)
+      && p.ignored_checks.includes(name);
+  }
+
   const SHORT_REASON = {
     no_signature: '未检测到签名',
     position: '签名位置异常',
@@ -1081,12 +1092,18 @@
       t.detect));
 
     const ms = p.multisign || {};
+    const verifiedPos = checkPassedByInfo(p, 'position');
+    const verifiedQuality = checkPassedByInfo(p, 'quality');
     if (!ms.enabled) {
       const posStatus = slot.status === 'pass' ? 'pass' : slot.status === 'skipped' ? 'skipped' : 'fail';
-      const posTip = posStatus === 'fail'
-        ? (dets.length ? '签名不在签名栏内' : '未检测到签名')
-        : '';
-      list.appendChild(flowItem(next(), '签名栏位置', posStatus, posTip, t.position));
+      if (verifiedPos) {
+        list.appendChild(flowItem(next(), '签名栏位置', 'pass', '信息核验通过', t.position));
+      } else {
+        const posTip = posStatus === 'fail'
+          ? (dets.length ? '签名不在签名栏内' : '未检测到签名')
+          : '';
+        list.appendChild(flowItem(next(), '签名栏位置', posStatus, posTip, t.position));
+      }
     } else {
       let mStatus = 'pass';
       if ((ms.missing_roles || []).length || (ms.slot_mismatch_roles || []).length
@@ -1097,14 +1114,23 @@
       }
       const parts = (ms.slots || []).map((s) => `${s.role_label || roleLabel(s.role)} ${slotOutcome(s)}`);
       if ((ms.extras || []).length) parts.push(`额外签名 ${ms.extras.length}`);
-      list.appendChild(flowItem(next(), '客户签收栏位', mStatus, parts.join(' · '), ms.elapsed_ms));
+      if (verifiedPos) {
+        list.appendChild(flowItem(next(), '客户签收栏位', 'pass', '信息核验通过',
+          ms.elapsed_ms));
+      } else {
+        list.appendChild(flowItem(next(), '客户签收栏位', mStatus, parts.join(' · '), ms.elapsed_ms));
+      }
     }
 
     const qStatus = qualityStatus(q);
-    const qTip = (qStatus === 'fail' || qStatus === 'uncertain')
-      ? `清晰度：${pct(q.clarity_conf)}% 完整度：${pct(q.completeness_conf)}%`
-      : '';
-    list.appendChild(flowItem(next(), '质量分级', qStatus, qTip, t.quality));
+    if (verifiedQuality) {
+      list.appendChild(flowItem(next(), '质量分级', 'pass', '信息核验通过', t.quality));
+    } else {
+      const qTip = (qStatus === 'fail' || qStatus === 'uncertain')
+        ? `清晰度：${pct(q.clarity_conf)}% 完整度：${pct(q.completeness_conf)}%`
+        : '';
+      list.appendChild(flowItem(next(), '质量分级', qStatus, qTip, t.quality));
+    }
 
     const info = p.info_match || {};
     list.appendChild(flowItem(next(), '信息比对', infoStatus(info), infoTip(info), info.elapsed_ms));

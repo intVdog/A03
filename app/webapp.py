@@ -683,6 +683,13 @@ def build_payload(res, img: np.ndarray, *, name: str,
         "category": res.category,
         "category_detail": res.category_detail,
         "reasons": list(res.reasons),
+        # 第六步信息核验通过后，第 4 步签名栏位置/客户签收栏位与第 5 步
+        # 质量分级按通过显示；原始检测值保留，不改写原始判定。
+        "info_verified": bool(getattr(res, "info_verified", False)),
+        "ignored_checks": list(getattr(res, "ignored_checks", []) or []),
+        "pre_info_verdict": getattr(res, "pre_info_verdict", ""),
+        "pre_info_reasons": list(getattr(res, "pre_info_reasons", []) or []),
+        "pre_info_reasons_text": [REASON_TEXT.get(r, r) for r in (getattr(res, "pre_info_reasons", []) or [])],
         "total_ms": _r(res.total_ms, 1),
         "n_boxes": len(s1.detections),
         "det_score": _r(s1.top_score),

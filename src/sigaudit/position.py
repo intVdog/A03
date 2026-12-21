@@ -199,12 +199,16 @@ class TemplatePositionChecker:
 
         status = "pass" if ok else "fail"
         reason = "" if ok else "检测框中心/主体不在签名栏 ROI 内"
+        # 即使位置判为不通过，也保留最接近的候选/模板签名栏作为“展示框”。
+        # 框只用于界面叠加和标注，是否通过仍由 status 决定，不会被这张展示框
+        # 改写为通过；修复了位置失败时 slot=null 导致签名栏完全不可见的问题。
+        display_slot = best_slot if best_slot is not None else (slots[0] if slots else None)
         return Stage2Result(
             status=status,
             reason=reason,
             center_in_slot=center_hit,
             overlap=best_overlap,
-            slot=best_slot,
+            slot=display_slot,
             template=name,
             method="template",
             elapsed_ms=(time.perf_counter() - t0) * 1000.0,
@@ -303,12 +307,14 @@ class LayoutPositionChecker:
                 center_hit = True
                 best_slot = slot
         ok = center_hit or best_ov >= self.min_overlap
+        # 与模板校验一致：位置失败时仍给出最近的候选签名栏用于展示。
+        display_slot = best_slot if best_slot is not None else (slots[0] if slots else None)
         return Stage2Result(
             status="pass" if ok else "fail",
             reason="" if ok else "签名不在任何候选签名栏单元格内",
             center_in_slot=center_hit,
             overlap=best_ov,
-            slot=best_slot,
+            slot=display_slot,
             template="auto",
             method="layout",
             elapsed_ms=(time.perf_counter() - t0) * 1000.0,
