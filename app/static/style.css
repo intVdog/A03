@@ -497,6 +497,16 @@ html[data-theme="dark"] .icon-moon { display: none; }
   pointer-events: none;
 }
 
+.qr-box {
+  position: absolute;
+  border: 2px solid var(--accent-2);
+  border-radius: 5px;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, .25);
+  pointer-events: none;
+}
+
+.qr-label { background: var(--accent-2); color: #04201d; }
+
 .box-label {
   position: absolute;
   transform: translateY(-100%);

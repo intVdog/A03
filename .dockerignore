@@ -25,3 +25,5 @@
 **/*.pyc
 __pycache__
 *.pyc
+!seed/
+!seed/**

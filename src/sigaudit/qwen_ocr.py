@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import re
 import threading
 import urllib.request
@@ -39,7 +40,7 @@ _EMPTY = {
 class QwenOCR:
     def __init__(self, cfg: OCRConfig) -> None:
         self.cfg = cfg
-        self.api_key = str(cfg.api_key or "").strip()
+        self.api_key = str(os.environ.get("QWEN_API_KEY") or cfg.api_key or "").strip()
         self._cache: OrderedDict[str, dict[str, str]] = OrderedDict()
         self._lock = threading.Lock()
 

@@ -41,6 +41,7 @@ COPY database ./database
 COPY tools ./tools
 COPY weights ./weights
 COPY docker ./docker
+COPY seed ./seed
 RUN chmod +x /app/docker/entrypoint.sh \
     && mkdir -p /app/data/issued /app/outputs/print \
     && touch /app/data/issued/ledger.jsonl

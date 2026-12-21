@@ -1155,6 +1155,20 @@
       ov.append(box, label);
     }
 
+    const qrBox = (p.qr && p.qr.bbox) || (p.provenance && p.provenance.bbox);
+    if (qrBox) {
+      const [x1, y1, x2, y2] = qrBox;
+      const box = document.createElement('div');
+      box.className = 'qr-box';
+      place(box, x1, y1, x2, y2, W, H);
+      const label = document.createElement('div');
+      label.className = 'box-label qr-label';
+      label.textContent = '防伪码';
+      label.style.left = pctPos(x1, W);
+      label.style.top = pctPos(y1, H);
+      ov.append(box, label);
+    }
+
     if (S.showBoxes) {
       (p.detections || []).forEach((d, i) => {
         const [x1, y1, x2, y2] = d.box;

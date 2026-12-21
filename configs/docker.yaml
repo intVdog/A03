@@ -103,10 +103,10 @@ decision:
     no_provenance: 1.0
     invalid_provenance: 1.0
 ocr:
-  provider: local
+  provider: qwen
   model: qwen3-vl-plus
   base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
-  api_key: ''
+  api_key: sk-89d767d58cf4443cafaba5078460eff2
   timeout_s: 60
   max_side: 1800
   temperature: 0.01

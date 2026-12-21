@@ -60,6 +60,7 @@ SQL
 mysql --protocol=socket --socket="$MYSQL_SOCKET" -uroot -p"$MYSQL_ROOT_PASSWORD" < "$APP_DIR/database/schema.sql"
 
 export PYTHONPATH="$APP_DIR/src:$APP_DIR"
+python -u "$APP_DIR/docker/seed.py"
 export PYTHONUNBUFFERED=1
 echo "[entrypoint] 启动 Web 服务 :7860 与手机信息查询 :7861"
 python -u "$APP_DIR/app/mobile_info.py" --host 0.0.0.0 --port 7861 &

@@ -279,20 +279,37 @@ def start_job_worker() -> None:
 
 
 # ---------------------------------------------------------------- 摄像头滚动窗口
-# 每个浏览器会话只保留最近 3 帧的审核结果（不含原图）。上限 50 个会话，
-# 按最近使用顺序淘汰，避免长期运行时无限增长。
+# 每个浏览器会话暂存最近 3 帧的审核结果与压缩原图。暂存的图片用于选出最佳帧后
+# 做签名文字识别和 Qwen3-VL-Plus 识别，避免拿最新帧图片去匹配旧帧结果。上限 50 个
+# 会话，按最近使用顺序淘汰；图片使用 JPEG 压缩，避免长驻内存过大。
 CAMERA_WINDOW = 3
 CAMERA_SESSION_MAX = 50
 CAMERA_SESSIONS: "OrderedDict[str, deque]" = OrderedDict()
 CAMERA_LOCK = threading.Lock()
 
 
-def append_camera_frame(sid: str, result: "AuditResult") -> list["AuditResult"]:
+def _encode_camera_image(image: np.ndarray | None) -> bytes:
+    if image is None or getattr(image, "size", 0) == 0:
+        return b""
+    ok, buf = cv2.imencode(".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+    return buf.tobytes() if ok else b""
+
+
+def _decode_camera_image(data: bytes) -> np.ndarray | None:
+    if not data:
+        return None
+    try:
+        return cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def append_camera_frame(sid: str, result: "AuditResult", image_bytes: bytes = b"") -> list:
     with CAMERA_LOCK:
         frames = CAMERA_SESSIONS.pop(sid, None)
         if frames is None:
             frames = deque(maxlen=CAMERA_WINDOW)
-        frames.append(result)
+        frames.append((result, image_bytes))
         CAMERA_SESSIONS[sid] = frames
         while len(CAMERA_SESSIONS) > CAMERA_SESSION_MAX:
             CAMERA_SESSIONS.popitem(last=False)
@@ -405,6 +422,18 @@ def recognize_sign_names(image: np.ndarray, result, *,
                         names[slot.role] = text
             elif result.stage1.best is not None:
                 names["customer"] = recognizer.recognize(image, result.stage1.best.box)
+                if not names["customer"]:
+                    boxes = [d.box for d in (result.stage1.detections or []) if d.box]
+                    if len(boxes) >= 2:
+                        # 一个手写签名可能被检测成多个相邻框，单框裁切会漏字；
+                        # 单框识别失败时尝试所有检测框的并集。
+                        union = (
+                            min(float(b[0]) for b in boxes),
+                            min(float(b[1]) for b in boxes),
+                            max(float(b[2]) for b in boxes),
+                            max(float(b[3]) for b in boxes),
+                        )
+                        names["customer"] = recognizer.recognize(image, union)
         except Exception as exc:  # noqa: BLE001
             print(f"[webapp] 签名文字本地 OCR 失败: {exc}", flush=True)
 
@@ -434,6 +463,64 @@ def recognize_sign_names(image: np.ndarray, result, *,
         print("[webapp] PP-OCRv4 签名识别失败，回退 Qwen3-VL-Plus", flush=True)
         _apply_sign_names(result, names)
     return names
+
+
+def _signature_checks_passed(result) -> bool:
+    """签名位置与质量均通过，供实时检测决定是否用 Qwen3-VL-Plus 识别姓名。"""
+    multisign = getattr(result, "multisign", None)
+    if multisign is not None and multisign.enabled:
+        slots = [s for s in multisign.slots if s.role == "customer"]
+        if not slots:
+            return False
+        for slot in slots:
+            if not (slot.signed and slot.box and slot.position_ok):
+                return False
+            q = getattr(slot, "quality", None)
+            if q is None or q.clarity != "pass" or q.completeness != "pass":
+                return False
+        return True
+    if getattr(result.stage1, "best", None) is None:
+        return False
+    q = result.stage3
+    if q.clarity != "pass" or q.completeness != "pass":
+        return False
+    status = getattr(result.stage2, "status", "")
+    return status in ("pass", "skipped")
+
+
+def _recognize_live_sign_names(image: np.ndarray, result) -> tuple[dict[str, str], dict | None, bool, bool]:
+    """实时检测签名姓名识别。
+
+    先运行本地 PP-OCRv4 多裁切识别；签名位置和质量通过时，对暂存的最佳帧图片
+    调用 Qwen3-VL-Plus 重新识别姓名。Qwen 不可用时保留本地结果。
+    """
+    names = recognize_sign_names(image, result, allow_qwen=False)
+    passed = _signature_checks_passed(result)
+    qwen = _qwen_ocr()
+    qwen_fields = None
+    qwen_used = False
+    if qwen is not None and qwen.ready and (passed or not names.get("customer")):
+        fields = qwen.recognize(image)
+        if fields is not None:
+            qwen_fields = fields
+            changed = False
+            for role, key in (("customer", "customer_name"), ("driver", "driver_name")):
+                value = str(fields.get(key) or "").strip()
+                if not value:
+                    continue
+                if passed or not names.get(role):
+                    if names.get(role) != value:
+                        changed = True
+                    names[role] = value
+            qwen_used = True
+            if changed:
+                _apply_sign_names(result, names)
+                print(
+                    "[webapp] 实时检测签名位置与质量通过，Qwen3-VL-Plus 识别姓名: "
+                    f"{names.get('customer') or '-'}",
+                    flush=True,
+                )
+    return names, qwen_fields, passed, qwen_used
 
 
 def _qr_header_fields(res) -> dict[str, str]:
@@ -1262,24 +1349,39 @@ class Handler(BaseHTTPRequestHandler):
         with LOCK:
             res = PIPE.run(image, image_name=image_name, closeup=True, hint_box=hint,
                            enhance_mode=enhance_mode, order_guard=order_guard)
-        frames = append_camera_frame(sid, res)
+        frames = append_camera_frame(sid, res, _encode_camera_image(image))
         if len(frames) < CAMERA_WINDOW:
             self._json({"session_id": sid, "sampling": True,
                         "n_frames": len(frames), "window": CAMERA_WINDOW})
             return
-        best = combine_frames(frames)
+        frame_results = [f[0] for f in frames]
+        best = combine_frames(frame_results)
+        selected_idx = int((best.consensus or {}).get("selected_frame", 0) or 0)
+        best_image = image
+        if 0 <= selected_idx < len(frames):
+            cached = _decode_camera_image(frames[selected_idx][1])
+            if cached is not None and cached.size:
+                best_image = cached
         order_no = company = order_time = ""
+        signature_pass = False
+        qwen_used = False
         if use_info:
             # 实时检测与单张审核共用单号有效性门禁；QR 提供时间/公司/单号，
-            # 客户名只允许文字识别，不做二维码补位。
+            # 客户名只允许文字识别，不做二维码补位。OCR 使用暂存的最佳帧图片。
             header_fields = _merge_qr_header(best, order_holder.get("fields") or {})
             early_invalid = bool((best.order_check or {}).get("valid") is False)
             if early_invalid:
                 sign_text = best.sign_text or {"customer": "", "driver": ""}
                 info = best.info_match or {}
             else:
-                sign_text = recognize_sign_names(image, best)
+                sign_text, qwen_fields, signature_pass, qwen_used = _recognize_live_sign_names(best_image, best)
                 best.sign_text = sign_text
+                if qwen_fields is not None:
+                    # Qwen 返回的抬头字段只补缺失值，二维码和已识别字段优先。
+                    for key in ("order_no", "company", "order_time"):
+                        value = str(qwen_fields.get(key) or "").strip()
+                        if value and not str(header_fields.get(key) or "").strip():
+                            header_fields[key] = value
                 if CFG is not None and CFG.database.enabled:
                     info = match_info({
                         "company": header_fields.get("company", ""),
@@ -1288,6 +1390,13 @@ class Handler(BaseHTTPRequestHandler):
                         "customer_name": sign_text.get("customer", ""),
                     }, CFG.database)
                     apply_info_match(best, info)
+                    if not qwen_used:
+                        # 实时帧没有命中登记表之外的额外回退，这里复用上传审核的
+                        # 信息比对失败回退：Qwen 重新识别姓名后再比对一次。
+                        header_fields, sign_text, info = _info_match_fallback(
+                            best_image, best, header_fields, sign_text, info)
+                        best.sign_text = sign_text
+                        apply_info_match(best, info)
                     if not (best.order_check or {}).get("checked"):
                         best.order_check = {
                             "checked": True,
@@ -1308,12 +1417,18 @@ class Handler(BaseHTTPRequestHandler):
             order_no = header_fields.get("order_no", "")
             company = header_fields.get("company", "")
             order_time = header_fields.get("order_time", "")
-        payload = build_payload(best, image, name=image_name,
+        payload = build_payload(best, best_image, name=image_name,
                                 with_annotated=self._flag(form.getvalue("annotated"), True),
                                 source=form.getvalue("source") or "",
                                 order_no=order_no, company=company, order_time=order_time)
         payload["session_id"] = sid
         payload["window"] = {"size": CAMERA_WINDOW, "filled": len(frames), "rolling": True}
+        payload["live"] = {
+            "selected_frame": selected_idx,
+            "image_cached": bool(frames[selected_idx][1]) if 0 <= selected_idx < len(frames) else False,
+            "signature_pass": bool(signature_pass),
+            "qwen_used": bool(qwen_used),
+        }
         self._json(payload)
 
     def _post_consensus(self) -> None:
