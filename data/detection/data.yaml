@@ -1,6 +1,0 @@
-path: /home/vdog/桌面/A03/data/detection
-train: images/train
-val: images/val
-test: images/test
-names:
-  0: signature
