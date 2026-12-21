@@ -1,5 +1,9 @@
 """防伪来源校验：带签名的二维码（QR + HMAC-SHA256）。
 
+支持两种二维码令牌：
+  * SR1.<base64url(payload)>.<base64url(hmac)>：原有签发格式，payload 含 id/t/n；
+  * SR2 可读格式：客户名 / 单号 / 日期 / 校验码，校验码是字段的 HMAC。
+
 为什么不是"普通可见水印"
 ------------------------
 生成模型可以画出任何可见的水印图案，修图也能去掉水印；所以"看得见的水印"
@@ -30,8 +34,9 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import time
-from dataclasses import asdict
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +49,7 @@ except Exception:  # noqa: BLE001
     zxingcpp = None
 
 TOKEN_PREFIX = "SR1"
+TOKEN_PREFIX_V2 = "SR2"   # 可读字段版：客户名/单号/日期/校验码
 KEY_BYTES = 32
 SIG_BYTES = 12
 QR_MIN_SIDE = 120
@@ -74,21 +80,150 @@ def _b64d(s: str) -> bytes:
 
 
 def make_token(order_id: str, key: bytes, *, issued_at: float | None = None,
-               nonce: str | None = None) -> str:
-    """生成防伪令牌：SR1.<payload>.<hmac>。payload 含订单号、签发时间、随机数。"""
+               nonce: str | None = None,
+               extra: dict[str, Any] | None = None) -> str:
+    """生成防伪令牌：SR1.<payload>.<hmac>。
+
+    payload 含订单号、签发时间、随机数；extra 可附加公司、日期等已签名
+    字段（用于识别信息优先从二维码读取）。
+    """
     payload = {
         "id": str(order_id),
         "t": int(time.time() if issued_at is None else issued_at),
         "n": nonce or _b64e(os.urandom(6)),
     }
+    for key_name, value in (extra or {}).items():
+        if key_name in ("id", "t", "n"):
+            continue
+        if value is None or str(value).strip() == "":
+            continue
+        payload[key_name] = str(value).strip()
     body = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
     sig = hmac.new(key, body, hashlib.sha256).digest()[:SIG_BYTES]
     return f"{TOKEN_PREFIX}.{_b64e(body)}.{_b64e(sig)}"
 
 
+def _receipt_fields(customer_name: str, order_no: str, date: str) -> tuple[str, str, str]:
+    customer_name = str(customer_name or "").strip()
+    order_no = str(order_no or "").strip()
+    date = str(date or "").strip()
+    if not customer_name or not order_no or not date:
+        raise ValueError("客户名、单号、日期均不能为空")
+    if any(ch in customer_name + order_no + date for ch in ("\r", "\n")):
+        raise ValueError("字段不能包含换行")
+    datetime.strptime(date, "%Y-%m-%d")
+    return customer_name, order_no, date
+
+
+def receipt_verification_code(customer_name: str, order_no: str, date: str,
+                              key: bytes, *, company: str = "") -> str:
+    """客户名、单号、日期（以及可选公司名）的 HMAC 校验码。"""
+    customer_name, order_no, date = _receipt_fields(customer_name, order_no, date)
+    company = str(company or "").strip()
+    if any(ch in company for ch in ("\r", "\n")):
+        raise ValueError("公司名不能包含换行")
+    payload = {
+        "customer_name": customer_name,
+        "order_no": order_no,
+        "date": date,
+    }
+    if company:
+        payload["company"] = company
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"),
+                      sort_keys=True).encode("utf-8")
+    sig = hmac.new(key, TOKEN_PREFIX_V2.encode("ascii") + b"|" + body,
+                   hashlib.sha256).digest()[:SIG_BYTES]
+    return sig.hex().upper()
+
+
+def make_receipt_token(customer_name: str, order_no: str, date: str,
+                       key: bytes, *, company: str = "") -> str:
+    """生成可读的二维码内容：客户名、公司、单号、日期和校验码。"""
+    customer_name, order_no, date = _receipt_fields(customer_name, order_no, date)
+    company = str(company or "").strip()
+    if any(ch in company for ch in ("\r", "\n")):
+        raise ValueError("公司名不能包含换行")
+    code = receipt_verification_code(customer_name, order_no, date, key,
+                                     company=company)
+    lines = [
+        f"{TOKEN_PREFIX_V2}",
+        f"客户名: {customer_name}",
+    ]
+    if company:
+        lines.append(f"公司: {company}")
+    lines.extend([
+        f"单号: {order_no}",
+        f"日期: {date}",
+        f"校验码: {code}",
+    ])
+    return "\n".join(lines)
+
+
+def _parse_receipt_token(token: str) -> tuple[dict[str, str] | None, str]:
+    lines = [line.strip("\ufeff") for line in token.splitlines()]
+    if not lines or lines[0].strip() != TOKEN_PREFIX_V2:
+        return None, "令牌格式无效"
+    values: dict[str, str] = {}
+    for line in lines[1:]:
+        if not line.strip():
+            continue
+        m = re.match(r"^\s*(客户名|公司|单号|日期|校验码)\s*[:：]\s*(.*?)\s*$", line)
+        if not m:
+            return None, "令牌字段无效"
+        key, value = m.group(1), m.group(2).strip()
+        if key in values:
+            return None, "令牌字段重复"
+        values[key] = value
+    missing = [k for k in ("客户名", "单号", "日期", "校验码") if not values.get(k)]
+    if missing:
+        return None, "令牌字段缺失"
+    return values, ""
+
+
+def _verify_receipt_token(token: str, key: bytes, *,
+                          max_age_days: float | None = None
+                          ) -> tuple[bool, dict[str, Any] | None, str]:
+    values, error = _parse_receipt_token(token)
+    if values is None:
+        return False, None, error
+    customer_name = values["客户名"]
+    order_no = values["单号"]
+    date = values["日期"]
+    code = values["校验码"]
+    company = values.get("公司", "")
+    try:
+        expected = receipt_verification_code(customer_name, order_no, date, key,
+                                             company=company)
+    except ValueError as exc:
+        return False, None, str(exc)
+    if not re.fullmatch(r"[0-9A-Fa-f]{%d}" % (SIG_BYTES * 2), code):
+        return False, None, "校验码格式无效"
+    if not hmac.compare_digest(code.upper(), expected):
+        return False, None, "校验码不匹配"
+    try:
+        t = int(time.mktime(datetime.strptime(date, "%Y-%m-%d").timetuple()))
+    except ValueError:
+        return False, None, "日期格式无效"
+    payload = {
+        "id": order_no,
+        "customer_name": customer_name,
+        "company": company,
+        "date": date,
+        "t": t,
+        "code": code.upper(),
+        "format": TOKEN_PREFIX_V2,
+    }
+    if max_age_days and (time.time() - t) > max_age_days * 86400:
+        return False, payload, "令牌已过期"
+    return True, payload, ""
+
+
 def verify_token(token: str, key: bytes, *, max_age_days: float | None = None
                  ) -> tuple[bool, dict[str, Any] | None, str]:
-    parts = (token or "").split(".")
+    raw = (token or "").lstrip("\ufeff").strip()
+    if raw.startswith(TOKEN_PREFIX_V2):
+        return _verify_receipt_token(raw, key, max_age_days=max_age_days)
+    parts = raw.split(".")
     if len(parts) != 3 or parts[0] != TOKEN_PREFIX:
         return False, None, "令牌格式无效"
     try:
@@ -109,6 +244,37 @@ def verify_token(token: str, key: bytes, *, max_age_days: float | None = None
 
 
 # ------------------------------------------------------------------ 二维码
+def detect_qr_geometry(img: np.ndarray) -> list[dict[str, Any]]:
+    """返回可解码二维码的文本和四个角点（用于按二维码反解页面透视）。
+
+    只依赖 zxing-cpp；未安装或识别不到时返回空列表，调用方走原有坐标映射。
+    """
+    if zxingcpp is None:
+        return []
+    try:
+        results = zxingcpp.read_barcodes(img)
+    except Exception:  # noqa: BLE001
+        return []
+    out: list[dict[str, Any]] = []
+    for r in results or []:
+        text = getattr(r, "text", "") or ""
+        fmt = str(getattr(r, "format", ""))
+        pos = getattr(r, "position", None)
+        if not text or pos is None or "QRCode" not in fmt:
+            continue
+        try:
+            corners = np.array([
+                [float(pos.top_left.x), float(pos.top_left.y)],
+                [float(pos.top_right.x), float(pos.top_right.y)],
+                [float(pos.bottom_right.x), float(pos.bottom_right.y)],
+                [float(pos.bottom_left.x), float(pos.bottom_left.y)],
+            ], dtype=np.float32)
+        except Exception:  # noqa: BLE001
+            continue
+        out.append({"text": text, "corners": corners})
+    return out
+
+
 def render_qr(token: str, target_side: int = QR_MIN_SIDE) -> np.ndarray:
     """生成二维码（带静区、最近邻放大，保证可读）。"""
     enc = cv2.QRCodeEncoder_create()
@@ -178,8 +344,11 @@ def _opencv_detector():
     return _OPENCV_DET
 
 
-def detect_tokens(img: np.ndarray) -> tuple[list[str], list[tuple]]:
+def detect_tokens(img: np.ndarray, fast: bool = False) -> tuple[list[str], list[tuple]]:
     """检测并解码二维码（打印 / 拍摄 / 摄像头画面都适用）。
+
+    fast=True 用于低分辨率预览：只做 zxing 整图 + OpenCV 整图，跳过昂贵的
+    角部 2x/微信超分/整图 2x；需要时可再对预检出的二维码区域裁剪放大重试。
 
     顺序：
       1. 画面高度足够时，先扫底部左右角的 2x 裁剪（zxing-cpp + OpenCV，便宜且
@@ -271,12 +440,12 @@ def detect_tokens(img: np.ndarray) -> tuple[list[str], list[tuple]]:
                 return True
         return False
 
-    # 1) 角部快速扫描
-    if _corner_scan():
+    # 1) 角部快速扫描（低分辨率预览模式跳过，避免每帧拖慢）
+    if not fast and _corner_scan():
         return tokens, boxes
 
     # 2) 微信 QR 半分辨率
-    if wq is not None:
+    if not fast and wq is not None:
         small = cv2.resize(img, (max(1, w // 2), max(1, h // 2)), interpolation=cv2.INTER_AREA)
         try:
             vals, pts = wq.detectAndDecode(small)
@@ -296,12 +465,65 @@ def detect_tokens(img: np.ndarray) -> tuple[list[str], list[tuple]]:
     if _try(img):
         return tokens, boxes
 
-    # 5) 小图整图 2x
-    if max(h, w) <= 1600:
+    # 5) 小图整图 2x（低分辨率预览模式跳过）
+    if not fast and max(h, w) <= 1600:
         up = cv2.resize(img, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
         if _try_zxing(up, scale=2.0) or _try(up, scale=2.0):
             return tokens, boxes
     return tokens, boxes
+
+
+def detect_qr_regions(img: np.ndarray, max_boxes: int = 4) -> list[tuple]:
+    """只做二维码区域检测，不要求解码（用于低分辨率拍照端的引导/放大）。
+
+    OpenCV 的 QRCodeDetector 能给出疑似二维码四边形；即使低分辨率下解不出内容，
+    也能据此提示“二维码过小/请靠近”，或裁出该区域再尝试放大解码。
+    """
+    boxes: list[tuple] = []
+    h, w = img.shape[:2]
+    det = _opencv_detector()
+
+    def add_points(pts) -> None:
+        if pts is None:
+            return
+        try:
+            arr = np.asarray(pts, dtype=np.float32).reshape(-1, 2)
+        except Exception:  # noqa: BLE001
+            return
+        if arr.shape[0] < 4:
+            return
+        x1, y1 = float(arr[:, 0].min()), float(arr[:, 1].min())
+        x2, y2 = float(arr[:, 0].max()), float(arr[:, 1].max())
+        if x2 - x1 < 16 or y2 - y1 < 16:
+            return
+        # 去重
+        for b in boxes:
+            ix1, iy1 = max(x1, b[0]), max(y1, b[1])
+            ix2, iy2 = min(x2, b[2]), min(y2, b[3])
+            inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+            if inter / max(1.0, (x2 - x1) * (y2 - y1)) > 0.5:
+                return
+        boxes.append((x1, y1, x2, y2))
+
+    try:
+        ok, pts = det.detectMulti(img)
+        if ok and pts is not None:
+            arr = np.asarray(pts)
+            if arr.ndim == 2 and arr.shape[1] == 4:
+                arr = arr.reshape(1, 4, 2)
+            if arr.ndim == 3 and arr.shape[1] == 4:
+                for p in arr:
+                    add_points(p)
+    except Exception:  # noqa: BLE001
+        pass
+    if not boxes:
+        try:
+            ok, pts = det.detect(img)
+            if ok and pts is not None:
+                add_points(pts)
+        except Exception:  # noqa: BLE001
+            pass
+    return boxes[:max_boxes]
 
 
 # ------------------------------------------------------------------- 校验器
@@ -313,9 +535,36 @@ class ProvenanceChecker:
         self.key = load_or_create_key(key_path)
         self.registry: set[str] | None = None
         self.registry_path = str(registry_path) if registry_path else None
+        self._registry_mtime: int | None = None
         if registry_path and Path(registry_path).exists():
             self.registry = self._load_registry(Path(registry_path))
+            self._registry_mtime = Path(registry_path).stat().st_mtime_ns
         self.max_age_days = max_age_days
+
+    def reload_registry(self) -> None:
+        """重新读取签发登记表，使新生成的订单立即可被校验。"""
+        if not self.registry_path:
+            self.registry = None
+            self._registry_mtime = None
+            return
+        path = Path(self.registry_path)
+        if path.exists():
+            self.registry = self._load_registry(path)
+            self._registry_mtime = path.stat().st_mtime_ns
+        else:
+            self.registry = None
+            self._registry_mtime = None
+
+    def _refresh_registry(self) -> None:
+        if not self.registry_path:
+            return
+        path = Path(self.registry_path)
+        try:
+            mtime = path.stat().st_mtime_ns if path.exists() else None
+        except OSError:
+            mtime = None
+        if mtime != self._registry_mtime:
+            self.reload_registry()
 
     @staticmethod
     def _load_registry(path: Path) -> set[str]:
@@ -331,16 +580,15 @@ class ProvenanceChecker:
                 continue
         return ids
 
-    def check(self, img: np.ndarray) -> "ProvenanceResult":
+    def verify_tokens(self, tokens: list[str], boxes: list[tuple],
+                      elapsed_ms: float = 0.0) -> "ProvenanceResult":
+        """对已解码出的令牌做验签/登记表校验（供 check 与拍照预检复用）。"""
         from .schema import ProvenanceResult
 
-        t0 = time.perf_counter()
-        tokens, boxes = detect_tokens(img)
+        self._refresh_registry()
         if not tokens:
-            return ProvenanceResult(
-                status="missing", reason="未检测到防伪码",
-                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-            )
+            return ProvenanceResult(status="missing", reason="未检测到防伪码",
+                                    elapsed_ms=elapsed_ms)
         last_reason = ""
         for tok, box in zip(tokens, boxes):
             ok, payload, reason = verify_token(tok, self.key, max_age_days=self.max_age_days)
@@ -356,17 +604,73 @@ class ProvenanceChecker:
                 payload=payload or {},
                 bbox=box,
                 n_qr=len(tokens),
-                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                elapsed_ms=elapsed_ms,
             )
         return ProvenanceResult(
             status="invalid",
             reason=last_reason or "防伪码无效",
             n_qr=len(tokens),
-            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+            elapsed_ms=elapsed_ms,
         )
+
+    def check(self, img: np.ndarray) -> "ProvenanceResult":
+        t0 = time.perf_counter()
+        tokens, boxes = detect_tokens(img)
+        return self.verify_tokens(tokens, boxes, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
+
+
+def probe_qr(img: np.ndarray, checker: ProvenanceChecker, *, try_regions: bool = True,
+             fast: bool = False) -> tuple["ProvenanceResult", dict]:
+    """拍照预检用：解码 + 二维码区域定位 + 裁剪放大重试。
+
+    返回 (ProvenanceResult, info)，info 含 present/decoded/regions/bbox。
+    无论是否解码成功，都尽量给出二维码区域，便于前端画框和“靠近/放大”提示。
+    """
+    from .schema import ProvenanceResult
+
+    t0 = time.perf_counter()
+    tokens, boxes = detect_tokens(img, fast=fast)
+    if tokens:
+        res = checker.verify_tokens(tokens, boxes, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
+        return res, {"present": True, "decoded": True,
+                     "regions": [list(b) for b in boxes],
+                     "bbox": list(res.bbox) if res.bbox else (list(boxes[0]) if boxes else None)}
+    info = {"present": False, "decoded": False, "regions": [], "bbox": None}
+    if not try_regions:
+        return checker.verify_tokens([], [], elapsed_ms=(time.perf_counter() - t0) * 1000.0), info
+    regions = detect_qr_regions(img)
+    info["regions"] = [list(b) for b in regions]
+    info["present"] = bool(regions)
+    h, w = img.shape[:2]
+    for box in regions[:3]:
+        x1, y1, x2, y2 = box
+        bw, bh = x2 - x1, y2 - y1
+        pad_x, pad_y = bw * 0.18, bh * 0.18
+        cx1, cy1 = max(0, int(x1 - pad_x)), max(0, int(y1 - pad_y))
+        cx2, cy2 = min(w, int(x2 + pad_x)), min(h, int(y2 + pad_y))
+        crop = img[cy1:cy2, cx1:cx2]
+        if crop.size == 0:
+            continue
+        for scale in (2.0, 3.0):
+            up = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+            t2, b2 = detect_tokens(up, fast=False)
+            if not t2:
+                continue
+            mapped = []
+            for b in b2:
+                mapped.append((b[0] / scale + cx1, b[1] / scale + cy1,
+                               b[2] / scale + cx1, b[3] / scale + cy1))
+            res = checker.verify_tokens(t2, mapped,
+                                        elapsed_ms=(time.perf_counter() - t0) * 1000.0)
+            info.update({"present": True, "decoded": True,
+                         "bbox": list(res.bbox) if res.bbox else (list(mapped[0]) if mapped else None)})
+            return res, info
+    return checker.verify_tokens([], [], elapsed_ms=(time.perf_counter() - t0) * 1000.0), info
 
 
 __all__ = [
-    "ProvenanceChecker", "detect_tokens", "load_or_create_key", "make_token",
-    "render_qr", "stamp_qr", "verify_token", "TOKEN_PREFIX",
+    "ProvenanceChecker", "detect_tokens", "detect_qr_geometry", "detect_qr_regions", "probe_qr",
+    "load_or_create_key", "make_token", "make_receipt_token",
+    "receipt_verification_code", "render_qr", "stamp_qr", "verify_token",
+    "TOKEN_PREFIX",
 ]

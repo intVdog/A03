@@ -69,6 +69,10 @@ class QualityConfig:
     checkpoint: str = "weights/quality_mobilenetv3s.pt"
     device: str = "cpu"
     pad_ratio: float = 0.10
+    closeup_pad_ratios: list[float] = field(default_factory=lambda: [0.05, 0.10, 0.20])  # 特写质量 TTA：多裁切比例融合
+    # 质量模型阈值覆盖（可只写部分 key；未写项沿用模型自带阈值）
+    # 例如 clarity_hi / completeness_hi 调小可减少"双阈值中间区间"转人工。
+    thresholds: dict[str, float] = field(default_factory=dict)
     # 增强图的清晰度阈值重标定（None = 沿用模型自带阈值）
     enhanced_clarity_hi: float | None = 0.70
     rule: dict[str, Any] = field(
@@ -104,6 +108,41 @@ class ProvenanceConfig:
 
 
 @dataclass
+class OCRConfig:
+    """文字识别配置：PP-OCRv4 为主，失败时回退 Qwen3-VL-Plus。"""
+
+    provider: str = "qwen"                 # qwen=失败时回退 Qwen；local=仅本地
+    model: str = "qwen3-vl-plus"
+    base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    api_key: str = ""
+    timeout_s: float = 60.0
+    max_side: int = 1800
+    temperature: float = 0.01
+    max_tokens: int = 800
+    cache_size: int = 16
+
+
+@dataclass
+class DatabaseConfig:
+    """物流信息比对配置：本地 JSONL 或 MySQL。"""
+
+    enabled: bool = True
+    backend: str = "local"
+    path: str = "data/logistics_info.jsonl"
+    host: str = "127.0.0.1"
+    port: int = 3306
+    user: str = "root"
+    password: str = "123456"
+    name: str = "logistics"
+    table: str = "logistics_info"
+    connect_timeout: int = 3
+
+    def resolved(self) -> "DatabaseConfig":
+        self.path = _expand(self.path)
+        return self
+
+
+@dataclass
 class PipelineConfig:
     detector: DetectorConfig = field(default_factory=DetectorConfig)
     enhance: EnhanceConfig = field(default_factory=EnhanceConfig)
@@ -112,6 +151,10 @@ class PipelineConfig:
     provenance: ProvenanceConfig = field(default_factory=ProvenanceConfig)
     llm: LLMConfig = field(default_factory=LLMConfig)
     decision: DecisionPolicy = field(default_factory=DecisionPolicy)
+    database: DatabaseConfig = field(default_factory=DatabaseConfig)
+    ocr: OCRConfig = field(default_factory=OCRConfig)
+    # 审核角色：当前产品只审核客户签收和防伪码，司机签字不输出/不参与判定。
+    active_roles: list[str] = field(default_factory=lambda: ["customer"])
     out_dir: str = "outputs"
 
     @classmethod
@@ -134,5 +177,8 @@ class PipelineConfig:
             provenance=pick(ProvenanceConfig, raw.get("provenance")).resolved(),
             llm=pick(LLMConfig, raw.get("llm")),
             decision=DecisionPolicy.from_dict(raw.get("decision")),
+            database=pick(DatabaseConfig, raw.get("database")).resolved(),
+            ocr=pick(OCRConfig, raw.get("ocr")),
+            active_roles=list(raw.get("active_roles", ["customer"]) or []),
             out_dir=raw.get("out_dir", "outputs"),
         )

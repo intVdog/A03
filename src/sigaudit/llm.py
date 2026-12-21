@@ -80,7 +80,6 @@ class LLMReviewer:
     def _image_data_url(img: Any, max_side: int) -> str | None:
         try:
             import cv2
-            import numpy as np
 
             h, w = img.shape[:2]
             scale = min(1.0, max_side / float(max(h, w)))

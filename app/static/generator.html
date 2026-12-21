@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>新建物流订单 · 回单签名审核</title>
+<link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+<link rel="stylesheet" href="/static/style.css">
+<style>
+  .gen-layout {
+    position: relative; z-index: 1;
+    display: grid; grid-template-columns: 390px minmax(0, 1fr);
+    gap: 18px; max-width: 1280px; margin: 0 auto;
+    padding: 20px 24px 64px; align-items: start;
+  }
+  .gen-form { display: flex; flex-direction: column; gap: 14px; }
+  .gen-field { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--text-dim); }
+  .gen-field input {
+    width: 100%; padding: 11px 12px; border-radius: 10px;
+    border: 1px solid var(--border-strong); background: var(--surface-2);
+    color: var(--text); font: inherit; font-size: 14px; outline: none;
+    transition: border-color .2s ease, box-shadow .2s ease;
+  }
+  .gen-field input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+  .gen-actions { display: flex; flex-wrap: wrap; gap: 9px; align-items: center; }
+  .gen-btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    border: 1px solid var(--accent); border-radius: 10px; padding: 10px 15px;
+    background: var(--accent); color: #fff; font: inherit; font-size: 13px;
+    font-weight: 600; cursor: pointer; text-decoration: none;
+  }
+  .gen-btn.secondary { background: transparent; color: var(--accent); }
+  .gen-btn.ghost { background: transparent; color: var(--text-dim); border-color: var(--border-strong); }
+  .gen-btn:disabled { opacity: .6; cursor: wait; }
+  .gen-error {
+    margin: 0; padding: 9px 11px; border-radius: 10px; font-size: 12px;
+    color: var(--fail); background: var(--fail-soft);
+  }
+  .gen-empty {
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 8px; min-height: 260px; color: var(--text-faint); font-size: 12px;
+    border: 1px dashed var(--border-strong); border-radius: 12px; text-align: center;
+    padding: 24px; line-height: 1.7;
+  }
+  .gen-kvs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 16px; }
+  .gen-kv span { display: block; margin-bottom: 2px; font-size: 11px; color: var(--text-faint); }
+  .gen-kv strong { display: block; font-size: 13px; overflow-wrap: anywhere; }
+  .gen-code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: .3px; }
+  .gen-qr-row { display: flex; gap: 18px; align-items: center; margin: 16px 0; flex-wrap: wrap; }
+  .gen-qr {
+    width: 220px; height: 220px; padding: 7px; border-radius: 10px;
+    background: #fff; border: 1px solid var(--border-strong);
+    image-rendering: pixelated;
+  }
+  .gen-qr-side { flex: 1; min-width: 200px; }
+  @media (max-width: 1000px) {
+    .gen-layout { grid-template-columns: 1fr; padding: 14px 14px 48px; }
+  }
+  @media (max-width: 560px) {
+    .gen-kvs { grid-template-columns: 1fr; }
+    .gen-qr { width: 190px; height: 190px; }
+  }
+</style>
+</head>
+<body>
+<div class="aurora" aria-hidden="true"></div>
+
+<header class="topbar">
+  <div class="brand">
+    <div class="logo" aria-hidden="true">
+      <svg viewBox="0 0 32 32" fill="none">
+        <rect x="3" y="5" width="26" height="22" rx="6" stroke="currentColor" stroke-width="1.6" opacity=".55"/>
+        <rect x="9" y="10" width="6" height="6" rx="1" stroke="currentColor" stroke-width="1.5"/>
+        <rect x="17" y="10" width="6" height="6" rx="1" stroke="currentColor" stroke-width="1.5"/>
+        <rect x="9" y="18" width="6" height="5" rx="1" stroke="currentColor" stroke-width="1.5"/>
+        <path d="M19 18h2M23 18h2M19 21h2M23 21h2" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+      </svg>
+    </div>
+    <div class="brand-text">
+      <h1>新建物流订单</h1>
+    </div>
+  </div>
+  <div class="topbar-right">
+    <a class="pill pill-link" href="/" title="返回回单审核">返回审核</a>
+    <a class="pill pill-link" href="/logistics" title="查询物流信息">查询物流信息</a>
+    <span class="pill pill-user" id="currentUser" hidden></span>
+    <button class="pill pill-logout" id="logoutBtn" type="button" hidden>退出</button>
+
+    <button class="icon-btn" id="themeBtn" type="button" aria-label="切换亮暗主题" title="切换主题">
+      <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+        <circle cx="12" cy="12" r="4.2"/>
+        <path d="M12 2.6v2.4M12 19v2.4M2.6 12H5M19 12h2.4M5.4 5.4l1.7 1.7M16.9 16.9l1.7 1.7M18.6 5.4l-1.7 1.7M7.1 16.9l-1.7 1.7"/>
+      </svg>
+      <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M20.5 14.2A8.4 8.4 0 1 1 9.8 3.5a6.8 6.8 0 0 0 10.7 10.7Z"/>
+      </svg>
+    </button>
+  </div>
+</header>
+
+<main class="gen-layout">
+  <section class="card">
+    <div class="card-head">
+      <h2>填写物流订单</h2>
+    </div>
+    <form class="gen-form" id="genForm" novalidate>
+      <label class="gen-field">
+        公司
+        <input id="genCompany" name="company" list="companyList" maxlength="64" autocomplete="off" placeholder="例如：伟星集团物流有限公司" required>
+      </label>
+      <datalist id="companyList"></datalist>
+      <label class="gen-field">
+        客户
+        <input id="genCustomer" name="customer_name" maxlength="40" autocomplete="off" placeholder="例如：张三" required>
+      </label>
+      <label class="gen-field">
+        发货地址
+        <input id="genSender" name="sender_address" maxlength="120" autocomplete="off" placeholder="省/市/区/街道/门牌号" required>
+      </label>
+      <label class="gen-field">
+        收货地址
+        <input id="genReceiver" name="receiver_address" maxlength="120" autocomplete="off" placeholder="省/市/区/街道/门牌号" required>
+      </label>
+      <div class="gen-actions">
+        <button class="gen-btn" id="genSubmit" type="submit">新建订单</button>
+        <button class="gen-btn ghost" id="genReset" type="button">清空</button>
+      </div>
+      <p class="gen-error" id="genError" hidden role="alert"></p>
+    </form>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>订单与回单</h2>
+      <span class="hint" id="genHint">等待输入</span>
+    </div>
+    <div class="gen-empty" id="genEmpty">
+      <svg width="46" height="46" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="1.4">
+        <rect x="6" y="6" width="14" height="14" rx="2"/>
+        <rect x="28" y="6" width="14" height="14" rx="2"/>
+        <rect x="6" y="28" width="14" height="14" rx="2"/>
+        <path d="M29 29h5M38 29h4M29 35h4M37 35h5M29 41h7M40 41h2" stroke-linecap="round"/>
+      </svg>
+    </div>
+    <div id="genResult" hidden>
+      <div class="gen-kvs">
+        <div class="gen-kv"><span>公司</span><strong id="genResCompany">—</strong></div>
+        <div class="gen-kv"><span>客户</span><strong id="genResCustomer">—</strong></div>
+        <div class="gen-kv"><span>单号（自动生成）</span><strong id="genResOrder">—</strong></div>
+        <div class="gen-kv"><span>日期</span><strong id="genResDate">—</strong></div>
+        <div class="gen-kv"><span>发货地址</span><strong id="genResSender">—</strong></div>
+        <div class="gen-kv"><span>收货地址</span><strong id="genResReceiver">—</strong></div>
+        <div class="gen-kv"><span>校验码</span><strong id="genResCode" class="gen-code">—</strong></div>
+      </div>
+      <div class="gen-qr-row">
+        <img class="gen-qr" id="genQr" alt="回单二维码预览">
+        <div class="gen-qr-side">
+          <div class="gen-actions">
+            <a class="gen-btn" id="genDownload" href="#" download>下载 PDF</a>
+            <a class="gen-btn secondary" id="genOpen" href="#" target="_blank" rel="noopener">在新窗口预览</a>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script src="/static/auth-widget.js"></script>
+<script src="/static/generator.js"></script>
+</body>
+</html>

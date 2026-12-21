@@ -1,6 +1,10 @@
 # 本地运行环境（用 scripts/setup_env.sh + environment.yml 重建）
 env/
 
+# 本地构建产物与归档目录（不提交到仓库）
+dist/
+BAK/
+
 # 公开源数据集（用 tools/fetch_datasets.py 下载；构建好的数据集在 data/ 下）
 data/raw/
 
@@ -16,6 +20,7 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ipynb_checkpoints/
+data/order_no_cache.json
 
 # 训练运行目录（Ultralytics 默认输出）
 runs/
@@ -24,3 +29,9 @@ runs/
 .DS_Store
 .vscode/
 .idea/
+
+# 实时摄像头参考画面（在浏览器里点击“锁定签收框”生成，属于本地运行状态）
+configs/camera_reference.*
+
+# 手机端构建中间产物
+mobile_camera/build/

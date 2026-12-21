@@ -24,7 +24,23 @@ templates:
   # 新版 A4 打印回单（outputs/print，2480x3508）客户签收栏
   print_a4:
     slots:
-      - [0.379, 0.781, 0.710, 0.895]
+      # 按 outputs/print/receipt_with_qr.png（2480x3508）实测印刷框：
+      # x=940..1760, y=2740..3140 -> 归一化坐标
+      - [0.379032, 0.781072, 0.709677, 0.895096]
+    # 二维码图片（含 4 模块静区）在模板里的 300x300 方块，用于照片里按二维码
+    # 求解页面单应，避免纸张裁边检测失败时把签名栏投到错误位置。
+    qr_square: [0.772177, 0.799316, 0.893145, 0.884835]
+    qr_side: 300
+
+  # 新版 A4 打印回单双签版（与 outputs/print 模板一致）：客户中间、司机左侧
+  print_a4_dual:
+    slots:
+      - [0.379032, 0.781072, 0.709677, 0.895096]
+      - [0.060484, 0.781072, 0.362903, 0.895096]
+    roles: [customer, driver]
+    required: [true, true]
+    qr_square: [0.772177, 0.799316, 0.893145, 0.884835]
+    qr_side: 300
 
   # 真实回单常见版式：右下角客户签收栏（含少许容差）
   default:
@@ -36,3 +52,26 @@ templates:
     slots:
       - [0.50, 0.72, 0.96, 0.88]
       - [0.06, 0.72, 0.34, 0.88]
+    roles: [customer, driver]
+    required: [true, true]
+
+  standard_bottom_dual:
+    slots:
+      - [0.545, 0.760, 0.945, 0.845]
+      - [0.075, 0.760, 0.335, 0.845]
+    roles: [customer, driver]
+    required: [true, true]
+
+  wide_table_dual:
+    slots:
+      - [0.500, 0.800, 0.955, 0.880]
+      - [0.060, 0.800, 0.320, 0.880]
+    roles: [customer, driver]
+    required: [true, true]
+
+  compact_dual:
+    slots:
+      - [0.530, 0.700, 0.950, 0.800]
+      - [0.070, 0.700, 0.330, 0.800]
+    roles: [customer, driver]
+    required: [true, true]

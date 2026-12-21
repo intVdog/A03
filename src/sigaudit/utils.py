@@ -61,11 +61,6 @@ def _get_font(size: int):
     return font
 
 
-def _put_text_cn(img: np.ndarray, text: str, org: tuple[int, int], color, scale=0.6, thickness=1):
-    """单条中文文本（PIL 渲染；无字体时退化为 cv2 英文）。"""
-    draw_texts(img, [(text, org, color, max(12, int(28 * scale)))])
-
-
 def draw_texts(img: np.ndarray, items: list[tuple]) -> np.ndarray:
     """批量绘制文本：items = [(text, (x, y), (B,G,R), font_size), ...]
 
@@ -133,6 +128,18 @@ def annotate(img: np.ndarray, result: AuditResult) -> np.ndarray:
     verdict_cn = VERDICT_TEXT.get(result.verdict, result.verdict)
     f1 = max(26, int(bar_h * 0.30))
     f2 = max(17, int(bar_h * 0.20))
+    order_check = getattr(result, "order_check", None) or {}
+    if order_check.get("valid") is False:
+        title = "单号无效" if order_check.get("status") == "not_found" else "未识别到单号"
+        texts.append((title, (14, bar_top + int(bar_h * 0.04)), color, f1))
+        texts.append(("单号校验未通过，未执行签名检测",
+                      (14, bar_top + int(bar_h * 0.52)), (228, 228, 228), f2))
+        if result.reasons:
+            from .decision import REASON_TEXT
+
+            rs = "原因：" + "、".join(REASON_TEXT.get(r, r) for r in result.reasons)
+            texts.append((rs, (14, bar_top + int(bar_h * 0.75)), (252, 200, 200), f2))
+        return draw_texts(vis, texts)
     texts.append((verdict_cn, (14, bar_top + int(bar_h * 0.04)), color, f1))
     texts.append((f"检测 {result.stage1.top_score:.2f}", (14, bar_top + int(bar_h * 0.52)), (228, 228, 228), f2))
     texts.append((

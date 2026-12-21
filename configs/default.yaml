@@ -1,9 +1,13 @@
 # 物流回单智能签名审核系统 —— 默认配置
 # 每一节对应级联的一层，可单独替换
 
+# 审核/识别角色：只保留客户签收和防伪码，司机签字不参与审核/识别/界面。
+active_roles: [customer]
+
 detector:
-  # 检测器可替换：换成任意 ultralytics 权重或导出的 .onnx 即可
-  weights: weights/signature_yolo_best.pt
+  # 检测器可替换：任意 ultralytics 权重或导出的 .onnx 均可
+  # 默认用 ONNX（直接 onnxruntime，避免首次导入 ultralytics 约 30s）；改回 .pt 即用 PyTorch 权重
+  weights: weights/signature_yolo_best.onnx
   conf: 0.25
   iou: 0.5
   imgsz: 640
@@ -52,7 +56,7 @@ position:
   template: auto            # auto：按版面自动选模板；也可写模板名（如 print_a4）
   templates_path: configs/templates.yaml
   margin: 0.02              # 签名栏外扩比例（宽松画框）
-  min_overlap: 0.5
+  min_overlap: 0.35         # 客户签收栏位：签名框与栏位至少 35% 交集即可（原 0.5 偏严）
   require_center: true
   auto_min_iou: 0.9
 
@@ -61,10 +65,14 @@ quality:
   checkpoint: weights/quality_mobilenetv3s.pt
   device: cpu
   pad_ratio: 0.10           # ROI 按检测框外扩
+  closeup_pad_ratios: [0.05, 0.10, 0.20]  # 签名栏特写质量 TTA：多 ROI 裁切比例融合，降低单次边界波动导致的误转人工
   # 低光增强图的清晰度 pass 阈值（质量模型没见过增强域，概率整体下移；
-  # 0.70 由 59 张低光 ROI 标定：相对 0.85 多放行 4 张清晰签名、模糊误放行数量不变；
-  # null 表示不启用覆盖，恢复为质量模型的原阈值）
-  enhanced_clarity_hi: 0.70
+  # 原标定 0.70，此处按业务"减少待人工"再放宽到 0.65；null 表示恢复模型原阈值）
+  enhanced_clarity_hi: 0.65
+  # 质量模型双阈值覆盖：调小 pass 阈值，减少"清晰度/完整度已较好但仍落在中间区间"的转人工
+  thresholds:
+    clarity_hi: 0.90
+    completeness_hi: 0.30
   rule:                     # 规则评分器的阈值（由 calibrate_thresholds 标定）
     lap_var: 317.8610
     fill_ratio: 0.0972
@@ -100,6 +108,10 @@ decision:
   require_provenance: true    # 与 provenance.enabled 一起开
   weights:
     no_signature: 1.0
+    missing_signature: 1.0
+    duplicate_signature: 0.7
+    extra_signature: 0.8
+    slot_mismatch: 0.8
     position: 0.8
     blur: 0.7
     broken: 0.7
@@ -107,5 +119,30 @@ decision:
     low_det_conf: 0.5
     no_provenance: 1.0
     invalid_provenance: 1.0
+
+ocr:
+  provider: qwen                    # qwen=PP-OCRv4 失败时回退 Qwen3-VL-Plus；local=仅本地
+  model: qwen3-vl-plus
+  base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+  api_key: "sk-89d767d58cf4443cafaba5078460eff2"
+  timeout_s: 60
+  max_side: 1800
+  temperature: 0.01
+  max_tokens: 800
+  cache_size: 16
+
+database:
+  # 物流信息比对使用项目内 MySQL 8.4（库 logistics / 表 logistics_info）。
+  # 启动方式见 README 第 15 节；如需无 MySQL 运行可改回 backend: local。
+  enabled: true
+  backend: mysql
+  path: data/logistics_info.jsonl
+  host: 127.0.0.1
+  port: 3306
+  user: root
+  password: "123456"
+  name: logistics
+  table: logistics_info
+  connect_timeout: 3
 
 out_dir: outputs

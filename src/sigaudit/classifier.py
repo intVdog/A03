@@ -75,16 +75,21 @@ def handcraft_normalize(vec: np.ndarray, mean: np.ndarray, std: np.ndarray) -> n
     return (vec - mean) / std
 
 
-def prepare_input(roi_bgr: np.ndarray, size: int = 224):
-    """BGR ROI -> 归一化 CHW 张量（与训练保持一致）。"""
+def prepare_input_numpy(roi_bgr: np.ndarray, size: int = 224) -> np.ndarray:
+    """BGR ROI -> float32 NCHW（ONNX 路径使用，不导入 torch）。"""
     import cv2
-    import torch
 
     img = cv2.resize(roi_bgr, (size, size), interpolation=cv2.INTER_AREA)
     rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
     rgb = (rgb - IMAGENET_MEAN) / IMAGENET_STD
-    chw = np.transpose(rgb, (2, 0, 1))
-    return torch.from_numpy(np.ascontiguousarray(chw)).unsqueeze(0)
+    return np.ascontiguousarray(np.transpose(rgb, (2, 0, 1))[None]).astype(np.float32)
+
+
+def prepare_input(roi_bgr: np.ndarray, size: int = 224):
+    """BGR ROI -> 归一化 CHW 张量（与训练保持一致，PyTorch 模型使用）。"""
+    import torch
+
+    return torch.from_numpy(prepare_input_numpy(roi_bgr, size))
 
 
 # ------------------------------------------------------------------ 评分器
@@ -239,7 +244,7 @@ class OnnxMobileNetGrader(MobileNetGrader):
             "labels", {"clarity": ["clear", "blur"], "completeness": ["complete", "broken"]})
 
     def _probs(self, roi_bgr: np.ndarray, metrics: QualityMetrics) -> tuple[float, float]:
-        x = prepare_input(roi_bgr, self.size).numpy().astype(np.float32)
+        x = prepare_input_numpy(roi_bgr, self.size)
         hand = handcraft_normalize(np.asarray(metrics.vector(), dtype=np.float32),
                                    self.feat_mean, self.feat_std).astype(np.float32)[None, :]
         logit_c, logit_k = self.session.run(None, {"image": x, "handcraft": hand})
@@ -262,12 +267,18 @@ class QualityGrader:
         device: str = "cpu",
         pad_ratio: float = 0.10,
         enhanced_clarity_hi: float | None = None,
+        model_thresholds: dict[str, float] | None = None,
     ) -> None:
         self.mode = mode
         self.pad_ratio = pad_ratio
         # 增强图的清晰度概率整体下移（质量模型没见过增强域），
         # 用低光标定的 pass 阈值覆盖默认值；None = 不改。
         self.enhanced_clarity_hi = enhanced_clarity_hi
+        known = {"clarity_hi", "clarity_lo", "completeness_hi", "completeness_lo"}
+        self.model_thresholds = {
+            k: float(v) for k, v in (model_thresholds or {}).items()
+            if k in known and v is not None
+        }
         self.rule = RuleGrader(rule_thresholds or {})
         self.model: MobileNetGrader | None = None
         self.loaded_from = ""
@@ -288,14 +299,86 @@ class QualityGrader:
     def backend(self) -> str:
         return self.model.name if self.model else self.rule.name
 
-    def grade_box(self, img: np.ndarray, box, enhanced: bool = False) -> Stage3Result:
-        roi = crop_roi(img, box, self.pad_ratio)
+    def _base_thresholds(self) -> dict[str, float]:
+        thresholds = dict(self.model.thresholds) if self.model else {}
+        thresholds.update(self.model_thresholds)
+        return thresholds
+
+    def _grade_model(self, roi, metrics, enhanced: bool = False) -> Stage3Result:
+        """MobileNet 评分；低光/过曝增强图可用单独的清晰度阈值。"""
+        if self.model is None:
+            return self.rule.grade(roi, metrics)
+        thresholds = self._base_thresholds()
+        if enhanced and self.enhanced_clarity_hi is not None:
+            thresholds["clarity_hi"] = float(self.enhanced_clarity_hi)
+        return self.model.grade(roi, metrics, thresholds=thresholds)
+
+    def grade_box(self, img: np.ndarray, box, pad_ratio: float | None = None,
+                  pad_ratios=None, enhanced: bool = False) -> Stage3Result:
+        """质量分级。
+
+        - ``enhanced`` 为 True 时使用低光/过曝增强图重标定的清晰度阈值；
+        - ``pad_ratios`` 非空且 MobileNet 可用时启用多 ROI 裁切 TTA：同一检测框
+          按若干外扩比例分别裁切，对清晰度/完整性概率取平均后再进双阈值。
+          特写画面里签名框通常刚好卡住笔画，单次裁切稍微宽/窄就可能翻转边界；
+          多比例平均能降低这种波动，同时不会像单纯放宽阈值那样放过模糊签名。
+        """
+        use_model = bool(self.model and self.mode in ("auto", "mobilenet"))
+        if use_model and pad_ratios:
+            pads = [float(p) for p in pad_ratios if p >= 0]
+            if pads:
+                # 先跑默认 pad；两个头都已明确通过就不必再跑多裁切 TTA，
+                # 只有在边界/失败时才融合多比例，兼顾精度和实时帧率。
+                roi0 = crop_roi(img, box, self.pad_ratio)
+                if roi0.size:
+                    metrics0 = compute_metrics(roi0)
+                    first = self._grade_model(roi0, metrics0, enhanced)
+                    if first.clarity == "pass" and first.completeness == "pass":
+                        return first
+                return self._grade_box_tta(img, box, pads, enhanced=enhanced)
+        roi = crop_roi(img, box, self.pad_ratio if pad_ratio is None else pad_ratio)
         if roi.size == 0:
             return Stage3Result(clarity="skipped", completeness="skipped", grader=self.backend)
         metrics = compute_metrics(roi)
-        grader = self.model if (self.model and self.mode in ("auto", "mobilenet")) else self.rule
-        if enhanced and self.enhanced_clarity_hi is not None and grader is self.model:
-            thresholds = dict(self.model.thresholds)
+        if use_model:
+            return self._grade_model(roi, metrics, enhanced)
+        return self.rule.grade(roi, metrics)
+
+    def _grade_box_tta(self, img: np.ndarray, box, pads: list[float],
+                       enhanced: bool = False) -> Stage3Result:
+        import time
+        t0 = time.perf_counter()
+        samples: list[tuple[np.ndarray, object]] = []
+        for pad in pads:
+            roi = crop_roi(img, box, pad)
+            if roi.size == 0:
+                continue
+            samples.append((roi, compute_metrics(roi)))
+        if not samples:
+            return Stage3Result(clarity="skipped", completeness="skipped", grader=self.backend)
+        p_clear = []
+        p_complete = []
+        for roi, metrics in samples:
+            c, k = self.model._probs(roi, metrics)  # type: ignore[union-attr]
+            p_clear.append(float(c))
+            p_complete.append(float(k))
+        c_avg = float(np.mean(p_clear))
+        k_avg = float(np.mean(p_complete))
+        thresholds = self._base_thresholds()
+        if enhanced and self.enhanced_clarity_hi is not None:
             thresholds["clarity_hi"] = float(self.enhanced_clarity_hi)
-            return grader.grade(roi, metrics, thresholds=thresholds)
-        return grader.grade(roi, metrics)
+        clarity, c_conf = self.model._map(c_avg, thresholds["clarity_hi"], thresholds["clarity_lo"])  # type: ignore[union-attr]
+        completeness, k_conf = self.model._map(k_avg, thresholds["completeness_hi"], thresholds["completeness_lo"])  # type: ignore[union-attr]
+        # 显示用的传统指标取默认 pad（中间值）对应的 ROI，避免多组指标来回跳变
+        mid_idx = min(range(len(samples)), key=lambda i: abs(pads[i] - self.pad_ratio)) if len(samples) == len(pads) else len(samples) // 2
+        metrics = samples[mid_idx][1]
+        return Stage3Result(
+            clarity=clarity,
+            clarity_conf=c_conf,
+            completeness=completeness,
+            completeness_conf=k_conf,
+            metrics=metrics,
+            probs={"clear": c_avg, "complete": k_avg},
+            grader=self.model.name,  # type: ignore[union-attr]
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+        )
