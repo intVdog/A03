@@ -9,6 +9,7 @@
 
   const PATHS = {
     config: './data/pipeline.json',
+    qwen: './data/qwen.json',
     ocrKeys: './data/ppocr_keys.json',
     yolo: './models/signature_yolo_best.onnx',
     quality: './models/quality_mobilenetv3s.onnx',
@@ -113,8 +114,13 @@ customer_box、driver_box 分别是客户签名和司机签名在图片中的矩
         });
       }
       notify('加载配置');
-      const [cfg, keys] = await Promise.all([fetchJson(PATHS.config), fetchJson(PATHS.ocrKeys)]);
-      state.cfg = cfg;
+      const [cfg, keys, qwenCfg] = await Promise.all([
+        fetchJson(PATHS.config),
+        fetchJson(PATHS.ocrKeys),
+        // Qwen 调用配置单列在 data/qwen.json，未提供时自动退回本地推理。
+        fetchJson(PATHS.qwen).catch(() => ({})),
+      ]);
+      state.cfg = { ...cfg, qwen: (qwenCfg && typeof qwenCfg === 'object') ? qwenCfg : {} };
       state.keys = keys;
       state.hmacKey = await crypto.subtle.importKey(
         'raw', hexToBytes(cfg.key_hex), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'],

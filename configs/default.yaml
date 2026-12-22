@@ -120,16 +120,8 @@ decision:
     no_provenance: 1.0
     invalid_provenance: 1.0
 
-ocr:
-  provider: qwen                    # qwen=PP-OCRv4 失败时回退 Qwen3-VL-Plus；local=仅本地
-  model: qwen3-vl-plus
-  base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
-  api_key: "sk-89d767d58cf4443cafaba5078460eff2"
-  timeout_s: 60
-  max_side: 1800
-  temperature: 0.01
-  max_tokens: 800
-  cache_size: 16
+# Qwen3-VL-Plus 调用配置独立存放于 configs/qwen.yaml（含 API Key，不提交 git）
+qwen_config: configs/qwen.yaml
 
 database:
   # 物流信息比对使用项目内 MySQL 8.4（库 logistics / 表 logistics_info）。

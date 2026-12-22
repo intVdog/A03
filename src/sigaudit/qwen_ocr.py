@@ -1,7 +1,7 @@
 """Qwen3-VL-Plus 文字识别客户端（PP-OCRv4 失败时的保底识别）。
 
 通过阿里云百炼 OpenAI 兼容接口，一次识别回单中的单号、公司、日期和
-客户 / 司机签名姓名。API Key 从配置项 ocr.api_key 读取。
+客户 / 司机签名姓名。调用参数从独立配置文件 configs/qwen.yaml 读取。
 """
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from typing import Any
 import cv2
 import numpy as np
 
-from .config import OCRConfig
+from .config import QwenConfig
 
 DEFAULT_PROMPT = """你是物流回单文字识别引擎。请读取图片中的文字，提取以下字段：
 - order_time: 回单日期，格式 YYYY-MM-DD
@@ -38,7 +38,7 @@ _EMPTY = {
 
 
 class QwenOCR:
-    def __init__(self, cfg: OCRConfig) -> None:
+    def __init__(self, cfg: QwenConfig) -> None:
         self.cfg = cfg
         self.api_key = str(os.environ.get("QWEN_API_KEY") or cfg.api_key or "").strip()
         self._cache: OrderedDict[str, dict[str, str]] = OrderedDict()
@@ -46,7 +46,7 @@ class QwenOCR:
 
     @property
     def ready(self) -> bool:
-        return bool(self.cfg.provider == "qwen" and self.cfg.model and self.api_key)
+        return bool(self.cfg.enabled and self.cfg.model and self.cfg.base_url and self.api_key)
 
     def recognize(self, image: np.ndarray) -> dict[str, str] | None:
         """识别一张图；返回字段字典，网络/解析失败返回 None。"""

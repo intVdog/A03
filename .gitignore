@@ -33,5 +33,9 @@ runs/
 # 实时摄像头参考画面（在浏览器里点击“锁定签收框”生成，属于本地运行状态）
 configs/camera_reference.*
 
+# Qwen 调用配置（含 API Key，不提交到仓库）
+configs/qwen.yaml
+mobile_camera/assets/mobile/data/qwen.json
+
 # 手机端构建中间产物
 mobile_camera/build/

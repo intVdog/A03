@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import os
 from pathlib import Path
 from typing import Any
 
@@ -108,10 +109,10 @@ class ProvenanceConfig:
 
 
 @dataclass
-class OCRConfig:
-    """文字识别配置：PP-OCRv4 为主，失败时回退 Qwen3-VL-Plus。"""
+class QwenConfig:
+    """Qwen3-VL-Plus 调用配置，独立存放在 configs/qwen.yaml。"""
 
-    provider: str = "qwen"                 # qwen=失败时回退 Qwen；local=仅本地
+    enabled: bool = True
     model: str = "qwen3-vl-plus"
     base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     api_key: str = ""
@@ -142,6 +143,39 @@ class DatabaseConfig:
         return self
 
 
+def _qwen_config_path(main_path: str | Path, raw: dict[str, Any]) -> Path:
+    """定位独立的 Qwen 调用配置文件。
+
+    优先级：SIGAUDIT_QWEN_CONFIG / QWEN_CONFIG 环境变量、主配置的 qwen_config、
+    项目默认 configs/qwen.yaml。相对路径先按主配置所在目录解析，再按项目根目录解析。
+    """
+    env = os.environ.get("SIGAUDIT_QWEN_CONFIG") or os.environ.get("QWEN_CONFIG")
+    rel = env or raw.get("qwen_config") or "configs/qwen.yaml"
+    p = Path(str(rel)).expanduser()
+    if p.is_absolute():
+        return p
+    main = Path(main_path).resolve()
+    root = Path(__file__).resolve().parents[2]
+    for base in (main.parent, root):
+        cand = base / p
+        if cand.is_file():
+            return cand.resolve()
+    return (root / p).resolve()
+
+
+def _load_qwen_config(main_path: str | Path, raw: dict[str, Any]) -> tuple[QwenConfig, Path]:
+    path = _qwen_config_path(main_path, raw)
+    data: dict[str, Any] = {}
+    if path.is_file():
+        loaded = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        if isinstance(loaded, dict):
+            data = loaded
+    inline = raw.get("qwen") if isinstance(raw.get("qwen"), dict) else {}
+    merged = {**inline, **data}
+    known = set(QwenConfig.__dataclass_fields__)  # type: ignore[attr-defined]
+    return QwenConfig(**{k: v for k, v in merged.items() if k in known}), path
+
+
 @dataclass
 class PipelineConfig:
     detector: DetectorConfig = field(default_factory=DetectorConfig)
@@ -152,7 +186,8 @@ class PipelineConfig:
     llm: LLMConfig = field(default_factory=LLMConfig)
     decision: DecisionPolicy = field(default_factory=DecisionPolicy)
     database: DatabaseConfig = field(default_factory=DatabaseConfig)
-    ocr: OCRConfig = field(default_factory=OCRConfig)
+    qwen_config: str = "configs/qwen.yaml"
+    qwen: QwenConfig = field(default_factory=QwenConfig)
     # 审核角色：当前产品只审核客户签收和防伪码，司机签字不输出/不参与判定。
     active_roles: list[str] = field(default_factory=lambda: ["customer"])
     out_dir: str = "outputs"
@@ -161,7 +196,11 @@ class PipelineConfig:
     def from_yaml(cls, path: str | Path) -> "PipelineConfig":
         with open(path, "r", encoding="utf-8") as f:
             raw = yaml.safe_load(f) or {}
-        return cls.from_dict(raw)
+        cfg = cls.from_dict(raw)
+        qwen_cfg, qwen_path = _load_qwen_config(path, raw)
+        cfg.qwen = qwen_cfg
+        cfg.qwen_config = str(qwen_path)
+        return cfg
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "PipelineConfig":
@@ -178,7 +217,8 @@ class PipelineConfig:
             llm=pick(LLMConfig, raw.get("llm")),
             decision=DecisionPolicy.from_dict(raw.get("decision")),
             database=pick(DatabaseConfig, raw.get("database")).resolved(),
-            ocr=pick(OCRConfig, raw.get("ocr")),
+            qwen_config=str(raw.get("qwen_config") or "configs/qwen.yaml"),
+            qwen=pick(QwenConfig, raw.get("qwen")),
             active_roles=list(raw.get("active_roles", ["customer"]) or []),
             out_dir=raw.get("out_dir", "outputs"),
         )

@@ -319,7 +319,7 @@ def append_camera_frame(sid: str, result: "AuditResult", image_bytes: bytes = b"
 def _qwen_ocr() -> QwenOCR | None:
     global QWEN_OCR
     if QWEN_OCR is None and CFG is not None:
-        QWEN_OCR = QwenOCR(CFG.ocr)
+        QWEN_OCR = QwenOCR(CFG.qwen)
     return QWEN_OCR
 
 
@@ -1618,9 +1618,10 @@ def main() -> int:
     _ = PIPE.position  # 预热：模板库
     qwen = _qwen_ocr()
     if qwen is not None and qwen.ready:
-        print(f"[webapp] 文字识别: PP-OCRv4 为主，失败时回退 Qwen {CFG.ocr.model}", flush=True)
-    elif CFG.ocr.provider == "qwen":
-        print("[webapp] 文字识别: PP-OCRv4（未配置 ocr.api_key，无 Qwen 保底）", flush=True)
+        print(f"[webapp] 文字识别: PP-OCRv4 为主，失败时回退 Qwen {CFG.qwen.model}"
+              f"（配置 {CFG.qwen_config}）", flush=True)
+    elif CFG.qwen.enabled:
+        print(f"[webapp] 文字识别: PP-OCRv4（未配置 {CFG.qwen_config} 或无 api_key，无 Qwen 保底）", flush=True)
     # 预热两种本地 OCR 配置，避免第一张回单额外承担模型加载时间。
     try:
         from sigaudit.ocr import get_engine, get_fast_engine

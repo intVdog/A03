@@ -41,7 +41,8 @@ APK 内含检测模型和推理引擎，流程一至流程四正常情况下在�
 - `models/quality_mobilenetv3s.onnx` + `models/quality_mobilenetv3s.json`：签名清晰度/完整性质量模型。
 - `models/ch_PP-OCRv4_rec_infer.onnx` + `data/ppocr_keys.json`：客户签名姓名识别。
 - `js/zxing_reader.wasm` + `js/zxing-reader.js`：防伪二维码识别。
-- `data/pipeline.json`：签名栏模板、检测校准、质量阈值、决策权重、防伪密钥和 Qwen3-VL-Plus 兜底配置。
+- `data/pipeline.json`：签名栏模板、检测校准、质量阈值、决策权重和防伪密钥。
+- `data/qwen.json`：Qwen3-VL-Plus 调用配置，含 API Key，不提交到 git；模板为 `mobile_camera/qwen.example.json`。未提供时自动跳过 Qwen 兜底。
 - `ort/ort.wasm.min.js` + `ort/ort-wasm-simd-threaded.wasm` + `ort/ort-wasm-simd-threaded.mjs`：ONNX Runtime Web。
 
 本地处理流程：
@@ -58,7 +59,7 @@ APK 内含检测模型和推理引擎，流程一至流程四正常情况下在�
 
 限制说明：
 
-- Qwen3-VL-Plus 作为 YOLO 漏检和姓名识别失败时的兜底，客户端逻辑与配置已打包进 APK，调用 DashScope 接口需要联网。当前 API Key 随 `data/pipeline.json` 打包，存在被提取的风险；正式发布建议改由服务端代理。Qwen 失败时继续使用本地 YOLO/PP-OCR 结果。
+- Qwen3-VL-Plus 作为 YOLO 漏检和姓名识别失败时的兜底，调用参数从 `data/qwen.json` 读取并随 APK 打包，调用 DashScope 接口需要联网。该配置文件已加入 `.gitignore`，不会进入代码仓库，但仍存在从 APK 提取的风险；正式发布建议改由服务端代理。Qwen 失败或未配置时继续使用本地 YOLO/PP-OCR 结果。
 - 服务端的 YOLO 低置信切片/提示框恢复没有移植；手机端使用整图 YOLO 推理。
 - 签名栏位置使用随包模板和检测框/二维码几何匹配，没有完整移植服务端 OpenCV 版面分析；模板或二维码不可用时可关闭“签名栏检测”。
 - 4K 取景和高分辨率二维码帧依赖设备和 WebView 支持；不支持时会回退到 1080p，极小的屏幕二维码仍可能无法解码。
@@ -97,6 +98,12 @@ HOST=0.0.0.0 ./start.sh
 核对状态在识别信息卡上显示为 `核对 通过`、`核对 信息不匹配`、`核对 单号不存在` 等；未开启“核对信息”时显示 `核对 未启用`。单号格式错误会在防伪阶段直接显示 `单号格式不正确`，不会发起服务端查询。
 
 ## 重新构建
+
+构建前确认 Qwen 调用配置存在。首次使用可从模板复制并填写 API Key；不配置时 APK 仍可构建，只是不启用 Qwen 兜底：
+
+```bash
+cp mobile_camera/qwen.example.json mobile_camera/assets/mobile/data/qwen.json
+```
 
 当前环境已安装独立工具链到 `env/android-tools` 和 `env/android-sdk`。可直接运行：
 

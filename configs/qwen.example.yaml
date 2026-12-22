@@ -1,0 +1,12 @@
+# Qwen3-VL-Plus 文字识别调用配置模板。
+# 复制为 configs/qwen.yaml 并填写 api_key；qwen.yaml 已加入 .gitignore。
+# 未提供 qwen.yaml 或 api_key 为空时，服务端只使用本地 PP-OCRv4。
+enabled: true
+model: qwen3-vl-plus
+base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+api_key: ""
+timeout_s: 60
+max_side: 1800
+temperature: 0.01
+max_tokens: 800
+cache_size: 16
