@@ -37,10 +37,21 @@ mkdir -p build/classes build/dex build/gen
   --java build/gen \
   --min-sdk-version 26 \
   --target-sdk-version 34 \
-  --version-code 9 \
-  --version-name 2.0.7 \
+  --version-code 10 \
+  --version-name 2.0.8 \
   -0 wasm \
   -0 onnx
+
+# Windows（Git Bash/MSYS）下 aapt2.exe 会把 assets 路径写成反斜杠，Android 的 AssetManager
+# 按正斜杠查找会读不到；用同目录脚本规范化未签名 APK 的 ZIP 文件名（Linux/macOS 上无操作）。
+if command -v python3 >/dev/null 2>&1; then
+  python3 "$HERE/fix_zip_names.py" build/base.apk
+elif command -v python >/dev/null 2>&1; then
+  python "$HERE/fix_zip_names.py" build/base.apk
+else
+  echo "找不到 python：构建需要 python 规范化 ZIP 文件名" >&2
+  exit 1
+fi
 
 mapfile -t JAVA_SOURCES < <(find src build/gen -name '*.java' -print)
 "$JDK/bin/javac" -source 8 -target 8 -encoding UTF-8 \

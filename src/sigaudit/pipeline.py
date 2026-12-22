@@ -399,6 +399,14 @@ class SignatureAuditPipeline:
             result.stage2.status = "fail"
             result.stage2.reason = "未检测到签名，无法做位置校验"
             result.stage2.method = position.method
+            # 未能检出签名时也给出单签模板的候选签名栏用于展示（不改 status）。
+            if (store is not None and resolved_template and not multi_mode
+                    and resolved_template in store.templates):
+                _, slot_meta = store.get_slot_meta(
+                    resolved_template, work.shape[1], work.shape[0])
+                if slot_meta:
+                    result.stage2.template = resolved_template
+                    result.stage2.slot = slot_meta[0]["rect"]
         else:
             result.stage2 = position.check(
                 result.stage1.best,
@@ -614,7 +622,11 @@ class SignatureAuditPipeline:
             if rect:
                 slot.rect = rect  # type: ignore[assignment]
                 changed = True
-        if getattr(result, "stage2", None) is not None and result.stage2.slot and 0 in mapped:
+        if (getattr(result, "stage2", None) is not None
+                and not getattr(result.multisign, "enabled", False)
+                and 0 in mapped):
+            # 位置校验失败/未检出签名时 stage2.slot 可能是 None 或仅为近似模板框；
+            # QR 反解得到更准确的原图签名栏坐标后，一并补上展示框。
             result.stage2.slot = mapped[0]  # type: ignore[assignment]
             changed = True
         if changed:

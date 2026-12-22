@@ -1,7 +1,7 @@
 /* 物流回单检测 - Android 端本地推理流水线。
  *
  * 流程 1-4 全部在 WebView 内使用 ONNX Runtime Web 完成：
- *   二维码/HMAC 防伪 -> YOLO 签名检测 -> 签名栏位 -> 质量分级 -> 本地 OCR 客户名
+ *   二维码/HMAC 防伪（含单号格式） -> YOLO 签名检测 -> 签名栏位 -> 质量分级 -> 本地 OCR 客户名
  * 流程 5 只从 7861 拉取物流记录，由页面在安卓端完成字段比对。
  */
 (() => {
@@ -16,6 +16,9 @@
   };
   const IMAGENET_MEAN = [0.485, 0.456, 0.406];
   const IMAGENET_STD = [0.229, 0.224, 0.225];
+  // 物流单号格式：YD + YYYYMMDD + 不少于三位序号（服务端 next_order_no 的格式）。
+  // 只在本地校验格式；单号是否存在、信息是否一致只在“核对信息”步骤查询服务端。
+  const ORDER_NO_PATTERN = /^YD\d{8}\d{3,}$/;
   const FIELD_LABELS = [
     ['company', '公司'],
     ['order_no', '单号'],
@@ -39,7 +42,6 @@ customer_box、driver_box 分别是客户签名和司机签名在图片中的矩
     initPromise: null,
     cfg: null,
     keys: null,
-    registry: null,
     templates: null,
     sessions: null,
     hmacKey: null,
@@ -114,7 +116,6 @@ customer_box、driver_box 分别是客户签名和司机签名在图片中的矩
       const [cfg, keys] = await Promise.all([fetchJson(PATHS.config), fetchJson(PATHS.ocrKeys)]);
       state.cfg = cfg;
       state.keys = keys;
-      state.registry = new Set((cfg.registry || []).map((x) => String(x)));
       state.hmacKey = await crypto.subtle.importKey(
         'raw', hexToBytes(cfg.key_hex), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'],
       );
@@ -435,6 +436,10 @@ customer_box、driver_box 分别是客户签名和司机签名在图片中的矩
     return `{${pieces.join(',')}}`;
   }
 
+  function isValidOrderNoFormat(value) {
+    return ORDER_NO_PATTERN.test(String(value || '').trim());
+  }
+
   async function verifyToken(token) {
     const raw = String(token || '').replace(/^\ufeff/, '').trim();
     const die = (reason) => ({ valid: false, payload: null, reason, format: '' });
@@ -468,7 +473,7 @@ customer_box、driver_box 分别是客户签名和司机签名在图片中的矩
         id: orderNo, customer_name: customerName, company, date,
         code: values['校验码'].toUpperCase(), format: 'SR2',
       };
-      if (!state.registry.has(orderNo)) return { valid: false, payload, reason: '订单未在签发登记表中', format: 'SR2' };
+      if (!isValidOrderNoFormat(orderNo)) return { valid: false, payload, reason: '单号格式不正确', format: 'SR2' };
       return { valid: true, payload, reason: '', format: 'SR2' };
     }
     const parts = raw.split('.');
@@ -490,9 +495,7 @@ customer_box、driver_box 分别是客户签名和司机签名在图片中的矩
       return die('载荷解析失败');
     }
     const orderId = String(payload.id || payload.order_no || '');
-    if (!orderId || !state.registry.has(orderId)) {
-      return { valid: false, payload, reason: '订单未在签发登记表中', format: 'SR1' };
-    }
+    if (!isValidOrderNoFormat(orderId)) return { valid: false, payload, reason: '单号格式不正确', format: 'SR1' };
     return { valid: true, payload, reason: '', format: 'SR1' };
   }
 
@@ -1965,6 +1968,7 @@ customer_box、driver_box 分别是客户签名和司机签名在图片中的矩
     isReady,
     detect,
     matchInfo,
+    isValidOrderNoFormat,
     _debug: { state },
   };
 })();

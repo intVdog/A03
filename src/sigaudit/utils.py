@@ -97,18 +97,38 @@ def annotate(img: np.ndarray, result: AuditResult) -> np.ndarray:
         cv2.rectangle(vis, (x1, y1), (x2, y2), qc, 3)
         texts.append((f"防伪码 {prov.status}", (x1 + 4, max(2, y1 - 32)), qc, 24))
 
-    # 签名栏（阶段2）
-    slot = result.stage2.slot
+    # 签名栏（阶段2 单签）。位置判定失败时仍把展示框画出来；第6步信息比对
+    # 通过后第4步按通过显示，但不改写 stage2 的原始判定值，保留追溯信息。
+    info_passed = (getattr(result, "info_match", None) or {}).get("status") == "match"
+    verified_pos = info_passed
+    def _draw_slot(rect, tag):
+        x1, y1, x2, y2 = [int(v) for v in rect]
+        slot_color = PALETTE["pass"] if verified_pos else (255, 170, 0)
+        cv2.rectangle(vis, (x1, y1), (x2, y2), slot_color, 3)
+        if verified_pos:
+            tag = tag + " · 通过"
+        texts.append((tag, (x1 + 6, max(2, y1 - 34)), slot_color, 26))
+
+    slot = getattr(result.stage2, "slot", None)
     if slot:
-        x1, y1, x2, y2 = [int(v) for v in slot]
-        cv2.rectangle(vis, (x1, y1), (x2, y2), (255, 170, 0), 3)
         if result.stage2.method == "layout":
             tag = "签名栏(版面分析)"
         elif result.stage2.template:
             tag = f"签名栏(模板:{result.stage2.template})"
         else:
             tag = "签名栏(模板)"
-        texts.append((tag, (x1 + 6, max(2, y1 - 34)), (255, 170, 0), 26))
+        _draw_slot(slot, tag)
+
+    # 多签/客户签收栏位：逐栏绘制，包含未启用角色仍保留的模板框。此前只画
+    # stage2.slot，多签时 stage2 在会签模式下为 skipped/None，导致标注预览没有栏框。
+    multisign = getattr(result, "multisign", None)
+    if multisign is not None and getattr(multisign, "enabled", False):
+        from .schema import ROLE_TEXT
+
+        for s in multisign.slots:
+            if not s.rect:
+                continue
+            _draw_slot(s.rect, f"签名栏({ROLE_TEXT.get(s.role, s.role)})")
 
     # 检测框（阶段1）
     for i, det in enumerate(result.stage1.detections):
@@ -142,9 +162,48 @@ def annotate(img: np.ndarray, result: AuditResult) -> np.ndarray:
         return draw_texts(vis, texts)
     texts.append((verdict_cn, (14, bar_top + int(bar_h * 0.04)), color, f1))
     texts.append((f"检测 {result.stage1.top_score:.2f}", (14, bar_top + int(bar_h * 0.52)), (228, 228, 228), f2))
+    # 第4/5步状态：只看第6步信息比对是否通过。通过时两步都显示通过；
+    # 未通过/转人工时保留原始状态，原始 skipped 显示为“待人工”。
+    # 这里只改标注文字，不改写 result 中的检测值。
+    status_cn = {
+        "pass": "通过", "fail": "不通过", "manual": "待人工",
+        "uncertain": "待人工", "skipped": "待人工",
+    }
+
+    # 第4步在多签/客户签收栏位模式下按各栏位汇总（与网页流程一致）；
+    # 单签模式使用 stage2 的位置结果。这只影响标注显示，不改原始数据。
+    multisign = getattr(result, "multisign", None)
+    if multisign is not None and getattr(multisign, "enabled", False):
+        multi_raw = "pass"
+        if any([multisign.missing_roles, multisign.slot_mismatch_roles,
+                multisign.quality_fail_roles, multisign.extras]):
+            multi_raw = "fail"
+        elif multisign.quality_uncertain_roles:
+            multi_raw = "manual"
+        position_raw = multi_raw
+        position_label = "客户签收栏位"
+    else:
+        position_raw = result.stage2.status
+        position_label = "位置"
+    # 第5步与网页流程一致：按顶层质量分级结果显示（单签/多签同一口径），
+    # 任何一项 fail → 不通过；否则任意 uncertain → 待人工；两项 pass → 通过；
+    # 其余（含 skipped）→ 待人工。
+    quality_raw = ("fail" if "fail" in (s3.clarity, s3.completeness) else
+                   "manual" if "uncertain" in (s3.clarity, s3.completeness) else
+                   "pass" if s3.clarity == "pass" and s3.completeness == "pass" else
+                   "manual")
+
+    shown_position = "pass" if info_passed else ("manual" if position_raw in ("skipped", "uncertain", "manual")
+                                                  else position_raw)
+    shown_quality = "pass" if info_passed else ("manual" if quality_raw in ("skipped", "uncertain", "manual")
+                                                 else quality_raw)
     texts.append((
-        f"位置 {result.stage2.status} | 清晰度 {s3.clarity} | 完整性 {s3.completeness} | "
-        f"{result.total_ms:.0f}ms", (150, bar_top + int(bar_h * 0.52)), (228, 228, 228), f2))
+        f"{position_label} {status_cn.get(shown_position, shown_position)} | 质量分级 {status_cn.get(shown_quality, shown_quality)} | "
+        f"{result.total_ms:.0f}ms",
+        (150, bar_top + int(bar_h * 0.52)), (228, 228, 228), f2))
+    if info_passed:
+        texts.append(("信息核验通过：第4步签名栏检测 / 第5步质量分级按通过显示",
+                      (150, bar_top + int(bar_h * 0.75)), (125, 230, 200), f2))
     if result.reasons:
         from .decision import REASON_TEXT
 

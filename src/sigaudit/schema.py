@@ -78,7 +78,8 @@ class Stage2Result:
     reason: str = ""
     center_in_slot: bool | None = None
     overlap: float = 0.0        # 检测框与签名栏的面积交集比（以检测框为分母）
-    slot: tuple | None = None   # 命中的签名栏矩形（像素）
+    slot: tuple | None = None   # 签名栏展示矩形：通过时为命中栏，不通过时保留最佳/模板候选
+    # 供界面叠加与标注绘制签名栏框；是否通过只看 status，框的存在与否不代表通过。
     template: str = ""
     method: str = ""            # template | layout | none
     elapsed_ms: float = 0.0
@@ -278,6 +279,13 @@ class AuditResult:
     sign_text: dict[str, str] = field(default_factory=dict)
     info_match: dict[str, Any] = field(default_factory=dict)
     order_check: dict[str, Any] = field(default_factory=dict)
+    # 流程第六步“信息核验”通过时，按业务规则忽略第 4 步签名栏位置/栏位
+    # 和第 5 步质量分级对最终判决的影响；原始检测结果保留，此字段只记录哪些
+    # 判决因素被忽略，以及忽略前的判决，便于审计追溯。
+    info_verified: bool = False
+    ignored_checks: list[str] = field(default_factory=list)
+    pre_info_verdict: str = ""
+    pre_info_reasons: list[str] = field(default_factory=list)
     total_ms: float = 0.0
     error: str = ""
 
@@ -305,6 +313,9 @@ class AuditResult:
             "quality_fail_roles": ";".join(self.multisign.quality_fail_roles),
             "customer_name": self.sign_text.get("customer", ""),
             "info_match": self.info_match.get("status", ""),
+            "info_verified": self.info_verified,
+            "ignored_checks": ";".join(self.ignored_checks),
+            "pre_info_verdict": self.pre_info_verdict,
             "position": self.stage2.status,
             "overlap": round(self.stage2.overlap, 4),
             "clarity": self.stage3.clarity,

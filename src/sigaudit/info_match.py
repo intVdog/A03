@@ -233,10 +233,113 @@ def match_info(recognized: dict[str, Any], cfg: DatabaseConfig) -> dict[str, Any
     }
 
 
+# 第六步信息核验通过时，第 4 步（签名栏位置 / 客户签收栏位）和第 5 步
+# （质量分级）只保留原始证据，不再作为最终判决的否决或转人工原因。
+# 第 1 步防伪、第 2 步单号有效性、第 3 步是否检出签名以及检测置信度仍然生效。
+_INFO_REASONS = {
+    "info_mismatch", "info_not_found", "no_order_no", "db_error", "info_partial",
+}
+_IGNORED_REASON_PREFIXES = (
+    "position",                 # position / position_unchecked
+    "blur", "broken",           # 单签与 _customer/_driver 角色后缀
+    "uncertain_quality",
+    "missing_signature",        # 多签必填栏位缺失（客户签收栏位判定）
+    "slot_mismatch", "duplicate_signature", "extra_signature",
+)
+_MANUAL_ONLY_REASONS = {"low_det_conf", "consensus_uncertain"}
+
+
+def _ignored_by_info_match(reason: str) -> bool:
+    return any(reason == prefix or reason.startswith(prefix + "_")
+               for prefix in _IGNORED_REASON_PREFIXES)
+
+
+def _remember_pre_info(result: Any) -> None:
+    """只记录一次进入第六步前的判决，供被忽略后仍可审计原始结论。"""
+    if not getattr(result, "pre_info_verdict", ""):
+        result.pre_info_verdict = result.verdict
+        result.pre_info_reasons = list(result.decision.reasons or result.reasons or [])
+
+
+def _apply_verified_override(result: Any) -> None:
+    """信息核验通过：去掉第 4、5 步对判决的影响并重算最终结论与风险。"""
+    from .decision import DecisionPolicy, REASON_TEXT, derive_category
+
+    policy = DecisionPolicy()
+    reasons = [r for r in (result.decision.reasons or result.reasons or [])
+               if r not in _INFO_REASONS and not _ignored_by_info_match(r)]
+
+    # 无签名属于第 3 步“签名检测”，不得被第 4、5 步的忽略规则掩盖。
+    if not result.stage1.has_signature or result.stage1.best is None:
+        if "no_signature" not in reasons:
+            reasons.append("no_signature")
+    else:
+        # 位置/质量失败时决策层会提前返回，原本不会写入低置信转人工；
+        # 现在这些失败已被忽略，需要按第 3 步的检测置信度补做一次判断。
+        try:
+            top_score = float(result.stage1.top_score)
+        except (TypeError, ValueError, AttributeError):
+            top_score = 1.0
+        low_conf = top_score < policy.manual_below_score
+        multisign = getattr(result, "multisign", None)
+        if multisign is not None and getattr(multisign, "enabled", False):
+            # 与多签决策一致：逐栏看已分配签名的检测置信度。
+            low_conf = low_conf or any(
+                getattr(s, "signed", False) and s.det_score < policy.manual_below_score
+                for s in (getattr(multisign, "slots", None) or [])
+            )
+        if low_conf and "low_det_conf" not in reasons:
+            reasons.append("low_det_conf")
+
+    if reasons:
+        if all(r in _MANUAL_ONLY_REASONS for r in reasons):
+            verdict = "manual"
+        else:
+            verdict = "reject"
+    else:
+        verdict = "pass"
+
+    def _weight(code: str) -> float:
+        if code in policy.weights:
+            return float(policy.weights[code])
+        for base in ("missing_signature", "duplicate_signature", "slot_mismatch",
+                     "blur", "broken"):
+            if code.startswith(base + "_"):
+                return float(policy.weights.get(base, 0.7))
+        return float(policy.weights.get("uncertain", 0.35))
+
+    if verdict == "pass":
+        score = float(getattr(result.stage1, "top_score", 1.0) or 0.0)
+        risk = max(0.0, 1.0 - min(score, 1.0))
+    else:
+        risk = min(1.0, sum(_weight(r) for r in reasons))
+
+    result.info_verified = True
+    result.ignored_checks = ["position", "quality"]
+    result.decision.verdict = verdict
+    result.decision.reasons = reasons
+    result.decision.risk = round(risk, 4)
+    result.verdict = verdict
+    result.reasons = reasons
+    result.category, result.category_detail = derive_category(
+        result.stage1.has_signature, verdict, reasons
+    )
+
+
 def apply_info_match(result: Any, info: dict[str, Any]) -> None:
-    """把数据库比对结果并入最终判决和原因。"""
+    """把数据库比对结果并入最终判决和原因。
+
+    信息核验为 ``match`` 时，按业务规则忽略第 4 步签名栏位置/栏位和第 5 步
+    质量分级的失败结果。原始 stage2/stage3/multisign 检测值不改写，原始
+    判决保存在 ``pre_info_verdict`` / ``pre_info_reasons``。
+    """
     status = info.get("status")
-    if not status or status in ("match", "disabled"):
+    if not status or status == "disabled":
+        return
+    _remember_pre_info(result)
+    if status == "match":
+        if not getattr(result, "info_verified", False):
+            _apply_verified_override(result)
         return
     reason = {
         "mismatch": "info_mismatch",

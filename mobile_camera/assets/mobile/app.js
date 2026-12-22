@@ -428,7 +428,7 @@
     let data = {};
     try { data = await response.json(); } catch (e) { data = {}; }
     if (response.status === 404) {
-      return { status: 'not_found', summary: '单号无效', fields: [], record: null };
+      return { status: 'not_found', summary: '单号不存在', fields: [], record: null };
     }
     if (!response.ok) throw new Error(data.error || `信息查询失败（HTTP ${response.status}）`);
     if (!data.ok || !data.record) throw new Error(data.error || '物流记录不存在');
@@ -448,7 +448,10 @@
     if (hasReasonPrefix(reasons, 'no_signature')) return '未检测到签名';
     if (hasReasonPrefix(reasons, 'missing_signature')) return '缺少签名栏';
     if (reasons.includes('no_provenance')) return '未检测到防伪码';
-    if (reasons.includes('invalid_provenance')) return '防伪码校验失败';
+    if (reasons.includes('invalid_provenance')) {
+      if (payload.provenance && payload.provenance.reason === '单号格式不正确') return '单号格式不正确';
+      return '防伪码校验失败';
+    }
     if (hasReasonPrefix(reasons, 'broken')) return '字迹不完整';
     if (hasReasonPrefix(reasons, 'blur')) return '字迹模糊';
     if (hasReasonPrefix(reasons, 'slot_mismatch')) return '签名偏离签名栏';
@@ -456,7 +459,7 @@
     if (reasons.includes('duplicate_signature')) return '重复签名';
     if (reasons.includes('extra_signature')) return '发现额外签名';
     if (reasons.includes('info_mismatch')) return '信息不匹配';
-    if (reasons.includes('info_not_found')) return '单号无效';
+    if (reasons.includes('info_not_found')) return '单号不存在';
     if (reasons.includes('no_order_no')) return '未识别到单号';
     if (reasons.includes('db_error')) return '信息比对失败';
     if (reasons.includes('info_partial')) return '部分信息无法比对';
@@ -489,7 +492,7 @@
     const status = info.status || '';
     if (status === 'match') return flow;
     if (status === 'mismatch') return { verdict: 'reject', text: '信息不匹配', color: 'red' };
-    if (status === 'not_found') return { verdict: 'reject', text: '单号无效', color: 'red' };
+    if (status === 'not_found') return { verdict: 'reject', text: '单号不存在', color: 'red' };
     if (status === 'partial') return { verdict: 'manual', text: '部分信息无法比对', color: 'yellow' };
     if (status === 'no_order_no') return { verdict: 'manual', text: '未识别到单号', color: 'yellow' };
     if (status === 'db_error' || status === 'disabled') return { verdict: 'manual', text: '信息比对不可用', color: 'yellow' };
@@ -661,7 +664,10 @@
     if (!infoCompany) return;
     const p = payload || {};
     const prov = p.provenance || {};
-    infoCompany.textContent = String(p.company || '').trim() || '—';
+    // 优先显示识别/二维码结果；核对已开启并取回服务端记录时，旧版缺少公司字段的
+    // 二维码回单用记录中的公司兜底（不改变核对结论，也不影响防伪状态）。
+    const record = (info && info.record) || {};
+    infoCompany.textContent = String(p.company || record.company || '').trim() || '—';
     infoOrder.textContent = String(p.order_no || (prov.payload && prov.payload.id) || '').trim() || '—';
     infoDate.textContent = formatInfoDate(p.order_time || (prov.payload && prov.payload.date)) || '—';
     infoCustomer.textContent = String((p.sign_text && p.sign_text.customer) || '').trim() || '—';
@@ -678,11 +684,11 @@
     let matchCls = 'muted';
     if (payload && state.settings.verifyInfo) {
       const status = info && info.status;
-      if (status === 'match') { matchText = '一致'; matchCls = 'ok'; }
-      else if (status === 'mismatch') { matchText = '不一致'; matchCls = 'err'; }
-      else if (status === 'partial') { matchText = '部分信息'; matchCls = 'warn'; }
-      else if (status === 'not_found') { matchText = '单号无效'; matchCls = 'err'; }
-      else if (status === 'no_order_no') { matchText = '无单号'; matchCls = 'warn'; }
+      if (status === 'match') { matchText = '通过'; matchCls = 'ok'; }
+      else if (status === 'mismatch') { matchText = '信息不匹配'; matchCls = 'err'; }
+      else if (status === 'partial') { matchText = '部分信息无法比对'; matchCls = 'warn'; }
+      else if (status === 'not_found') { matchText = '单号不存在'; matchCls = 'err'; }
+      else if (status === 'no_order_no') { matchText = '未识别到单号'; matchCls = 'warn'; }
       else if (status === 'db_error') { matchText = '查询失败'; matchCls = 'warn'; }
       else if (status === 'disabled') { matchText = '未启用'; matchCls = 'muted'; }
       else if (p.verdict === 'reject') { matchText = '未核对'; matchCls = 'muted'; }
