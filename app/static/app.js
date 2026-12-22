@@ -42,14 +42,13 @@
   };
 
   function infoVerified(p) {
-    return !!(p && p.info_verified);
+    return !!(p && p.info_match && p.info_match.status === 'match');
   }
 
   // 信息核验通过时，第 4/5 步按业务规则视同通过展示；原始检测数值仍保留
   // 在 payload 的 stage2/stage3/multisign 中供核对，不改写原始结果。
   function checkPassedByInfo(p, name) {
-    return infoVerified(p) && Array.isArray(p.ignored_checks)
-      && p.ignored_checks.includes(name);
+    return infoVerified(p);
   }
 
   const SHORT_REASON = {
@@ -1077,8 +1076,8 @@
       if (oc.valid === false) {
         const why = oc.status === 'no_order_no' ? '未识别到单号' : '单号无效';
         list.appendChild(flowItem(next(), '签名检测', 'skipped', `${why}，未执行签名检测`, null));
-        list.appendChild(flowItem(next(), '签名栏位置', 'skipped', `${why}，未执行位置校验`, null));
-        list.appendChild(flowItem(next(), '质量分级', 'skipped', `${why}，未执行质量分级`, null));
+        list.appendChild(flowItem(next(), '签名栏位置', 'uncertain', `${why}，未执行位置校验`, null));
+        list.appendChild(flowItem(next(), '质量分级', 'uncertain', `${why}，未执行质量分级`, null));
         list.appendChild(flowItem(next(), '信息比对', 'skipped', `${why}，未执行信息比对`, null));
         return;
       }
@@ -1095,7 +1094,10 @@
     const verifiedPos = checkPassedByInfo(p, 'position');
     const verifiedQuality = checkPassedByInfo(p, 'quality');
     if (!ms.enabled) {
-      const posStatus = slot.status === 'pass' ? 'pass' : slot.status === 'skipped' ? 'skipped' : 'fail';
+      // 信息比对未通过时，第4步保留原始检测状态；只有原始 skipped 按“待人工”显示，
+      // 原始 uncertain 保持“待人工”，其余（通过/不通过）保持原状态。
+      const posStatus = slot.status === 'pass' ? 'pass'
+        : (slot.status === 'skipped' || slot.status === 'uncertain') ? 'uncertain' : 'fail';
       if (verifiedPos) {
         list.appendChild(flowItem(next(), '签名栏位置', 'pass', '信息核验通过', t.position));
       } else {
@@ -1129,7 +1131,9 @@
       const qTip = (qStatus === 'fail' || qStatus === 'uncertain')
         ? `清晰度：${pct(q.clarity_conf)}% 完整度：${pct(q.completeness_conf)}%`
         : '';
-      list.appendChild(flowItem(next(), '质量分级', qStatus, qTip, t.quality));
+      // 信息比对未通过时，第5步保留原始质量状态；只有原始 skipped 按“待人工”显示。
+      const qShown = qStatus === 'skipped' ? 'uncertain' : qStatus;
+      list.appendChild(flowItem(next(), '质量分级', qShown, qTip, t.quality));
     }
 
     const info = p.info_match || {};
