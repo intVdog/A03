@@ -102,7 +102,7 @@ decision:
     low_det_conf: 0.5
     no_provenance: 1.0
     invalid_provenance: 1.0
-# Qwen3-VL-Plus 调用配置独立存放于 configs/qwen.yaml（含 API Key，不提交 git）
+# Qwen-VL-OCR 调用配置独立存放于 configs/qwen.yaml（含 API Key，不提交 git）
 qwen_config: configs/qwen.yaml
 
 database:

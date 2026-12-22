@@ -1773,7 +1773,7 @@ customer_box、driver_box 分别是客户签名和司机签名在图片中的矩
     let detections = await detectSignatures(work, cfg.detector || {});
     detections = filterQrDetections(detections, provenance.bbox);
 
-    // YOLO 漏检时（或后面 PP-OCR 姓名失败时）使用 Qwen3-VL-Plus 检测签名框并识别姓名。
+    // YOLO 漏检时（或后面 PP-OCR 姓名失败时）使用 Qwen-VL-OCR 检测签名框并识别姓名。
     let qwenFields = null;
     let qwenUsed = false;
     let qwenError = '';

@@ -110,10 +110,10 @@ class ProvenanceConfig:
 
 @dataclass
 class QwenConfig:
-    """Qwen3-VL-Plus 调用配置，独立存放在 configs/qwen.yaml。"""
+    """Qwen-VL-OCR 调用配置，独立存放在 configs/qwen.yaml。"""
 
     enabled: bool = True
-    model: str = "qwen3-vl-plus"
+    model: str = "qwen-vl-ocr"
     base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     api_key: str = ""
     timeout_s: float = 60.0

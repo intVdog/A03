@@ -1,7 +1,7 @@
 {
   "enabled": true,
   "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
-  "model": "qwen3-vl-plus",
+  "model": "qwen-vl-ocr",
   "api_key": "",
   "timeout_ms": 60000,
   "max_side": 1800,

@@ -280,7 +280,7 @@ def start_job_worker() -> None:
 
 # ---------------------------------------------------------------- 摄像头滚动窗口
 # 每个浏览器会话暂存最近 3 帧的审核结果与压缩原图。暂存的图片用于选出最佳帧后
-# 做签名文字识别和 Qwen3-VL-Plus 识别，避免拿最新帧图片去匹配旧帧结果。上限 50 个
+# 做签名文字识别和 Qwen-VL-OCR 识别，避免拿最新帧图片去匹配旧帧结果。上限 50 个
 # 会话，按最近使用顺序淘汰；图片使用 JPEG 压缩，避免长驻内存过大。
 CAMERA_WINDOW = 3
 CAMERA_SESSION_MAX = 50
@@ -343,7 +343,7 @@ def recognize_order_no(image: np.ndarray | None) -> str:
 
 _HEADER_FIELDS = ("order_no", "company", "order_time")
 # 本地 PP-OCRv4 已经完成识别，但这些比对结果说明识别结果不可信，
-# 需要用 Qwen3-VL-Plus 重新识别后再比对。db_error 属于数据库故障，不触发 OCR 回退；
+# 需要用 Qwen-VL-OCR 重新识别后再比对。db_error 属于数据库故障，不触发 OCR 回退；
 # no_order_no 已在抬头识别阶段触发过 Qwen 回退，不重复处理。
 _INFO_FALLBACK_STATUSES = {"not_found", "mismatch", "partial"}
 
@@ -362,7 +362,7 @@ def _merge_header_fallback(local: dict, qwen_fields: dict) -> dict[str, str]:
 
 
 def recognize_receipt_fields(image: np.ndarray | None, *, allow_qwen: bool = True) -> dict[str, str]:
-    """PP-OCRv4 识别抬头；字段缺失/无返回时回退 Qwen3-VL-Plus。"""
+    """PP-OCRv4 识别抬头；字段缺失/无返回时回退 Qwen-VL-OCR。"""
     empty = {k: "" for k in _HEADER_FIELDS}
     if image is None:
         return empty
@@ -385,7 +385,7 @@ def recognize_receipt_fields(image: np.ndarray | None, *, allow_qwen: bool = Tru
     fields = qwen.recognize(image)
     if fields is None:
         return local
-    print("[webapp] PP-OCRv4 抬头字段缺失，回退 Qwen3-VL-Plus", flush=True)
+    print("[webapp] PP-OCRv4 抬头字段缺失，回退 Qwen-VL-OCR", flush=True)
     return _merge_header_fallback(local, fields)
 
 
@@ -406,7 +406,7 @@ def _apply_sign_names(result, names: dict[str, str]) -> None:
 
 def recognize_sign_names(image: np.ndarray, result, *,
                          allow_qwen: bool = True) -> dict[str, str]:
-    """PP-OCRv4 识别签名姓名；识别为空时回退 Qwen3-VL-Plus。"""
+    """PP-OCRv4 识别签名姓名；识别为空时回退 Qwen-VL-OCR。"""
     names = {"customer": "", "driver": ""}
     multisign = getattr(result, "multisign", None)
     if OCR_AVAILABLE:
@@ -460,13 +460,13 @@ def recognize_sign_names(image: np.ndarray, result, *,
             names[role] = value
             changed = True
     if changed:
-        print("[webapp] PP-OCRv4 签名识别失败，回退 Qwen3-VL-Plus", flush=True)
+        print("[webapp] PP-OCRv4 签名识别失败，回退 Qwen-VL-OCR", flush=True)
         _apply_sign_names(result, names)
     return names
 
 
 def _signature_checks_passed(result) -> bool:
-    """签名位置与质量均通过，供实时检测决定是否用 Qwen3-VL-Plus 识别姓名。"""
+    """签名位置与质量均通过，供实时检测决定是否用 Qwen-VL-OCR 识别姓名。"""
     multisign = getattr(result, "multisign", None)
     if multisign is not None and multisign.enabled:
         slots = [s for s in multisign.slots if s.role == "customer"]
@@ -492,7 +492,7 @@ def _recognize_live_sign_names(image: np.ndarray, result) -> tuple[dict[str, str
     """实时检测签名姓名识别。
 
     先运行本地 PP-OCRv4 多裁切识别；签名位置和质量通过时，对暂存的最佳帧图片
-    调用 Qwen3-VL-Plus 重新识别姓名。Qwen 不可用时保留本地结果。
+    调用 Qwen-VL-OCR 重新识别姓名。Qwen 不可用时保留本地结果。
     """
     names = recognize_sign_names(image, result, allow_qwen=False)
     passed = _signature_checks_passed(result)
@@ -516,7 +516,7 @@ def _recognize_live_sign_names(image: np.ndarray, result) -> tuple[dict[str, str
             if changed:
                 _apply_sign_names(result, names)
                 print(
-                    "[webapp] 实时检测签名位置与质量通过，Qwen3-VL-Plus 识别姓名: "
+                    "[webapp] 实时检测签名位置与质量通过，Qwen-VL-OCR 识别姓名: "
                     f"{names.get('customer') or '-'}",
                     flush=True,
                 )
@@ -636,7 +636,7 @@ def _info_match_fallback(image: np.ndarray, res, header_fields: dict[str, str],
         image, res, header_fields, sign_text)
     if not used:
         return header_fields, sign_text, info
-    print(f"[webapp] 信息比对失败（{info.get('status')}），回退 Qwen3-VL-Plus 重新识别",
+    print(f"[webapp] 信息比对失败（{info.get('status')}），回退 Qwen-VL-OCR 重新识别",
           flush=True)
     info = match_info({
         "company": header_fields.get("company", ""),

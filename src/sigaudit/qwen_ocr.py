@@ -1,4 +1,4 @@
-"""Qwen3-VL-Plus 文字识别客户端（PP-OCRv4 失败时的保底识别）。
+"""Qwen-VL-OCR 文字识别客户端（PP-OCRv4 失败时的保底识别）。
 
 通过阿里云百炼 OpenAI 兼容接口，一次识别回单中的单号、公司、日期和
 客户 / 司机签名姓名。调用参数从独立配置文件 configs/qwen.yaml 读取。

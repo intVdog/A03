@@ -4,7 +4,7 @@ Android WebView 外壳 + 手机端本地推理的检测相机。构建产物在�
 
 - `dist/receipt_camera.apk`（应用名：物流回单检测，package：`com.qunikin.receiptcamera`；当前约 42MB，含模型和 WASM 推理引擎；2.0.8）
 
-APK 内含检测模型和推理引擎，流程一至流程四正常情况下在手机端完成；YOLO 漏检或姓名识别失败时调用 Qwen3-VL-Plus 云端兜底。流程五从服务端 `7861` 拉取物流记录，字段核对仍在手机端完成。
+APK 内含检测模型和推理引擎，流程一至流程四正常情况下在手机端完成；YOLO 漏检或姓名识别失败时调用 Qwen-VL-OCR 云端兜底。流程五从服务端 `7861` 拉取物流记录，字段核对仍在手机端完成。
 
 ## 真机预览
 
@@ -42,24 +42,24 @@ APK 内含检测模型和推理引擎，流程一至流程四正常情况下在�
 - `models/ch_PP-OCRv4_rec_infer.onnx` + `data/ppocr_keys.json`：客户签名姓名识别。
 - `js/zxing_reader.wasm` + `js/zxing-reader.js`：防伪二维码识别。
 - `data/pipeline.json`：签名栏模板、检测校准、质量阈值、决策权重和防伪密钥。
-- `data/qwen.json`：Qwen3-VL-Plus 调用配置，含 API Key，不提交到 git；模板为 `mobile_camera/qwen.example.json`。未提供时自动跳过 Qwen 兜底。
+- `data/qwen.json`：Qwen-VL-OCR 调用配置，含 API Key，不提交到 git；模板为 `mobile_camera/qwen.example.json`。未提供时自动跳过 Qwen 兜底。
 - `ort/ort.wasm.min.js` + `ort/ort-wasm-simd-threaded.wasm` + `ort/ort-wasm-simd-threaded.mjs`：ONNX Runtime Web。
 
 本地处理流程：
 
 1. 二维码解码：相机画面另取 3000px 高分辨率帧解码，校验 HMAC 和单号格式（`YD` + 8 位日期数字 + 不少于 3 位序号，例如 `YD20261221003`）；APK 不内置签发登记表，也不在防伪阶段判断单号是否存在。低分辨率图在 1080p 下二维码像素不足时会失败。
 2. YOLO 签名检测，过滤二维码区域内的误检。
-3. YOLO 漏检时，APK 调用 Qwen3-VL-Plus 返回客户/司机签名框、姓名和抬头字段；返回的签名框继续进入模板/角色/位置/质量流程，可避免司机签名被当成客户。
+3. YOLO 漏检时，APK 调用 Qwen-VL-OCR 返回客户/司机签名框、姓名和抬头字段；返回的签名框继续进入模板/角色/位置/质量流程，可避免司机签名被当成客户。
 4. 使用内置签名栏模板及二维码四角单应校验客户签名位置；可用设置关闭或自动跳过。
 5. 质量模型对签名 ROI 做清晰度和完整性分级。
-6. 客户签名姓名识别：PP-OCRv4 为主（多个裁切比例取高置信结果）；YOLO 有框但 PP-OCR 姓名为空时，回退 Qwen3-VL-Plus。
+6. 客户签名姓名识别：PP-OCRv4 为主（多个裁切比例取高置信结果）；YOLO 有框但 PP-OCR 姓名为空时，回退 Qwen-VL-OCR。
 7. 抬头字段（公司、单号、日期）优先从已验签二维码读取；旧 SR2/SR1 码缺失时可回退 Qwen 结果。若旧版二维码没有写公司且已开启“核对信息”，公司一栏可用核对记录中的公司兜底显示。
 8. 流程五（信息核对）：仅在此步骤通过 `GET /api/mobile/info?order_no=` 连接 `7861` 查询物流记录，并在页面内比较公司/单号/时间/客户名；单号是否存在也只在这里判断。
 9. 检测结果同步更新左侧“识别信息”卡；未识别字段显示“—”。
 
 限制说明：
 
-- Qwen3-VL-Plus 作为 YOLO 漏检和姓名识别失败时的兜底，调用参数从 `data/qwen.json` 读取并随 APK 打包，调用 DashScope 接口需要联网。该配置文件已加入 `.gitignore`，不会进入代码仓库，但仍存在从 APK 提取的风险；正式发布建议改由服务端代理。Qwen 失败或未配置时继续使用本地 YOLO/PP-OCR 结果。
+- Qwen-VL-OCR 作为 YOLO 漏检和姓名识别失败时的兜底，调用参数从 `data/qwen.json` 读取并随 APK 打包，调用 DashScope 接口需要联网。该配置文件已加入 `.gitignore`，不会进入代码仓库，但仍存在从 APK 提取的风险；正式发布建议改由服务端代理。Qwen 失败或未配置时继续使用本地 YOLO/PP-OCR 结果。
 - 服务端的 YOLO 低置信切片/提示框恢复没有移植；手机端使用整图 YOLO 推理。
 - 签名栏位置使用随包模板和检测框/二维码几何匹配，没有完整移植服务端 OpenCV 版面分析；模板或二维码不可用时可关闭“签名栏检测”。
 - 4K 取景和高分辨率二维码帧依赖设备和 WebView 支持；不支持时会回退到 1080p，极小的屏幕二维码仍可能无法解码。
